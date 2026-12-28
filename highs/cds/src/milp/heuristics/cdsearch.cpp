@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
 #include <memory>
 #include <random>
 
@@ -66,9 +65,9 @@ class Cds {
     for (Index j = 0; j < n; ++j) {
       const double len = static_cast<double>(p_.A.end(j) - p_.A.begin(j)) / static_cast<double>(maxlen);
       act_[j] = 1e-3 * len + 1e-6 * std::uniform_real_distribution<double>(0.0, 1.0)(rng);
-      static const int ph = static_cast<const char*>(nullptr) ? std::atoi(static_cast<const char*>(nullptr)) : 0;
-      const double dflt = ph == 1 ? rub_[j] : ph == 2 ? (rng() & 1 ? rub_[j] : rlb_[j]) : ph == 3 ? (p_.cost[j] < 0 ? rub_[j] : rlb_[j]) : rlb_[j];
-      const double h = lim_.hint && static_cast<Index>(lim_.hint->size()) >= n ? std::round((*lim_.hint)[j]) : dflt;
+      const double h = lim_.hint && static_cast<Index>(lim_.hint->size()) >= n
+                           ? std::round((*lim_.hint)[j])
+                           : rlb_[j];
       phase_[j] = std::clamp(h, rlb_[j], rub_[j]);
       if (rlb_[j] < rub_[j]) heap_push(j);
     }
@@ -350,14 +349,12 @@ class Cds {
     out_.clear();
     Conflict c;
     int n = 0;
-    // MILP_CDS_MIN=1 (experiment): clause minimization. Shorter clauses on a third of the instances without a
-    // point (bab6 928 -> 411 literals, bnatt500 101 -> 49), but no new point at 5e9 work.
-    static const bool kMinEnv = static_cast<const char*>(nullptr) && std::atoi(static_cast<const char*>(nullptr)) != 0;
-    static const Index kLongEnv = static_cast<const char*>(nullptr) ? std::atoi(static_cast<const char*>(nullptr)) : -1;
     long long ms[2] = {0, 0};
     if (tr_.fail != BoundTrail::kNone) {
-      n = analyze_propagation_conflict(tr_, rows_, p_.row_lb, p_.row_ub, p_.is_int, rlb_, rub_,
-                                       std::max(lim_.max_lits, kLongEnv >= 0 ? kLongEnv : lim_.long_lits), 1, out_, true, ms, kMinEnv || lim_.minimize);
+      n = analyze_propagation_conflict(
+          tr_, rows_, p_.row_lb, p_.row_ub, p_.is_int, rlb_, rub_,
+          std::max(lim_.max_lits, lim_.long_lits), 1, out_, true, ms,
+          lim_.minimize);
       st_.effort += 4 * static_cast<long long>(tr_.e.size()) + 64 + 6 * ms[0];  // set up per trail entry
       st_.dropped += ms[1];
     }

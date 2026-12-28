@@ -1,3 +1,4 @@
+// Modified for HiGHS-Accelerated: document the fixed conflict search settings.
 #pragma once
 // Conflict search: a depth-first search over the integer variables without the LP that learns from its dead
 // ends, for models where no other heuristic finds a point (pure feasibility structure: peg-solitaire-a3).
@@ -30,7 +31,7 @@ struct CdsLimits {
   Index max_lits = 2000;                      // longer analysed clauses are replaced by the decision clause
   int restart_unit = 100;                     // conflicts per Luby unit
   Index long_lits = 50000;                    // longer clauses up to this length still direct the jump back
-  bool minimize = false;                      // clause minimization (also MILP_CDS_MIN=1)
+  bool minimize = false;                      // clause minimization
   bool check = false;                         // tests: verify the bounds after every backtrack to the root
 };
 
