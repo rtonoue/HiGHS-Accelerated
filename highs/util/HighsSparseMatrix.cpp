@@ -1475,8 +1475,66 @@ static HighsInt scanAvx2(HighsInt n, double* a, HighsInt* out) {
 }
 #endif
 
+#ifdef EARLYMIP_SCAN_AVX2
+static bool canScan512() {
+  return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl") &&
+         __builtin_cpu_supports("avx2") && __builtin_cpu_supports("popcnt");
+}
+#endif
+#ifdef EARLYMIP_SCAN_AVX2
+__attribute__((target("avx512f,avx512vl,avx2,popcnt")))
+static HighsInt scan512BW(HighsInt n, double* a, HighsInt* out) {
+  HighsInt count = 0, i = 0;
+  const __m512d tiny = _mm512_set1_pd(kHighsTiny);
+  const __m512i magnitude = _mm512_set1_epi64(0x7fffffffffffffffLL);
+  const __m512i lanes = _mm512_setr_epi32(
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+  for (; i <= n - 16; i += 16) {
+    const __m512d x0 = _mm512_loadu_pd(a + i);
+    const __m512d abs0 = _mm512_castsi512_pd(
+        _mm512_and_si512(_mm512_castpd_si512(x0), magnitude));
+    const __mmask8 keep0 = _mm512_cmp_pd_mask(abs0, tiny, _CMP_NLT_UQ);
+    _mm512_storeu_pd(a + i, _mm512_maskz_mov_pd(keep0, x0));
+    const __m512d x1 = _mm512_loadu_pd(a + i + 8);
+    const __m512d abs1 = _mm512_castsi512_pd(
+        _mm512_and_si512(_mm512_castpd_si512(x1), magnitude));
+    const __mmask8 keep1 = _mm512_cmp_pd_mask(abs1, tiny, _CMP_NLT_UQ);
+    _mm512_storeu_pd(a + i + 8, _mm512_maskz_mov_pd(keep1, x1));
+
+    const unsigned mask = keep0 | (unsigned(keep1) << 8);
+    const __m512i ids = _mm512_add_epi32(lanes, _mm512_set1_epi32(i));
+    const __m512i packed = _mm512_maskz_compress_epi32(mask, ids);
+    const unsigned active = __builtin_popcount(mask);
+    const __mmask16 write = (1u << active) - 1u;
+    _mm512_mask_storeu_epi32(out + count, write, packed);
+    count += active;
+  }
+  const __m256i lanes8 = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+  for (; i <= n - 8; i += 8) {
+    const __m512d x = _mm512_loadu_pd(a + i);
+    const __m512d abs = _mm512_castsi512_pd(
+        _mm512_and_si512(_mm512_castpd_si512(x), magnitude));
+    const __mmask8 keep = _mm512_cmp_pd_mask(abs, tiny, _CMP_NLT_UQ);
+    _mm512_storeu_pd(a + i, _mm512_maskz_mov_pd(keep, x));
+    const __m256i ids = _mm256_add_epi32(lanes8, _mm256_set1_epi32(i));
+    const __m256i packed = _mm256_maskz_compress_epi32(keep, ids);
+    const unsigned active = __builtin_popcount(keep);
+    const __mmask8 write = (1u << active) - 1u;
+    _mm256_mask_storeu_epi32(out + count, write, packed);
+    count += active;
+  }
+  for (; i < n; ++i) {
+    if (std::fabs(a[i]) < kHighsTiny)
+      a[i] = 0;
+    else
+      out[count++] = i;
+  }
+  return count;
+}
+#endif
 static HighsInt scanFast(HighsInt n, double* a, HighsInt* out) {
 #ifdef EARLYMIP_SCAN_AVX2
+  if (n >= 8 && canScan512()) return scan512BW(n, a, out);
   if (n >= 8 && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("popcnt"))
     return scanAvx2(n, a, out);
 #endif
