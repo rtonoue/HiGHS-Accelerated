@@ -18,6 +18,69 @@
 #include "util/HighsCDouble.h"
 #include "util/HighsHash.h"
 
+#include <algorithm>
+#include <memory>
+#include <new>
+
+// Rank unique column indices without changing the original order on fallback.
+static bool scatterCut189(
+    const std::vector<std::pair<HighsInt, double>>& input, HighsInt numCol,
+    HighsInt* indices, double* values) {
+  if (input.size() < 64 || numCol <= 0) return false;
+
+  struct Word {
+    uint64_t mask;
+    size_t base;
+  };
+  const uint64_t count = (uint64_t(numCol) - 1) / 64 + 1;
+  // Bound scratch space by the size of the next cut-hash temporary.
+  if (count > input.size() / (sizeof(Word) / sizeof(uint32_t))) return false;
+  const size_t n = static_cast<size_t>(count);
+  Word local[16];
+  std::unique_ptr<Word[]> heap;
+  Word* words = local;
+  if (n > sizeof(local) / sizeof(local[0])) {
+    heap.reset(new (std::nothrow) Word[n]);
+    if (!heap) return false;
+    words = heap.get();
+  }
+  std::fill_n(words, n, Word{0, 0});
+
+  for (const auto& term : input) {
+    const uint64_t col = static_cast<uint64_t>(term.first);
+    if (col >= uint64_t(numCol)) return false;
+    const uint64_t bit = uint64_t{1} << (col & 63);
+    uint64_t& mask = words[col >> 6].mask;
+    if (mask & bit) return false;  // Preserve pdqsort's tie order.
+    mask |= bit;
+  }
+
+  // The baseline build disables POPCNT. Avoid an out-of-line library call
+  // for each coefficient by counting the set bits in parallel within a word.
+  auto countBits = [](uint64_t x) -> size_t {
+    x -= (x >> 1) & 0x5555555555555555ULL;
+    x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);
+    x = (x + (x >> 4)) & 0x0f0f0f0f0f0f0f0fULL;
+    return static_cast<size_t>((x * 0x0101010101010101ULL) >> 56);
+  };
+  size_t base = 0;
+  for (size_t i = 0; i < n; ++i) {
+    words[i].base = base;
+    base += countBits(words[i].mask);
+  }
+
+  // Exactly one term occupies each rank from 0 through input.size() - 1.
+  for (const auto& term : input) {
+    const uint64_t col = static_cast<uint64_t>(term.first);
+    const Word& word = words[col >> 6];
+    const uint64_t below = (uint64_t{1} << (col & 63)) - 1;
+    const size_t rank = word.base + countBits(word.mask & below);
+    indices[rank] = term.first;
+    values[rank] = term.second;
+  }
+  return true;
+}
+
 static uint64_t compute_cut_hash(const HighsInt* Rindex, const double* Rvalue,
                                  double maxabscoef, const HighsInt Rlen) {
   std::vector<uint32_t> valueHashCodes(Rlen);
@@ -518,13 +581,16 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
     sortBuffer[i].first = Rindex[i];
     sortBuffer[i].second = Rvalue[i];
   }
-  pdqsort_branchless(
-      sortBuffer.begin(), sortBuffer.end(),
-      [](const std::pair<HighsInt, double>& a,
-         const std::pair<HighsInt, double>& b) { return a.first < b.first; });
-  for (HighsInt i = 0; i != Rlen; ++i) {
-    Rindex[i] = sortBuffer[i].first;
-    Rvalue[i] = sortBuffer[i].second;
+  if (Rlen < 64 ||
+      !scatterCut189(sortBuffer, mipsolver.numCol(), Rindex, Rvalue)) {
+    pdqsort_branchless(
+        sortBuffer.begin(), sortBuffer.end(),
+        [](const std::pair<HighsInt, double>& a,
+           const std::pair<HighsInt, double>& b) { return a.first < b.first; });
+    for (HighsInt i = 0; i != Rlen; ++i) {
+      Rindex[i] = sortBuffer[i].first;
+      Rvalue[i] = sortBuffer[i].second;
+    }
   }
   uint64_t h = compute_cut_hash(Rindex, Rvalue, maxabscoef, Rlen);
   double normalization = 1.0 / double(sqrt(norm));
