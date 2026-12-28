@@ -894,17 +894,21 @@ void HFactor::buildSimple() {
     MCcountX += mc_space[iCol];
     mc_index.resize(MCcountX);
     mc_value.resize(MCcountX);
+    // colInsert appends in traversal order. Nonactive entries are
+    // stored separately and do not contribute to the pivot threshold.
+    double maximum = 0;
     for (HighsInt k = b_start[iCol]; k < b_start[iCol + 1]; k++) {
       const HighsInt iRow = b_index[k];
       const double value = b_value[k];
       if (mr_count_before[iRow] > 0) {
         colInsert(iCol, iRow, value);
+        maximum = max(maximum, fabs(value));
         rowInsert(iCol, iRow);
       } else {
         colStoreN(iCol, iRow, value);
       }
     }
-    colFixMax(iCol);
+    mc_min_pivot[iCol] = maximum * pivot_threshold;
     clinkAdd(iCol, mc_count_a[iCol]);
   }
   build_synthetic_tick += (num_row + nwork + MCcountX) * 40 + mr_countX * 20;
