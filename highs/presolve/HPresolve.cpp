@@ -1022,15 +1022,19 @@ void HPresolve::shrinkProblem(HighsPostsolveStack& postsolve_stack) {
 
   numDeletedRows = 0;
   postsolve_stack.compressIndexMaps(newRowIndex, newColIndex);
-  impliedRowBounds.shrink(newRowIndex, model->num_row_);
-  impliedDualRowBounds.shrink(newColIndex, model->num_col_);
+  // Surviving indices are assigned in order, so equal dimensions make
+  // both maps identities. Other compression work can still be necessary.
+  if (model->num_row_ != oldNumRow || model->num_col_ != oldNumCol) {
+    impliedRowBounds.shrink(newRowIndex, model->num_row_);
+    impliedDualRowBounds.shrink(newColIndex, model->num_col_);
 
-  for (size_t i = 0; i != Avalue.size(); ++i) {
-    if (Avalue[i] == 0) continue;
-    assert(newColIndex[Acol[i]] != -1);
-    assert(newRowIndex[Arow[i]] != -1);
-    Acol[i] = newColIndex[Acol[i]];
-    Arow[i] = newRowIndex[Arow[i]];
+    for (size_t i = 0; i != Avalue.size(); ++i) {
+      if (Avalue[i] == 0) continue;
+      assert(newColIndex[Acol[i]] != -1);
+      assert(newRowIndex[Arow[i]] != -1);
+      Acol[i] = newColIndex[Acol[i]];
+      Arow[i] = newRowIndex[Arow[i]];
+    }
   }
 
   // update index sets
