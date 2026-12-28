@@ -2991,6 +2991,24 @@ void HEkk::computePrimal() {
   analysis_.simplexTimerStop(ComputePrimalClock);
 }
 
+// The full-price result is consumed exactly once by computeDual. Keep the
+// order and small-value test of priceByColumn(false), including subtraction
+// of positive zero for an empty, cancelled or discarded dot product.
+static inline void subtractDualPrices(const HighsSparseMatrix& a,
+                                      const HVector& column, double* dual) {
+  assert(a.isColwise());
+  const HighsInt* start = a.start_.data();
+  const HighsInt* row = a.index_.data();
+  const double* coeff = a.value_.data();
+  const double* x = column.array.data();
+  for (HighsInt j = 0; j < a.num_col_; ++j) {
+    double value = 0.0;
+    const HighsInt end = start[j + 1];
+    for (HighsInt i = start[j]; i < end; ++i) value += x[row[i]] * coeff[i];
+    dual[j] -= std::fabs(value) > kHighsTiny ? value : 0.0;
+  }
+}
+
 void HEkk::computeDual() {
   analysis_.simplexTimerStart(ComputeDualClock);
   // Create a local buffer for the pi vector
@@ -3018,12 +3036,18 @@ void HEkk::computeDual() {
 
   if (dual_col.count) {
     fullBtran(dual_col);
-    // Create a local buffer for the values of reduced costs
-    HVector dual_row;
-    dual_row.setup(lp_.num_col_);
-    fullPrice(dual_col, dual_row);
-    for (HighsInt i = 0; i < lp_.num_col_; i++)
-      info_.workDual_[i] -= dual_row.array[i];
+    if (analysis_.analyse_simplex_summary_data) {
+      // Create a local buffer for the values of reduced costs
+      HVector dual_row;
+      dual_row.setup(lp_.num_col_);
+      fullPrice(dual_col, dual_row);
+      for (HighsInt i = 0; i < lp_.num_col_; i++)
+        info_.workDual_[i] -= dual_row.array[i];
+    } else {
+      analysis_.simplexTimerStart(PriceFullClock);
+      subtractDualPrices(lp_.a_matrix_, dual_col, info_.workDual_.data());
+      analysis_.simplexTimerStop(PriceFullClock);
+    }
     for (HighsInt i = lp_.num_col_; i < num_tot; i++)
       info_.workDual_[i] -= dual_col.array[i - lp_.num_col_];
     if (debug_compute_dual) {
