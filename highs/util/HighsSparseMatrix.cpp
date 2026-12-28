@@ -1636,6 +1636,45 @@ void HighsSparseMatrix::priceByRowWithSwitch(
   }
 }
 
+#include <cstdlib>
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
+    !defined(HIGHSINT64) && !defined(EARLYMIP_DISABLE_SIMD)
+#include <immintrin.h>
+#define EARLYMIP_LOCATE_AVX2
+#endif
+
+namespace {
+#ifdef EARLYMIP_LOCATE_AVX2
+// No load past the end of the search interval, even in the final group.
+__attribute__((target("avx2,no-popcnt")))
+static HighsInt locateAvx2(const HighsInt* columns, HighsInt pos,
+                           const HighsInt end, const HighsInt wanted) {
+  const __m256i key = _mm256_set1_epi32(wanted);
+  for (; end - pos >= 8; pos += 8) {
+    const __m256i block = _mm256_loadu_si256(
+        reinterpret_cast<const __m256i*>(columns + pos));
+    const __m256i match = _mm256_cmpeq_epi32(block, key);
+    const unsigned mask = _mm256_movemask_ps(_mm256_castsi256_ps(match));
+    if (mask) return pos + __builtin_ctz(mask);
+  }
+  while (pos < end && columns[pos] != wanted) ++pos;
+  return pos;
+}
+#endif
+
+// A successful search must return the first matching storage slot. The
+// row is partitioned by basis status, not sorted by column number.
+static inline HighsInt locateInRow(const HighsInt* columns, HighsInt pos,
+                                   const HighsInt end, const HighsInt wanted) {
+#ifdef EARLYMIP_LOCATE_AVX2
+  if (end - pos >= 8 && __builtin_cpu_supports("avx2"))
+    return locateAvx2(columns, pos, end, wanted);
+#endif
+  while (pos < end && columns[pos] != wanted) ++pos;
+  return pos;
+}
+}  // namespace
+
 void HighsSparseMatrix::update(const HighsInt var_in, const HighsInt var_out,
                                const HighsSparseMatrix& matrix) {
   assert(matrix.format_ == MatrixFormat::kColwise);
@@ -1645,9 +1684,18 @@ void HighsSparseMatrix::update(const HighsInt var_in, const HighsInt var_out,
          iEl++) {
       HighsInt iRow = matrix.index_[iEl];
       HighsInt iFind = this->start_[iRow];
+      const HighsInt end = this->p_end_[iRow];
+      assert(iFind < end);
+      if (iFind >= end) std::abort();
+      iFind = locateInRow(this->index_.data(), iFind, end, var_in);
+      if (iFind == end) {
+        // Preserve the original search order within a noncanonical row.
+        const HighsInt rowEnd = this->start_[iRow + 1];
+        iFind = locateInRow(this->index_.data(), end, rowEnd, var_in);
+        assert(iFind < rowEnd);
+        if (iFind >= rowEnd) std::abort();
+      }
       HighsInt iSwap = --this->p_end_[iRow];
-      while (this->index_[iFind] != var_in) iFind++;
-      // todo @ Julian : this assert can fail
       assert(iFind >= 0 && iFind < int(this->index_.size()));
       assert(iSwap >= 0 && iSwap < int(this->value_.size()));
       swap(this->index_[iFind], this->index_[iSwap]);
@@ -1660,8 +1708,11 @@ void HighsSparseMatrix::update(const HighsInt var_in, const HighsInt var_out,
          iEl < matrix.start_[var_out + 1]; iEl++) {
       HighsInt iRow = matrix.index_[iEl];
       HighsInt iFind = this->p_end_[iRow];
+      const HighsInt end = this->start_[iRow + 1];
+      iFind = locateInRow(this->index_.data(), iFind, end, var_out);
+      assert(iFind < end);
+      if (iFind >= end) std::abort();
       HighsInt iSwap = this->p_end_[iRow]++;
-      while (this->index_[iFind] != var_out) iFind++;
       swap(this->index_[iFind], this->index_[iSwap]);
       swap(this->value_[iFind], this->value_[iSwap]);
     }
