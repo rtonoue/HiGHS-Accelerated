@@ -2158,6 +2158,29 @@ static void edgeAvx(HighsInt end, const double* col, const double* dse,
 }
 }  // namespace
 #endif
+// Keep the scalar operation order per active row. With zero coefficients
+// neither read nor overwrite the corresponding edge weights.
+#if defined(EARLYMIP_EDGE_AVX)
+namespace {
+__attribute__((target("avx512f"), noinline))
+static void edgeBlocks512(HighsInt end, const double* col, const double* dse,
+                          double* weight, double pivot, double kai) {
+  const __m512d p = _mm512_set1_pd(pivot);
+  const __m512d q = _mm512_set1_pd(kai);
+  const __m512d floor = _mm512_set1_pd(kMinDualSteepestEdgeWeight);
+  for (HighsInt i = 0; i < end; i += 8) {
+    const __m512d a = _mm512_loadu_pd(col + i);
+    const __mmask8 active = _mm512_cmp_pd_mask(a, _mm512_setzero_pd(), _CMP_NEQ_UQ);
+    const __m512d t = _mm512_maskz_mul_pd(active, p, a);
+    const __m512d u = _mm512_maskz_mul_pd(active, q, _mm512_loadu_pd(dse + i));
+    const __m512d inc = _mm512_mul_pd(a, _mm512_add_pd(t, u));
+    const __m512d next = _mm512_add_pd(_mm512_maskz_loadu_pd(active, weight + i), inc);
+    // The second operand is returned on an unordered comparison or a tie.
+    _mm512_mask_storeu_pd(weight + i, active, _mm512_max_pd(next, floor));
+  }
+}
+}  // namespace
+#endif
 
 void HEkk::updateDualSteepestEdgeWeights(
     const HighsInt row_out, const HighsInt variable_in, const HVector* column,
@@ -2278,9 +2301,15 @@ void HEkk::updateDualSteepestEdgeWeights(
 #ifdef EARLYMIP_EDGE_AVX
   if (!DSE_check && !use_row_indices && !convert_to_scaled_space &&
       to_entry >= 4 && __builtin_cpu_supports("avx")) {
-    first_entry = to_entry - to_entry % 4;
-    edgeAvx(first_entry,column_array,dual_steepest_edge_array,dual_edge_weight_.data(),
-            new_pivotal_edge_weight,Kai);
+    if (to_entry >= 8 && __builtin_cpu_supports("avx512f")) {
+      first_entry = to_entry - to_entry % 8;
+      edgeBlocks512(first_entry, column_array, dual_steepest_edge_array,
+                    dual_edge_weight_.data(), new_pivotal_edge_weight, Kai);
+    } else {
+      first_entry = to_entry - to_entry % 4;
+      edgeAvx(first_entry,column_array,dual_steepest_edge_array,dual_edge_weight_.data(),
+              new_pivotal_edge_weight,Kai);
+    }
   }
 #endif
   for (HighsInt iEntry = first_entry; iEntry < to_entry; iEntry++) {
