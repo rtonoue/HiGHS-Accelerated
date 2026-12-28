@@ -45,6 +45,11 @@ class HighsTransformedLp {
     kVariableLb,
   };
   std::vector<BoundType> boundTypes;
+  // The two integer cases form a contiguous range.
+  enum class SimpleRule : uint8_t {
+    kGeneral, kLower, kUpper, kTie, kInteger, kGeneralInteger
+  };
+  std::vector<SimpleRule> simpleRule;
   HighsSparseVectorSum vectorsum;
 
  public:

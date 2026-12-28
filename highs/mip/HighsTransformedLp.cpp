@@ -127,6 +127,28 @@ HighsTransformedLp::HighsTransformedLp(const HighsLpRelaxation& lprelaxation,
 
     boundDist[slackIndex] = std::min(lbDist[slackIndex], ubDist[slackIndex]);
   }
+
+  // LP column and row types, solution distances and variable-bound
+  // indices are fixed here. Domain bounds can tighten between calls.
+  simpleRule.reserve(numTransformedCol);
+  for (HighsInt col = 0; col < numTransformedCol; ++col) {
+    const bool simple = bestVlb[col].first == -1 && bestVub[col].first == -1;
+    SimpleRule rule;
+    if (lprelaxation.isColIntegral(col)) {
+      const bool alwaysSimple = simple && (boundDist[col] != 0.0 ||
+          simpleLbDist[col] == 0.0 || simpleUbDist[col] == 0.0);
+      rule = alwaysSimple ? SimpleRule::kInteger : SimpleRule::kGeneralInteger;
+    } else if (!simple) {
+      rule = SimpleRule::kGeneral;
+    } else if (lbDist[col] < ubDist[col] - mipsolver.mipdata_->feastol) {
+      rule = SimpleRule::kLower;
+    } else if (ubDist[col] < lbDist[col] - mipsolver.mipdata_->feastol) {
+      rule = SimpleRule::kUpper;
+    } else {
+      rule = SimpleRule::kTie;
+    }
+    simpleRule.push_back(rule);
+  }
 }
 
 bool HighsTransformedLp::transform(std::vector<double>& vals,
@@ -176,7 +198,7 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
   // A failed transformation or a column lost to cancellation must leave
   // the same provisional direction as before, even for later untransform.
   auto restoreSimple = [&](HighsInt col, double value) {
-    if (!lprelaxation.isColIntegral(col) ||
+    if (simpleRule[col] < SimpleRule::kInteger ||
         boundTypes[col] == BoundType::kVariableLb ||
         boundTypes[col] == BoundType::kVariableUb)
       return;
@@ -209,6 +231,25 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
       for (HighsInt j = 0; j < i; ++j) restoreSimple(inds[j], vals[j]);
       vectorsum.clear();
       return false;
+    }
+
+    const SimpleRule rule = simpleRule[col];
+    if (rule == SimpleRule::kInteger) {
+      chooseSimple(col, vals[i], lb, ub);
+      ++i;
+      continue;
+    }
+    if (rule >= SimpleRule::kLower && rule <= SimpleRule::kTie) {
+      const bool lower = rule == SimpleRule::kLower ||
+                         (rule == SimpleRule::kTie && vals[i] > 0);
+      if (lower ? vals[i] > 0 : vals[i] < 0) {
+        tmpRhs -= (lower ? lb : ub) * vals[i];
+        remove(i);
+      } else {
+        boundTypes[col] = lower ? BoundType::kSimpleLb : BoundType::kSimpleUb;
+        ++i;
+      }
+      continue;
     }
 
     // the code below uses the difference between the column upper and lower
@@ -252,7 +293,7 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
     // column.
     BoundType oldBoundType = boundTypes[col];
 
-    if (lprelaxation.isColIntegral(col)) {
+    if (rule == SimpleRule::kGeneralInteger) {
       if (ub - lb <= 1.5 || boundDist[col] != 0.0 || simpleLbDist[col] == 0 ||
           simpleUbDist[col] == 0) {
         // Visit retained entries in final order. If the same integer occurs
@@ -393,7 +434,7 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
     double ub = getUb(col);
 
     assert(lb != -kHighsInf || ub != kHighsInf);
-    const bool integral = lprelaxation.isColIntegral(col);
+    const bool integral = simpleRule[col] >= SimpleRule::kInteger;
     // Aggregation can introduce columns or change signs. The sparse sum
     // gives each surviving column one entry, so its shift can follow here.
     if (aggregated && integral && boundTypes[col] != BoundType::kVariableLb &&
