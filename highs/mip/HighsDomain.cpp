@@ -1778,6 +1778,34 @@ void HighsDomain::updateThresholdUbChange(HighsInt col, double newbound,
   }
 }
 
+namespace {
+// A model column shares one bound change. Keep the compensated low
+// component for every product, including moves to/from infinity.
+struct ModelBoundChange {
+  const int infChange;
+  const double unit;
+  const HighsCDouble difference;
+
+  ModelBoundChange(double oldbound, double newbound, double inf)
+      : infChange(oldbound == inf ? -1 : newbound == inf ? 1 : 0),
+        unit(isUnitMove(1.0, oldbound, newbound) ? newbound - oldbound : 0),
+        difference(infChange < 0 ? HighsCDouble(newbound)
+                   : infChange > 0 ? HighsCDouble(-oldbound)
+                                   : HighsCDouble(newbound) - HighsCDouble(oldbound)) {}
+
+  static bool safeCoefficient(double val) {
+    return std::abs(val) >= 1e-140 && std::abs(val) <= 1e140;
+  }
+
+  HighsCDouble apply(double val, HighsInt& numinfs) const {
+    if (unit != 0 && safeCoefficient(val)) return HighsCDouble(unit * val);
+    if (infChange) numinfs += infChange;
+    return difference * val;
+  }
+};
+}  // namespace
+
+
 void HighsDomain::updateActivityLbChange(HighsInt col, double oldbound,
                                          double newbound) {
   auto mip = mipsolver->model_;
@@ -1791,105 +1819,134 @@ void HighsDomain::updateActivityLbChange(HighsInt col, double oldbound,
     if (infeasible_) return;
   }
 
-  for (HighsInt i = start; i != end; ++i) {
-    if (mip->a_matrix_.value_[i] > 0) {
+  const ModelBoundChange change(oldbound, newbound, -kHighsInf);
+  const double opposite = col_upper_[col];
+  bool ready = false;
+  double range = 0;
+  auto updateCapacity = [&](double val, double& threshold) {
+    if (newbound == opposite) return;
+    const double tol = mipsolver->mipdata_->feastol;
+    if (!ready) {
+      range = boundRange(opposite, newbound, tol, variableType(col));
+      ready = true;
+    }
+    threshold = std::max({threshold, std::fabs(val) * range, tol});
+  };
+  HighsInt next = start;
+#ifdef NDEBUG
+  // Relaxing by an exact unit cannot make a row infeasible. Stop at
+  // the first exceptional coefficient. Keep start for a cut rollback.
+  if (change.unit < 0 && !recordRedundantRows_) {
+    for (; next != end; ++next) {
+      const double val = mip->a_matrix_.value_[next];
+      if (!ModelBoundChange::safeCoefficient(val)) break;
+      const HighsInt row = mip->a_matrix_.index_[next];
+      const HighsCDouble delta(change.unit * val);
+      if (val > 0)
+        activitymin_[row] += delta;
+      else
+        activitymax_[row] += delta;
+      updateCapacity(val, capacityThreshold_[row]);
+    }
+  }
+#endif
+  for (HighsInt i = next; i != end; ++i) {
+    const HighsInt row = mip->a_matrix_.index_[i];
+    const double val = mip->a_matrix_.value_[i];
+    if (val > 0) {
       HighsCDouble deltamin =
-          computeDelta(mip->a_matrix_.value_[i], oldbound, newbound, -kHighsInf,
-                       activitymininf_[mip->a_matrix_.index_[i]]);
-      activitymin_[mip->a_matrix_.index_[i]] += deltamin;
+          change.apply(val, activitymininf_[row]);
+      activitymin_[row] += deltamin;
 
 #ifndef NDEBUG
       {
         HighsInt tmpinf;
         HighsCDouble tmpminact;
         computeMinActivity(
-            mipsolver->mipdata_->ARstart_[mip->a_matrix_.index_[i]],
-            mipsolver->mipdata_->ARstart_[mip->a_matrix_.index_[i] + 1],
+            mipsolver->mipdata_->ARstart_[row],
+            mipsolver->mipdata_->ARstart_[row + 1],
             mipsolver->mipdata_->ARindex_.data(),
             mipsolver->mipdata_->ARvalue_.data(), tmpinf, tmpminact);
-        assert(std::fabs(double(activitymin_[mip->a_matrix_.index_[i]] -
+        assert(std::fabs(double(activitymin_[row] -
                                 tmpminact)) <= mipsolver->mipdata_->feastol);
-        assert(tmpinf == activitymininf_[mip->a_matrix_.index_[i]]);
+        assert(tmpinf == activitymininf_[row]);
       }
 #endif
 
       if (recordRedundantRows_ &&
-          mip->row_lower_[mip->a_matrix_.index_[i]] != -kHighsInf &&
-          mip->row_upper_[mip->a_matrix_.index_[i]] == kHighsInf)
-        updateRedundantRows(mip->a_matrix_.index_[i]);
+          mip->row_lower_[row] != -kHighsInf &&
+          mip->row_upper_[row] == kHighsInf)
+        updateRedundantRows(row);
 
       if (deltamin <= 0) {
-        updateThresholdLbChange(col, newbound, mip->a_matrix_.value_[i],
-                                capacityThreshold_[mip->a_matrix_.index_[i]]);
+        updateCapacity(val, capacityThreshold_[row]);
         continue;
       }
 
-      if (mip->row_upper_[mip->a_matrix_.index_[i]] != kHighsInf &&
-          activitymininf_[mip->a_matrix_.index_[i]] == 0 &&
-          activitymin_[mip->a_matrix_.index_[i]] -
-                  mip->row_upper_[mip->a_matrix_.index_[i]] >
+      if (mip->row_upper_[row] != kHighsInf &&
+          activitymininf_[row] == 0 &&
+          activitymin_[row] -
+                  mip->row_upper_[row] >
               mipsolver->mipdata_->feastol) {
         mipsolver->mipdata_->debugSolution.nodePruned(*this);
         infeasible_ = true;
         infeasible_pos = domchgstack_.size();
-        infeasible_reason = Reason::modelRowUpper(mip->a_matrix_.index_[i]);
+        infeasible_reason = Reason::modelRowUpper(row);
         end = i + 1;
         break;
       }
 
-      if (activitymininf_[mip->a_matrix_.index_[i]] <= 1 &&
-          !propagateflags_[mip->a_matrix_.index_[i]] &&
-          mip->row_upper_[mip->a_matrix_.index_[i]] != kHighsInf)
-        markPropagate(mip->a_matrix_.index_[i]);
+      if (activitymininf_[row] <= 1 &&
+          !propagateflags_[row] &&
+          mip->row_upper_[row] != kHighsInf)
+        markPropagate(row);
     } else {
       HighsCDouble deltamax =
-          computeDelta(mip->a_matrix_.value_[i], oldbound, newbound, -kHighsInf,
-                       activitymaxinf_[mip->a_matrix_.index_[i]]);
-      activitymax_[mip->a_matrix_.index_[i]] += deltamax;
+          change.apply(val, activitymaxinf_[row]);
+      activitymax_[row] += deltamax;
 
 #ifndef NDEBUG
       {
         HighsInt tmpinf;
         HighsCDouble tmpmaxact;
         computeMaxActivity(
-            mipsolver->mipdata_->ARstart_[mip->a_matrix_.index_[i]],
-            mipsolver->mipdata_->ARstart_[mip->a_matrix_.index_[i] + 1],
+            mipsolver->mipdata_->ARstart_[row],
+            mipsolver->mipdata_->ARstart_[row + 1],
             mipsolver->mipdata_->ARindex_.data(),
             mipsolver->mipdata_->ARvalue_.data(), tmpinf, tmpmaxact);
-        assert(std::fabs(double(activitymax_[mip->a_matrix_.index_[i]] -
+        assert(std::fabs(double(activitymax_[row] -
                                 tmpmaxact)) <= mipsolver->mipdata_->feastol);
-        assert(tmpinf == activitymaxinf_[mip->a_matrix_.index_[i]]);
+        assert(tmpinf == activitymaxinf_[row]);
       }
 #endif
 
       if (recordRedundantRows_ &&
-          mip->row_lower_[mip->a_matrix_.index_[i]] == -kHighsInf &&
-          mip->row_upper_[mip->a_matrix_.index_[i]] != kHighsInf)
-        updateRedundantRows(mip->a_matrix_.index_[i]);
+          mip->row_lower_[row] == -kHighsInf &&
+          mip->row_upper_[row] != kHighsInf)
+        updateRedundantRows(row);
 
       if (deltamax >= 0) {
-        updateThresholdLbChange(col, newbound, mip->a_matrix_.value_[i],
-                                capacityThreshold_[mip->a_matrix_.index_[i]]);
+        updateCapacity(val, capacityThreshold_[row]);
         continue;
       }
 
-      if (mip->row_lower_[mip->a_matrix_.index_[i]] != -kHighsInf &&
-          activitymaxinf_[mip->a_matrix_.index_[i]] == 0 &&
-          mip->row_lower_[mip->a_matrix_.index_[i]] -
-                  activitymax_[mip->a_matrix_.index_[i]] >
+      if (mip->row_lower_[row] != -kHighsInf &&
+          activitymaxinf_[row] == 0 &&
+          mip->row_lower_[row] -
+                  activitymax_[row] >
               mipsolver->mipdata_->feastol) {
         mipsolver->mipdata_->debugSolution.nodePruned(*this);
         infeasible_ = true;
         infeasible_pos = domchgstack_.size();
-        infeasible_reason = Reason::modelRowLower(mip->a_matrix_.index_[i]);
+        infeasible_reason = Reason::modelRowLower(row);
         end = i + 1;
         break;
       }
 
-      if (activitymaxinf_[mip->a_matrix_.index_[i]] <= 1 &&
-          !propagateflags_[mip->a_matrix_.index_[i]] &&
-          mip->row_lower_[mip->a_matrix_.index_[i]] != -kHighsInf)
-        markPropagate(mip->a_matrix_.index_[i]);
+      if (activitymaxinf_[row] <= 1 &&
+          !propagateflags_[row] &&
+          mip->row_lower_[row] != -kHighsInf)
+        markPropagate(row);
     }
   }
 
@@ -1958,110 +2015,139 @@ void HighsDomain::updateActivityUbChange(HighsInt col, double oldbound,
     if (infeasible_) return;
   }
 
-  for (HighsInt i = start; i != end; ++i) {
-    if (mip->a_matrix_.value_[i] > 0) {
+  const ModelBoundChange change(oldbound, newbound, kHighsInf);
+  const double opposite = col_lower_[col];
+  bool ready = false;
+  double range = 0;
+  auto updateCapacity = [&](double val, double& threshold) {
+    if (newbound == opposite) return;
+    const double tol = mipsolver->mipdata_->feastol;
+    if (!ready) {
+      range = boundRange(newbound, opposite, tol, variableType(col));
+      ready = true;
+    }
+    threshold = std::max({threshold, std::fabs(val) * range, tol});
+  };
+  HighsInt next = start;
+#ifdef NDEBUG
+  // Relaxing by an exact unit cannot make a row infeasible. Stop at
+  // the first exceptional coefficient. Keep start for a cut rollback.
+  if (change.unit > 0 && !recordRedundantRows_) {
+    for (; next != end; ++next) {
+      const double val = mip->a_matrix_.value_[next];
+      if (!ModelBoundChange::safeCoefficient(val)) break;
+      const HighsInt row = mip->a_matrix_.index_[next];
+      const HighsCDouble delta(change.unit * val);
+      if (val > 0)
+        activitymax_[row] += delta;
+      else
+        activitymin_[row] += delta;
+      updateCapacity(val, capacityThreshold_[row]);
+    }
+  }
+#endif
+  for (HighsInt i = next; i != end; ++i) {
+    const HighsInt row = mip->a_matrix_.index_[i];
+    const double val = mip->a_matrix_.value_[i];
+    if (val > 0) {
       HighsCDouble deltamax =
-          computeDelta(mip->a_matrix_.value_[i], oldbound, newbound, kHighsInf,
-                       activitymaxinf_[mip->a_matrix_.index_[i]]);
-      activitymax_[mip->a_matrix_.index_[i]] += deltamax;
+          change.apply(val, activitymaxinf_[row]);
+      activitymax_[row] += deltamax;
 
 #ifndef NDEBUG
       {
         HighsInt tmpinf;
         HighsCDouble tmpmaxact;
         computeMaxActivity(
-            mipsolver->mipdata_->ARstart_[mip->a_matrix_.index_[i]],
-            mipsolver->mipdata_->ARstart_[mip->a_matrix_.index_[i] + 1],
+            mipsolver->mipdata_->ARstart_[row],
+            mipsolver->mipdata_->ARstart_[row + 1],
             mipsolver->mipdata_->ARindex_.data(),
             mipsolver->mipdata_->ARvalue_.data(), tmpinf, tmpmaxact);
-        assert(std::fabs(double(activitymax_[mip->a_matrix_.index_[i]] -
+        assert(std::fabs(double(activitymax_[row] -
                                 tmpmaxact)) <= mipsolver->mipdata_->feastol);
-        assert(tmpinf == activitymaxinf_[mip->a_matrix_.index_[i]]);
+        assert(tmpinf == activitymaxinf_[row]);
       }
 #endif
 
       if (recordRedundantRows_ &&
-          mip->row_lower_[mip->a_matrix_.index_[i]] == -kHighsInf &&
-          mip->row_upper_[mip->a_matrix_.index_[i]] != kHighsInf)
-        updateRedundantRows(mip->a_matrix_.index_[i]);
+          mip->row_lower_[row] == -kHighsInf &&
+          mip->row_upper_[row] != kHighsInf)
+        updateRedundantRows(row);
 
       if (deltamax >= 0) {
-        updateThresholdUbChange(col, newbound, mip->a_matrix_.value_[i],
-                                capacityThreshold_[mip->a_matrix_.index_[i]]);
+        updateCapacity(val, capacityThreshold_[row]);
         continue;
       }
 
-      if (mip->row_lower_[mip->a_matrix_.index_[i]] != -kHighsInf &&
-          activitymaxinf_[mip->a_matrix_.index_[i]] == 0 &&
-          mip->row_lower_[mip->a_matrix_.index_[i]] -
-                  activitymax_[mip->a_matrix_.index_[i]] >
+      if (mip->row_lower_[row] != -kHighsInf &&
+          activitymaxinf_[row] == 0 &&
+          mip->row_lower_[row] -
+                  activitymax_[row] >
               mipsolver->mipdata_->feastol) {
         mipsolver->mipdata_->debugSolution.nodePruned(*this);
         infeasible_ = true;
         infeasible_pos = domchgstack_.size();
-        infeasible_reason = Reason::modelRowLower(mip->a_matrix_.index_[i]);
+        infeasible_reason = Reason::modelRowLower(row);
         end = i + 1;
         break;
       }
 
-      if (activitymaxinf_[mip->a_matrix_.index_[i]] <= 1 &&
-          !propagateflags_[mip->a_matrix_.index_[i]] &&
-          mip->row_lower_[mip->a_matrix_.index_[i]] != -kHighsInf) {
-        markPropagate(mip->a_matrix_.index_[i]);
-        // propagateflags_[mip->a_matrix_.index_[i]] = 1;
-        // propagateinds_.push_back(mip->a_matrix_.index_[i]);
+      if (activitymaxinf_[row] <= 1 &&
+          !propagateflags_[row] &&
+          mip->row_lower_[row] != -kHighsInf) {
+        markPropagate(row);
+        // propagateflags_[row] = 1;
+        // propagateinds_.push_back(row);
       }
     } else {
       HighsCDouble deltamin =
-          computeDelta(mip->a_matrix_.value_[i], oldbound, newbound, kHighsInf,
-                       activitymininf_[mip->a_matrix_.index_[i]]);
-      activitymin_[mip->a_matrix_.index_[i]] += deltamin;
+          change.apply(val, activitymininf_[row]);
+      activitymin_[row] += deltamin;
 
 #ifndef NDEBUG
       {
         HighsInt tmpinf;
         HighsCDouble tmpminact;
         computeMinActivity(
-            mipsolver->mipdata_->ARstart_[mip->a_matrix_.index_[i]],
-            mipsolver->mipdata_->ARstart_[mip->a_matrix_.index_[i] + 1],
+            mipsolver->mipdata_->ARstart_[row],
+            mipsolver->mipdata_->ARstart_[row + 1],
             mipsolver->mipdata_->ARindex_.data(),
             mipsolver->mipdata_->ARvalue_.data(), tmpinf, tmpminact);
-        assert(std::fabs(double(activitymin_[mip->a_matrix_.index_[i]] -
+        assert(std::fabs(double(activitymin_[row] -
                                 tmpminact)) <= mipsolver->mipdata_->feastol);
-        assert(tmpinf == activitymininf_[mip->a_matrix_.index_[i]]);
+        assert(tmpinf == activitymininf_[row]);
       }
 #endif
 
       if (recordRedundantRows_ &&
-          mip->row_lower_[mip->a_matrix_.index_[i]] != -kHighsInf &&
-          mip->row_upper_[mip->a_matrix_.index_[i]] == kHighsInf)
-        updateRedundantRows(mip->a_matrix_.index_[i]);
+          mip->row_lower_[row] != -kHighsInf &&
+          mip->row_upper_[row] == kHighsInf)
+        updateRedundantRows(row);
 
       if (deltamin <= 0) {
-        updateThresholdUbChange(col, newbound, mip->a_matrix_.value_[i],
-                                capacityThreshold_[mip->a_matrix_.index_[i]]);
+        updateCapacity(val, capacityThreshold_[row]);
         continue;
       }
 
-      if (mip->row_upper_[mip->a_matrix_.index_[i]] != kHighsInf &&
-          activitymininf_[mip->a_matrix_.index_[i]] == 0 &&
-          activitymin_[mip->a_matrix_.index_[i]] -
-                  mip->row_upper_[mip->a_matrix_.index_[i]] >
+      if (mip->row_upper_[row] != kHighsInf &&
+          activitymininf_[row] == 0 &&
+          activitymin_[row] -
+                  mip->row_upper_[row] >
               mipsolver->mipdata_->feastol) {
         mipsolver->mipdata_->debugSolution.nodePruned(*this);
         infeasible_ = true;
         infeasible_pos = domchgstack_.size();
-        infeasible_reason = Reason::modelRowUpper(mip->a_matrix_.index_[i]);
+        infeasible_reason = Reason::modelRowUpper(row);
         end = i + 1;
         break;
       }
 
-      if (activitymininf_[mip->a_matrix_.index_[i]] <= 1 &&
-          !propagateflags_[mip->a_matrix_.index_[i]] &&
-          mip->row_upper_[mip->a_matrix_.index_[i]] != kHighsInf) {
-        markPropagate(mip->a_matrix_.index_[i]);
-        // propagateflags_[mip->a_matrix_.index_[i]] = 1;
-        // propagateinds_.push_back(mip->a_matrix_.index_[i]);
+      if (activitymininf_[row] <= 1 &&
+          !propagateflags_[row] &&
+          mip->row_upper_[row] != kHighsInf) {
+        markPropagate(row);
+        // propagateflags_[row] = 1;
+        // propagateinds_.push_back(row);
       }
     }
   }
