@@ -348,52 +348,57 @@ class JumpMove {
     //        lower,
     //        upper, problem.vars[varIdx].coeffs.size());
 
-    for (auto& cell : problem.vars[varIdx].coeffs) {
-      auto& constraint = problem.constraints[cell.idx];
-
-      // An equality contributes three intervals in this order.
-      const double inf = std::numeric_limits<double>::infinity();
-      std::pair<double, double> constraintBounds[3];
-      int count = 0;
-      if (constraint.sense == RowType::Lte)
-        constraintBounds[count++] = {-inf, constraint.rhs};
-      else if (constraint.sense == RowType::Gte)
-        constraintBounds[count++] = {constraint.rhs, inf};
-      else {
-        constraintBounds[count++] = {-inf, constraint.rhs};
-        constraintBounds[count++] = {constraint.rhs, constraint.rhs};
-        constraintBounds[count++] = {constraint.rhs, inf};
-      }
-
-      for (int i = 0; i < count; ++i) {
-        const auto& bound = constraintBounds[i];
-        double residualIncumbent =
-            constraint.incumbentLhs - cell.coeff * varIncumbentValue;
-
-        std::pair<double, double> validRange = {
-            ((1.0 / cell.coeff) * (bound.first - residualIncumbent)),
-            ((1.0 / cell.coeff) * (bound.second - residualIncumbent)),
-        };
-
-        if (problem.vars[varIdx].vartype == VarType::Integer)
-          validRange = {
-              std::ceil(validRange.first - equalityTolerance),
-              std::floor(validRange.second + equalityTolerance),
-          };
-
-        if (validRange.first > validRange.second) continue;
-
-        if (validRange.first > currentValue) {
+const bool integer = problem.vars[varIdx].vartype == VarType::Integer;
+    const double inf = std::numeric_limits<double>::infinity();
+    for (const auto& cell : problem.vars[varIdx].coeffs) {
+      const auto& constraint = problem.constraints[cell.idx];
+      const double residual =
+          constraint.incumbentLhs - cell.coeff * varIncumbentValue;
+      const double inv = 1.0 / cell.coeff;
+      const double endpoint = inv * (constraint.rhs - residual);
+      const auto addInterval = [&](double first, double second) {
+        if (first > second) return;
+        if (first > currentValue) {
           currentSlope -= constraint.weight;
-          if (validRange.first < upper)
-            bestShiftBuffer.emplace_back(validRange.first, constraint.weight);
+          if (first < upper)
+            bestShiftBuffer.emplace_back(first, constraint.weight);
         }
-
-        if (validRange.second <= currentValue) {
+        if (second <= currentValue) {
           currentSlope += constraint.weight;
-        } else if (validRange.second < upper)
-          bestShiftBuffer.emplace_back(validRange.second, constraint.weight);
+        } else if (second < upper) {
+          bestShiftBuffer.emplace_back(second, constraint.weight);
+        }
+      };
+
+      // With a finite residual and finite nonzero reciprocal, the
+      // unbounded endpoint stays infinite, including after rounding.
+      // Preserve the original endpoint order for negative coefficients.
+      if (constraint.sense != RowType::Equal && std::isfinite(residual) &&
+          std::isfinite(inv) && inv != 0.0 && std::isfinite(equalityTolerance)) {
+        const double unbounded = std::copysign(inf, inv);
+        if (constraint.sense == RowType::Lte)
+          addInterval(-unbounded, integer ? std::floor(endpoint + equalityTolerance)
+                                          : endpoint);
+        else
+          addInterval(integer ? std::ceil(endpoint - equalityTolerance)
+                              : endpoint, unbounded);
+        continue;
       }
+
+      // Equalities contribute three intervals in this order.
+      const auto fullInterval = [&](double lb, double ub) {
+        double first = inv * (lb - residual);
+        double second = inv * (ub - residual);
+        if (integer) {
+          first = std::ceil(first - equalityTolerance);
+          second = std::floor(second + equalityTolerance);
+        }
+        addInterval(first, second);
+      };
+      if (constraint.sense != RowType::Gte) fullInterval(-inf, constraint.rhs);
+      if (constraint.sense == RowType::Equal)
+        fullInterval(constraint.rhs, constraint.rhs);
+      if (constraint.sense != RowType::Lte) fullInterval(constraint.rhs, inf);
     }
 
     if (std::isfinite(lower)) {
