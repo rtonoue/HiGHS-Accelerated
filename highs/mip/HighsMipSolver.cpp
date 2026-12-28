@@ -31,6 +31,7 @@
 
 #include "cds_stage.h"
 #include "live507.h"
+#include "tree_rins.h"
 
 using std::fabs;
 
@@ -190,6 +191,9 @@ void HighsMipSolver::run() {
       &mipdata_->getPseudoCost());
 
   HighsMipWorker& master_worker = mipdata_->workers[0];
+  // One decision per solve, shared read-only by all workers and restarts.
+  const bool skip_binary_tree_rins = earlymip::skipBinaryTreeRins(
+      *this, std::getenv("EARLYMIP_TREE_RINS"));
 
 restart:
   if (modelstatus_ == HighsModelStatus::kNotset) {
@@ -816,7 +820,7 @@ restart:
           profiling_->stop(kMipClockDiveRens);
       }
     } else {
-      if (options_mip_->mip_heuristic_run_rins) {
+      if (options_mip_->mip_heuristic_run_rins && !skip_binary_tree_rins) {
         if (!mipdata_->parallelLockActive())
           profiling_->start(kMipClockDiveRins);
         mipdata_->heuristics.RINS(
