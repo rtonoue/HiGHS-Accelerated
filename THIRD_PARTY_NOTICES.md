@@ -1,20 +1,36 @@
 # Third Party Licenses and Acknowledgements
 
-The majority of the HiGHS source code is available under the [MIT license](https://opensource.org/license/MIT).
+HiGHS is distributed under the [MIT license](LICENSE.txt). The components
+below retain their own licenses and notices.
 
-Code in the `/extern` directory was originally developed by third-parties and is
-licensed under additional licenses.
+## Distribution checklist
+
+- Preserve the HiGHS copyright and permission notice in [LICENSE.txt](LICENSE.txt).
+- For a build that includes the POPSO code, ship [highs/cds/LICENSE](highs/cds/LICENSE)
+  and [highs/cds/NOTICE](highs/cds/NOTICE) together. Retain attribution notices
+  in source distributions and prominently mark files you change.
+- Include the notices required by the other components in your build. For the
+  CLI, these include the copyright, conditions and disclaimer at the top of
+  [CLI11.hpp](extern/cli11/CLI11.hpp). The LP file reader also has its own
+  [MIT notice](highs/io/filereaderlp/LICENSE).
+- Check the final archive. Copying the executable alone omits license files.
+  The inherited CPack configuration can produce an archive with a `-mit`
+  suffix even when it contains POPSO code. The CMake install rules and
+  Python packaging metadata do not automatically include the POPSO license
+  and NOTICE.
 
 ## POPSO
 
-The conflict-search helper in [highs/cds](highs/cds) uses portions of POPSO
+The sources in [highs/cds/src](highs/cds/src) are adapted from POPSO
 0.19.0, copyright 2026 Marcin Polkowski, distributed under the
 [Apache License, Version 2.0](highs/cds/LICENSE). See [NOTICE](highs/cds/NOTICE).
 
 The adaptation isolates the conflict search, propagation and linear feasibility
 checks, uses a private namespace, fixes experimental settings to their defaults
 and adds cancellation and work limits. Modified upstream files carry a notice.
-HiGHS checks candidate solutions before accepting them.
+The [adapter](highs/cds/cds.cpp) passes candidates to HiGHS for validation.
+The POPSO code is linked into the solver even when the helper is disabled
+at runtime or HiPO is turned off.
 
 ## amd
 
@@ -31,7 +47,7 @@ To avoid compiling this code into HiGHS, use `-DHIPO=OFF` (the default value).
 
 ## cli
 
-The source code in `/extern/CLI11.hpp` is distributed under a license stated in the source code. Although the license is not named, the text appears to correspond to the [BSD-3 license](https://opensource.org/license/bsd-3-clause).
+The source code in [extern/cli11/CLI11.hpp](extern/cli11/CLI11.hpp) is distributed under the terms printed at the top of that file.
 
 The upstream source code is available at:
 
