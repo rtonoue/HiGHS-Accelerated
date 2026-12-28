@@ -1847,6 +1847,63 @@ static HighsInt forwardLower512(HighsInt n, const HighsInt* row,
 }
 #endif
 
+static inline void finishLower(
+    HighsInt first, HighsInt num_row, const HighsInt* l_pivot_index,
+    const HighsInt* l_start, const HighsInt* l_index, const double* l_value,
+    HighsInt* rhs_index, double* rhs_array, HighsInt& rhs_count) {
+  for (HighsInt i = first; i < num_row; i++) {
+    HighsInt pivotRow = l_pivot_index[i];
+    const double pivot_multiplier = rhs_array[pivotRow];
+    if (fabs(pivot_multiplier) > kHighsTiny) {
+      rhs_index[rhs_count++] = pivotRow;
+      const HighsInt start = l_start[i];
+      const HighsInt end = l_start[i + 1];
+      for (HighsInt k = start; k < end; k++)
+        rhs_array[l_index[k]] -= pivot_multiplier * l_value[k];
+    } else
+      rhs_array[pivotRow] = 0;
+  }
+}
+
+// The input was gathered into a fully zeroed array. Until the first
+// listed pivot with a nonempty column, no row can reach any other row.
+// Only the listed entries can require a write, in pivot order.
+static inline void startLowerFromColumn(
+    HVector& rhs, HighsInt num_row, const HighsInt* lookup,
+    const HighsInt* pivot, const HighsInt* start, const HighsInt* index,
+    const double* value) {
+  HighsInt first = num_row;
+  HighsInt positions[8];
+  HighsInt used = 0;
+  assert(rhs.count >= 0 && rhs.count <= 8);
+  for (HighsInt k = 0; k < rhs.count; ++k) {
+    const HighsInt i = lookup[rhs.index[k]];
+    if (i >= first) continue;
+    if (start[i] != start[i + 1]) {
+      first = i;
+      continue;
+    }
+    HighsInt j = used++;
+    while (j > 0 && positions[j - 1] > i) {
+      positions[j] = positions[j - 1];
+      --j;
+    }
+    positions[j] = i;
+  }
+  HighsInt count = 0;
+  for (HighsInt k = 0; k < used && positions[k] < first; ++k) {
+    if (k && positions[k] == positions[k - 1]) continue;
+    const HighsInt row = pivot[positions[k]];
+    if (fabs(rhs.array[row]) > kHighsTiny)
+      rhs.index[count++] = row;
+    else
+      rhs.array[row] = 0;
+  }
+  finishLower(first, num_row, pivot, start, index, value, rhs.index.data(),
+              rhs.array.data(), count);
+  rhs.count = count;
+}
+
 void HFactor::ftranL(HVector& rhs, const double expected_density,
                      HighsTimerClock* factor_timer_clock_pointer) const {
   FactorTimer factor_timer;
@@ -1883,18 +1940,8 @@ void HFactor::ftranL(HVector& rhs, const double expected_density,
       first = forwardLower512(num_row, l_pivot_index.data(), l_start,
                               rhs_index, rhs_array, rhs_count);
 #endif
-    for (HighsInt i = first; i < num_row; i++) {
-      HighsInt pivotRow = l_pivot_index[i];
-      const double pivot_multiplier = rhs_array[pivotRow];
-      if (fabs(pivot_multiplier) > kHighsTiny) {
-        rhs_index[rhs_count++] = pivotRow;
-        const HighsInt start = l_start[i];
-        const HighsInt end = l_start[i + 1];
-        for (HighsInt k = start; k < end; k++)
-          rhs_array[l_index[k]] -= pivot_multiplier * l_value[k];
-      } else
-        rhs_array[pivotRow] = 0;
-    }
+    finishLower(first, num_row, l_pivot_index.data(), l_start, l_index,
+                l_value, rhs_index, rhs_array, rhs_count);
     // Save the count
     rhs.count = rhs_count;
     factor_timer.stop(FactorFtranLowerSps, factor_timer_clock_pointer);
@@ -2135,14 +2182,21 @@ bool HFactor::canPairFtran(double density_a, double density_b) const {
 }
 
 void HFactor::ftranPair(HVector& rhs, double density_a, HVector& rhs2,
-                        double density_b) const {
+                        double density_b, bool fresh_column) const {
   if (&rhs == &rhs2 || rhs.count < 0 || rhs2.count < 0 ||
       !canPairFtran(density_a, density_b)) {
     ftranCall(rhs, density_a);
     ftranCall(rhs2, density_b);
     return;
   }
-  ftranL(rhs, density_a, nullptr);
+  if (fresh_column && num_row >= 16 && rhs.count <= 8 &&
+      (rhs.count * inv_num_row > kHyperCancel || density_a > kHyperFtranL)) {
+    startLowerFromColumn(rhs, num_row, l_pivot_lookup.data(),
+                         l_pivot_index.data(), l_start.data(), l_index.data(),
+                         l_value.data());
+  } else {
+    ftranL(rhs, density_a, nullptr);
+  }
   ftranFT(rhs);
   compactForUpdate(rhs);
   ftranL(rhs2, density_b, nullptr);

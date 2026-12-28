@@ -1296,11 +1296,16 @@ void HEkkDual::iterate() {
       ekk_instance_.options_->highs_debug_level <= kHighsDebugLevelCheap &&
       pair_factor.canPairFtran(pair_info.col_aq_density,
                                pair_info.row_DSE_density)) {
+    // Only the full-clear branch of HVectorBase::clear guarantees +0
+    // even for entries absent from the old index list.
+    const bool fresh_column =
+        col_aq.count < 0 || col_aq.count > col_aq.size * 0.3;
+    if (fresh_column) col_aq.count = -1;  // Request an explicit full clear.
     col_aq.clear();
     col_aq.packFlag = true;
     a_matrix->collectAj(col_aq, variable_in, 1);
     pair_factor.ftranPair(col_aq, pair_info.col_aq_density, row_ep,
-                          pair_info.row_DSE_density);
+                          pair_info.row_DSE_density, fresh_column);
     ekk_instance_.updateOperationResultDensity(
         double(col_aq.count) * inv_solver_num_row, pair_info.col_aq_density);
     alpha_col = col_aq.array[row_out];

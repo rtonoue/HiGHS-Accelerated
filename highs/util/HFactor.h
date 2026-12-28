@@ -214,8 +214,10 @@ class HFactor {
   // Two independent RHS on the same FT basis, both known to take
   // the ordinary upper solve. Used only by serial dual simplex.
   bool canPairFtran(double density_a, double density_b) const;
+  // Set fresh_column only if the first RHS was built on a fully
+  // zeroed array, with every touched row listed in its index.
   void ftranPair(HVector& a, double density_a, HVector& b,
-                 double density_b) const;
+                 double density_b, bool fresh_column = false) const;
 
   void ftranCall(std::vector<double>& vector,
                  HighsTimerClock* factor_timer_clock_pointer = NULL);
