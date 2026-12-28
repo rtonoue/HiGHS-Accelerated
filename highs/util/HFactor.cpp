@@ -1739,6 +1739,92 @@ void HFactor::btranL(HVector& rhs, const double expected_density,
   factor_timer.stop(FactorBtranLower, factor_timer_clock_pointer);
 }
 
+#if !defined(EARLYMIP_DISABLE_SIMD) && !defined(_MSC_VER) && \
+    defined(__x86_64__) && defined(__GNUC__) && !defined(HIGHSINT64) && \
+    !defined(__FAST_MATH__)
+#include <immintrin.h>
+#define EARLYMIP_TIGHT_AVX2
+namespace {
+__attribute__((target("avx2,no-popcnt")))
+static void tightAvx2(HVector& rhs) {
+  const HighsInt n = rhs.count;
+  HighsInt* index = rhs.index.data();
+  double* array = rhs.array.data();
+  HighsInt used = 0;
+  HighsInt i = 0;
+  const __m256d sign = _mm256_set1_pd(-0.0);
+  const __m256d tiny = _mm256_set1_pd(kHighsTiny);
+  for (; n - i >= 8; i += 8) {
+    const __m256i rows = _mm256_loadu_si256(
+        reinterpret_cast<const __m256i*>(index + i));
+    const __m256d a = _mm256_i32gather_pd(array, _mm256_castsi256_si128(rows), 8);
+    const __m256d b = _mm256_i32gather_pd(array, _mm256_extracti128_si256(rows, 1), 8);
+    const __m256d keepA = _mm256_cmp_pd(_mm256_andnot_pd(sign, a), tiny, _CMP_GE_OQ);
+    const __m256d keepB = _mm256_cmp_pd(_mm256_andnot_pd(sign, b), tiny, _CMP_GE_OQ);
+    if (_mm256_movemask_pd(_mm256_and_pd(keepA, keepB)) == 15) {
+      // Load all eight before the possibly overlapping store.
+      if (used != i)
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(index + used), rows);
+      used += 8;
+    } else {
+      // Replay in order, including any repeated index and unordered value.
+      for (HighsInt j = i; j < i + 8; ++j) {
+        const HighsInt row = index[j];
+        if (std::abs(array[row]) >= kHighsTiny)
+          index[used++] = row;
+        else
+          array[row] = 0.0;
+      }
+    }
+  }
+  for (; i < n; ++i) {
+    const HighsInt row = index[i];
+    if (std::abs(array[row]) >= kHighsTiny)
+      index[used++] = row;
+    else
+      array[row] = 0.0;
+  }
+  rhs.count = used;
+}
+}  // namespace
+#endif
+
+namespace {
+// Both FT solves request the packed values immediately after tight().
+// Consume a retained value once, before advancing to the next sparse index.
+static inline void compactForUpdate(HVector& rhs) {
+#ifdef EARLYMIP_TIGHT_AVX2
+  if (!rhs.packFlag && rhs.count >= 8 && __builtin_cpu_supports("avx2")) {
+    tightAvx2(rhs);
+    return;
+  }
+#endif
+  if (!rhs.packFlag || rhs.count < 0) {
+    rhs.tight();
+    if (rhs.packFlag) rhs.pack();
+    return;
+  }
+  const HighsInt n = rhs.count;
+  HighsInt used = 0;
+  for (HighsInt i = 0; i < n; ++i) {
+    const HighsInt row = rhs.index[i];
+    const double value = rhs.array[row];
+    if (std::abs(value) >= kHighsTiny) {
+      // The prefix before the first removal is already in place.
+      if (used != i) rhs.index[used] = row;
+      rhs.packIndex[used] = row;
+      rhs.packValue[used] = value;
+      ++used;
+    } else {
+      rhs.array[row] = 0.0;
+    }
+  }
+  rhs.packFlag = false;
+  rhs.packCount = used;
+  rhs.count = used;
+}
+}  // namespace
+
 void HFactor::ftranU(HVector& rhs, const double expected_density,
                      HighsTimerClock* factor_timer_clock_pointer) const {
   assert(rhs.count >= 0);
@@ -1748,8 +1834,7 @@ void HFactor::ftranU(HVector& rhs, const double expected_density,
   if (update_method == kUpdateMethodFt) {
     factor_timer.start(FactorFtranUpperFT, factor_timer_clock_pointer);
     ftranFT(rhs);
-    rhs.tight();
-    rhs.pack();
+    compactForUpdate(rhs);
     factor_timer.stop(FactorFtranUpperFT, factor_timer_clock_pointer);
   } else if (update_method == kUpdateMethodMpf) {
     assert(!(update_method == kUpdateMethodMpf));
@@ -1926,8 +2011,7 @@ void HFactor::btranU(HVector& rhs, const double expected_density,
   assert(rhs.count >= 0);
   if (update_method == kUpdateMethodFt) {
     factor_timer.start(FactorBtranUpperFT, factor_timer_clock_pointer);
-    rhs.tight();
-    rhs.pack();
+    compactForUpdate(rhs);
     btranFT(rhs);
     rhs.tight();
     factor_timer.stop(FactorBtranUpperFT, factor_timer_clock_pointer);
