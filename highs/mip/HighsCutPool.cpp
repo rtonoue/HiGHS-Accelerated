@@ -308,6 +308,15 @@ void HighsCutPool::separate(const std::vector<double>& sol,
     --agelim;
   }
 
+  // Accumulate four independent rows in parallel on this thread. Addition
+  // order within a row is unchanged. Deleting a cut only invalidates its
+  // own slot; no other row, RHS or LP value changes during this scan.
+  // Keep scoring, age updates and expiry in the original slot order.
+#ifndef NDEBUG
+  HighsInt slots[4];
+#endif
+  HighsInt starts[4], ends[4], next = 0, batch = 0;
+  double sums[4];
   for (HighsInt i = 0; i < nrows; ++i) {
     // cuts with an age of -1 are already in the LP and are therefore skipped
     // Warning: Parallel case tries to add cuts already in current LP.
@@ -318,14 +327,36 @@ void HighsCutPool::separate(const std::vector<double>& sol,
     HighsInt start = matrix_.getRowStart(i);
     HighsInt end = matrix_.getRowEnd(i);
 
-    double viol(-rhs_[i]);
-
-    for (HighsInt j = start; j != end; ++j) {
-      HighsInt col = ARindex[j];
-      double solval = sol[col];
-
-      viol += ARvalue[j] * solval;
+    if (next == batch) {
+      next = batch = 0;
+      HighsInt len = end - start;
+      for (HighsInt r = i; r < nrows && batch < 4; ++r) {
+        if (ages_[r] < 0) continue;
+#ifndef NDEBUG
+        slots[batch] = r;
+#endif
+        starts[batch] = matrix_.getRowStart(r);
+        ends[batch] = matrix_.getRowEnd(r);
+        len = std::min(len, ends[batch] - starts[batch]);
+        sums[batch++] = -rhs_[r];
+      }
+      // Interleave the shared prefix and finish each tail separately.
+      if (batch == 4) {
+        for (HighsInt t = 0; t < len; ++t) {
+          for (int b = 0; b < 4; ++b) {
+            const HighsInt j = starts[b] + t;
+            sums[b] += ARvalue[j] * sol[ARindex[j]];
+          }
+        }
+      } else {
+        len = 0;
+      }
+      for (HighsInt b = 0; b < batch; ++b)
+        for (HighsInt j = starts[b] + len; j != ends[b]; ++j)
+          sums[b] += ARvalue[j] * sol[ARindex[j]];
     }
+    assert(slots[next] == i);
+    const double viol = sums[next++];
 
     // if the cut is not violated more than feasibility tolerance
     // we skip it and increase its age, otherwise we reset its age
