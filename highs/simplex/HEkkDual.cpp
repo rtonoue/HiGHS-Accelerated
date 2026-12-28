@@ -432,8 +432,12 @@ void HEkkDual::initialiseInstance() {
   row_ep.setup(solver_num_row);
   setupPriceVector(row_ap, solver_num_col);
 
-  dev_row_ep.setup(solver_num_row);
-  dev_col_DSE.setup(solver_num_row);
+  // Neither diagnostic vector is used. Keep them empty and initialize
+  // their scalars without allocating row-sized arrays.
+  dev_row_ep.size = dev_row_ep.packCount = 0;
+  dev_row_ep.clearScalars();
+  dev_col_DSE.size = dev_col_DSE.packCount = 0;
+  dev_col_DSE.clearScalars();
 
   // Setup other buffers
   dualRow.setup();
