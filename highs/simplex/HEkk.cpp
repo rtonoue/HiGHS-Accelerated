@@ -3445,7 +3445,7 @@ void HEkk::computeSimplexDualInfeasible() {
     const double lower = info_.workLower_[iCol];
     const double upper = info_.workUpper_[iCol];
     double dual_infeasibility = 0;
-    if (highs_isInfinity(-lower) && highs_isInfinity(upper)) {
+    if (-lower >= kHighsInf && upper >= kHighsInf) {
       // Free: any nonzero dual value is infeasible
       dual_infeasibility = fabs(dual);
     } else {
