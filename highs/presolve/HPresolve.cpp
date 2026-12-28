@@ -4976,6 +4976,9 @@ HPresolve::Result HPresolve::dualFixing(HighsPostsolveStack& postsolve_stack,
   // lambda for variable substitution
   auto substituteCol = [&](HighsInt col, HighsInt row, HighsInt direction,
                            double colBound, double otherColBound) {
+    // Only explicit binary columns can be substitution candidates.
+    // Avoid collecting and scanning the row when there are none.
+    if (rowsizeInteger[row] == 0) return Result::kOk;
     // check lhs and rhs for finiteness
     bool lhsFinite = model->row_lower_[row] != -kHighsInf;
     bool rhsFinite = model->row_upper_[row] != kHighsInf;
