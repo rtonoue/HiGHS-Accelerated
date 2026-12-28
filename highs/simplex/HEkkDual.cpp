@@ -207,9 +207,12 @@ HighsStatus HEkkDual::solveWithInitialDual(
   // Resize the copy of scattered edge weights for backtracking
   info.backtracking_basis_edge_weight_.resize(solver_num_tot);
 
+  HighsInt perturbed_count = -1;
+  const bool ordinary_btran = info.dual_col_density > kHyperBtranU &&
+                              info.dual_col_density > kHyperBtranL;
   if (perturb_costs) {
     // Compute the dual values with perturbed costs
-    ekk_instance_.computeDual();
+    perturbed_count = ekk_instance_.computeDual();
     // Determine the number of dual infeasibilities after fixed
     // variable flips
     computeDualInfeasibilitiesWithFixedVariableFlips();
@@ -233,7 +236,12 @@ HighsStatus HEkkDual::solveWithInitialDual(
   //
   // The major solving loop
   //
+  bool first_phase = true;
   while (solve_phase) {
+    const bool fresh = first_phase && solve_phase == kSolvePhase2 &&
+                       reuse_initial_dual && perturb_costs && ordinary_btran &&
+                       info.update_count == 0 && !info.backtracking_;
+    first_phase = false;
     HighsInt it0 = ekk_instance_.iteration_count_;
     // When starting a new phase the (updated) dual objective function
     // value isn't known. Indicate this so that when the value
@@ -270,7 +278,7 @@ HighsStatus HEkkDual::solveWithInitialDual(
     } else if (solve_phase == kSolvePhase2) {
       // Phase 2
       analysis->simplexTimerStart(SimplexDualPhase2Clock);
-      solvePhase2();
+      startPhase2(fresh ? &perturbed_count : nullptr);
       analysis->simplexTimerStop(SimplexDualPhase2Clock);
       info.dual_phase2_iteration_count +=
           (ekk_instance_.iteration_count_ - it0);
@@ -851,7 +859,9 @@ void HEkkDual::solvePhase1() {
   return;
 }
 
-void HEkkDual::solvePhase2() {
+void HEkkDual::solvePhase2() { startPhase2(nullptr); }
+
+void HEkkDual::startPhase2(const HighsInt* first_btran) {
   // Performs dual phase 2 iterations. Returns solve_phase with value
   //
   // kSolvePhaseError => Solver error
@@ -916,7 +926,8 @@ void HEkkDual::solvePhase2() {
     // Outer loop of solvePhase2()
     // Rebuild all values, reinverting B if updates have been performed
     analysis->simplexTimerStart(IterateDualRebuildClock);
-    rebuild();
+    rebuildInitial(first_btran);
+    first_btran = nullptr;
     analysis->simplexTimerStop(IterateDualRebuildClock);
     if (solve_phase == kSolvePhaseError) {
       model_status = HighsModelStatus::kSolveError;
@@ -1050,7 +1061,9 @@ void HEkkDual::solvePhase2() {
   return;
 }
 
-void HEkkDual::rebuild() {
+void HEkkDual::rebuild() { rebuildInitial(nullptr); }
+
+void HEkkDual::rebuildInitial(const HighsInt* first_btran) {
   HighsSimplexInfo& info = ekk_instance_.info_;
   HighsSimplexStatus& status = ekk_instance_.status_;
   // Clear taboo flag from any bad basis changes
@@ -1107,8 +1120,21 @@ void HEkkDual::rebuild() {
     // Reset the knowledge of previous objective values
     //    debugUpdatedObjectiveValue(ekk_instance_, algorithm, -1, "");
   }
-  // Recompute dual solution
-  ekk_instance_.computeDual();
+  // Only the first phase 2 rebuild may still own the perturbed duals.
+  // The fixed-variable check did not apply flips or modify the costs.
+  const bool reuse_perturbed =
+      first_btran && !refactor_basis_matrix && !info.backtracking_ &&
+      info.update_count == 0 && solve_phase == kSolvePhase2 &&
+      info.dual_col_density > kHyperBtranU &&
+      info.dual_col_density > kHyperBtranL;
+  if (reuse_perturbed) {
+    if (*first_btran >= 0)
+      ekk_instance_.updateOperationResultDensity(
+          double(*first_btran) / solver_num_row, info.dual_col_density);
+    ekk_instance_.invalidateDualInfeasibilityRecord();
+  } else {
+    ekk_instance_.computeDual();
+  }
 
   if (info.backtracking_) {
     // If backtracking, may change phase, so drop out

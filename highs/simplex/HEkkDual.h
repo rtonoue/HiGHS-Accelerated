@@ -109,6 +109,12 @@ class HEkkDual {
 
   void rebuild();
 
+ private:
+  void startPhase2(const HighsInt* first_btran);
+  void rebuildInitial(const HighsInt* first_btran);
+
+ public:
+
   /**
    * @brief Remove perturbation and recompute the dual solution
    *
