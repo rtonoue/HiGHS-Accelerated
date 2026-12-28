@@ -327,37 +327,16 @@ bool HighsCutGeneration::separateLiftedMixedIntegerCover() {
 
   HighsInt l = -1;
 
-  std::vector<uint8_t> coverflag;
-  coverflag.resize(rowlen);
-  for (HighsInt i : cover) coverflag[i] = 1;
-
   auto comp = [&](HighsInt a, HighsInt b) { return vals[a] > vals[b]; };
   pdqsort_branchless(cover.begin(), cover.end(), comp);
 
-  std::vector<HighsCDouble> a;
-  std::vector<HighsCDouble> u;
+  // Only the contribution prefix is needed to score a candidate.
+  // Extend it in the original sorted order, once per requested term.
   std::vector<HighsCDouble> m;
-
-  a.resize(coversize);
-  u.resize(coversize + 1);
-  m.resize(coversize + 1);
-
-  HighsCDouble usum = 0.0;
+  m.reserve(coversize + 1);
+  m.emplace_back(0.0);
+  HighsInt computed = 0;
   HighsCDouble msum = 0.0;
-  // set up the partial sums of the upper bounds, and the contributions
-  for (HighsInt c = 0; c != coversize; ++c) {
-    HighsInt i = cover[c];
-
-    u[c] = usum;
-    m[c] = msum;
-    a[c] = vals[i];
-    double ub = upper[i];
-    usum += ub;
-    msum += ub * a[c];
-  }
-
-  u[coversize] = usum;
-  m[coversize] = msum;
 
   // determine which variable in the cover we want to create the MIR inequality
   // from which we lift we try to select a variable to have the highest chance
@@ -395,6 +374,11 @@ bool HighsCutGeneration::separateLiftedMixedIntegerCover() {
                          }) -
         cover.begin();
 
+    while (computed < cplusend) {
+      HighsInt idx = cover[computed++];
+      msum += upper[idx] * HighsCDouble(vals[idx]);
+      m.push_back(msum);
+    }
     HighsCDouble mcplus = m[cplusend];
     if (i < cplusend) mcplus -= mju;
 
@@ -416,9 +400,22 @@ bool HighsCutGeneration::separateLiftedMixedIntegerCover() {
   HighsCDouble mlu = upperl * al;
   HighsCDouble mu = mlu - lambda;
 
-  a.resize(bestlCplusend);
+  // Mark the complete cover before trimming it for lifting.
+  std::vector<uint8_t> coverflag;
+  coverflag.resize(rowlen);
+  for (HighsInt i : cover) coverflag[i] = 1;
+
+  std::vector<HighsCDouble> a(bestlCplusend);
+  std::vector<HighsCDouble> u(bestlCplusend + 1);
+  HighsCDouble usum = 0.0;
+  for (HighsInt c = 0; c < bestlCplusend; ++c) {
+    HighsInt idx = cover[c];
+    a[c] = vals[idx];
+    u[c] = usum;
+    usum += upper[idx];
+  }
+  u[bestlCplusend] = usum;
   cover.resize(bestlCplusend);
-  u.resize(bestlCplusend + 1);
   m.resize(bestlCplusend + 1);
 
   if (lpos < bestlCplusend) {
