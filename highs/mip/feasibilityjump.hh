@@ -123,10 +123,14 @@ struct Constraint {
 struct Move {
   double value;
   double score;
+  // Only the moving variable changes its incumbent. Its move is
+  // refreshed before any other variable needs this displacement.
+  double shift;
 
   static Move undef() {
     Move move;
     move.value = NAN;
+    move.shift = NAN;
     move.score = -std::numeric_limits<double>::infinity();
     return move;
   }
@@ -676,7 +680,7 @@ class FeasibilityJumpSolver {
         forEachMove(varIdx, [&](Move& move) {
           move.score += weightUpdateIncrement *
                         problem.vars[varIdx].objectiveCoeff *
-                        (move.value - problem.incumbentAssignment[varIdx]);
+                        move.shift;
           needsRefresh |= !(move.score <= 0.);
         });
       // Keep the usual row feasibility and step checks in either case.
@@ -693,7 +697,7 @@ class FeasibilityJumpSolver {
             double candidateLhs =
                 constraint.incumbentLhs +
                 cell.coeff *
-                    (move.value - problem.incumbentAssignment[cell.idx]);
+                    move.shift;
             double diff = weightUpdateIncrement *
                           (constraint.score(candidateLhs) -
                            constraint.score(constraint.incumbentLhs));
@@ -744,13 +748,12 @@ class FeasibilityJumpSolver {
 #endif
     for (const auto& cell : row.coeffs) {
       if (cell.idx == varIdx) continue;
-      const double incumbent = problem.incumbentAssignment[cell.idx];
       bool anyGood = false;
       forEachMove(cell.idx, [&](Move& move) {
 #if defined(__SSE2__) && !defined(EARLYMIP_DISABLE_SIMD)
         // Keep old and new activities in separate lanes. The reduction is
         // still a single scalar subtraction, in the original order.
-        const double step = cell.coeff * (move.value - incumbent);
+        const double step = cell.coeff * move.shift;
         const __m128d modified = _mm_add_pd(activities, _mm_set1_pd(step));
         __m128d violation = Sense == RowType::Gte ? _mm_sub_pd(rhs, modified)
                                                  : _mm_sub_pd(modified, rhs);
@@ -764,11 +767,11 @@ class FeasibilityJumpSolver {
         const double newTerm = _mm_cvtsd_f64(_mm_unpackhi_pd(terms, terms));
 #else
         const double oldModified =
-            oldLhs + cell.coeff * (move.value - incumbent);
+            oldLhs + cell.coeff * move.shift;
         const double oldTerm =
             weight * (row.scoreFor<Sense>(oldModified) - oldCost);
         const double newModified =
-            newLhs + cell.coeff * (move.value - incumbent);
+            newLhs + cell.coeff * move.shift;
         const double newTerm =
             weight * (row.scoreFor<Sense>(newModified) - newCost);
 #endif
@@ -845,14 +848,15 @@ class FeasibilityJumpSolver {
     jumpMove.updateValue(problem, varIdx);
 
     forEachMove(varIdx, [&](Move& move) {
+      move.shift = move.value - problem.incumbentAssignment[varIdx];
       move.score = 0.0;
       move.score += objectiveWeight * problem.vars[varIdx].objectiveCoeff *
-                    (move.value - problem.incumbentAssignment[varIdx]);
+                    move.shift;
 
       for (auto& cell : problem.vars[varIdx].coeffs) {
         auto& constraint = problem.constraints[cell.idx];
         const double step =
-            cell.coeff * (move.value - problem.incumbentAssignment[varIdx]);
+            cell.coeff * move.shift;
         constraint.noteStep(step);
         auto candidateLhs = constraint.incumbentLhs + step;
         move.score +=
