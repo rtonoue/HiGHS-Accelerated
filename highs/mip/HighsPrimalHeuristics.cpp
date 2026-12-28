@@ -1,3 +1,4 @@
+#include "HighsSoftMemory.h"
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 /*                                                                       */
 /*    This file is part of the HiGHS linear optimization suite           */
@@ -114,6 +115,7 @@ static bool solveSubMipImpl(HighsPrimalHeuristics& heuristics,
     double fixingRate, std::vector<double> colLower,
     std::vector<double> colUpper, HighsInt maxleaves, HighsInt maxnodes,
     HighsInt stallnodes) {
+  if (highs_memory::skipChild(mipsolver.submip)) return true;
   ChildOptions submipoptions(*mipsolver.options_mip_, source);
   HighsLp submip = lp;
 
@@ -443,6 +445,7 @@ static double calcFixVal(double rootchange, double fracval, double cost) {
 
 void HighsPrimalHeuristics::RENS(HighsMipWorker& worker,
                                  const std::vector<double>& tmp) {
+  if (highs_memory::skipChild(mipsolver.submip)) return;
   // return if domain is infeasible
   if (worker.getGlobalDomain().infeasible()) return;
 
@@ -711,6 +714,7 @@ retry:
 
 void HighsPrimalHeuristics::RINS(HighsMipWorker& worker,
                                  const std::vector<double>& relaxationsol) {
+  if (highs_memory::skipChild(mipsolver.submip)) return;
   // return if domain is infeasible
   if (worker.getGlobalDomain().infeasible()) return;
 

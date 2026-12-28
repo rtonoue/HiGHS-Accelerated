@@ -1,3 +1,4 @@
+#include "HighsSoftMemory.h"
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 /*                                                                       */
 /*    This file is part of the HiGHS linear optimization suite           */
@@ -123,7 +124,18 @@ void HighsMipSolver::run() {
 #endif
   profiling_->stop(kMipClockInit);
   profiling_->start(kMipClockRunPresolve);
-  mipdata_->runMipPresolve(options_mip_->presolve_reduction_limit);
+  // First solve only: restart presolve has special bound transformations.
+  if (highs_memory::stopping()) {
+    modelstatus_ = HighsModelStatus::kHighsInterrupt;
+    if (solution_objective_ != kHighsInf &&
+        bound_violation_ <= options_mip_->mip_feasibility_tolerance &&
+        integrality_violation_ <= options_mip_->mip_feasibility_tolerance &&
+        row_violation_ <= options_mip_->mip_feasibility_tolerance)
+      mipdata_->upper_bound = solution_objective_ * int(orig_model_->sense_) -
+                              model_->offset_;
+  } else {
+    mipdata_->runMipPresolve(options_mip_->presolve_reduction_limit);
+  }
   profiling_->stop(kMipClockRunPresolve);
   profiling_->stop(kPresolveTime);
   if (profiling_->mip_ && !submip)
@@ -162,7 +174,8 @@ void HighsMipSolver::run() {
     highsLogUser(options_mip_->log_options, HighsLogType::kInfo,
                  "MIP-Timing: %11.2g - completed setup\n", timer_.read());
 
-  if (mipdata_->getDomain().infeasible()) {
+  if (modelstatus_ == HighsModelStatus::kHighsInterrupt ||
+      mipdata_->getDomain().infeasible()) {
     cleanupSolve();
     return;
   }
@@ -211,6 +224,11 @@ restart:
       }
     }
     // End of pre-root-node heuristics
+    if (highs_memory::stopping()) {
+      modelstatus_ = HighsModelStatus::kHighsInterrupt;
+      cleanupSolve();
+      return;
+    }
     if (profiling_->mip_ && !submip)
       highsLogUser(options_mip_->log_options, HighsLogType::kInfo,
                    "MIP-Timing: %11.2g - starting evaluate root node\n",
@@ -1088,6 +1106,14 @@ void HighsMipSolver::cleanupSolve() {
   else
     feasible = false;
 
+  // An infeasible MIP start is not an incumbent on a soft stop.
+  if (highs_memory::active() && modelstatus_ == HighsModelStatus::kHighsInterrupt &&
+      havesolution && !feasible) {
+    solution_objective_ = kHighsInf;
+    solution_.clear();
+    havesolution = false;
+    mipdata_->upper_bound = kHighsInf;
+  }
   dual_bound_ = mipdata_->lower_bound;
   if (mipdata_->objectiveFunction.isIntegral()) {
     double rounded_lower_bound =
@@ -1124,7 +1150,7 @@ void HighsMipSolver::cleanupSolve() {
   gap_ = fabs(primal_bound_ - dual_bound_);
   if (primal_bound_ == 0.0)
     gap_ = dual_bound_ == 0.0 ? 0.0 : kHighsInf;
-  else if (primal_bound_ != kHighsInf)
+  else if (std::isfinite(primal_bound_))
     gap_ = fabs(primal_bound_ - dual_bound_) / fabs(primal_bound_);
   else
     gap_ = kHighsInf;

@@ -1,3 +1,4 @@
+#include "HighsSoftMemory.h"
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 /*                                                                       */
 /*    This file is part of the HiGHS linear optimization suite           */
@@ -828,6 +829,15 @@ void HighsMipSolverData::runMipPresolve(
                              *mipsolver.model_);
 }
 
+// Only the owning thread changes status. A worker may request a stop
+// through the shared budget, but must leave merging solutions to the owner.
+static bool stopForMemory(HighsMipSolver& solver, bool force = true) {
+  if (!highs_memory::stopping(force)) return false;
+  if (solver.modelstatus_ == HighsModelStatus::kNotset)
+    solver.modelstatus_ = HighsModelStatus::kHighsInterrupt;
+  return true;
+}
+
 void HighsMipSolverData::runSetup() {
   const HighsLp& model = *mipsolver.model_;
 
@@ -903,6 +913,8 @@ void HighsMipSolverData::runSetup() {
   if (mipsolver.numCol() == 0)
     addIncumbent(std::vector<double>(), 0, kSolutionSourceEmptyMip);
 
+  // Warm starts and offsets have now been applied.
+  if (numRestarts == 0 && stopForMemory(mipsolver)) return;
   redcostfixing = HighsRedcostFixing();
   getPseudoCost() = HighsPseudocost(mipsolver);
   nodequeue.setNumCol(mipsolver.numCol());
@@ -1315,6 +1327,7 @@ double HighsMipSolverData::percentageInactiveIntegers() const {
 }
 
 void HighsMipSolverData::performRestart() {
+  if (stopForMemory(mipsolver)) return;
   HighsBasis root_basis;
   HighsPseudocostInitialization pscostinit(
       getPseudoCost(), mipsolver.options_mip_->mip_pscost_minreliable,
@@ -2030,6 +2043,8 @@ restart:
         mipsolver.solution_objective_,
         kExternalMipSolutionQueryOriginEvaluateRootNode0);
 
+  if (stopForMemory(mipsolver)) return clockOff(profiling);
+
   // check if only root presolve is allowed
   if (firstrootbasis.valid)
     getLp().getLpSolver().setBasis(firstrootbasis,
@@ -2058,6 +2073,7 @@ restart:
       status == HighsLpRelaxation::Status::kUnbounded)
     return clockOff(profiling);
 
+  if (stopForMemory(mipsolver)) return clockOff(profiling);
   firstlpsol = getLp().getSolution().col_value;
   firstlpsolobj = getLp().getObjective();
   rootlpsolobj = firstlpsolobj;
@@ -2537,6 +2553,10 @@ bool HighsMipSolverData::checkLimits(int64_t nodeOffset) const {
   // This MIP instance may have been terminated
   if (terminatorActive())
     if (this->terminatorTerminated()) return true;
+
+  if (highs_memory::active() && !parallelLockActive() &&
+      stopForMemory(mipsolver, false))
+    return true;
 
   // Possible user interrupt
   if (!mipsolver.submip && !parallelLockActive() &&

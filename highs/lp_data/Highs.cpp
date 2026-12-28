@@ -4384,6 +4384,9 @@ HighsStatus Highs::callSolveMip() {
     model_.lp_.a_matrix_.productQuad(solution_.row_value, solution_.col_value);
     solution_.value_valid = true;
   } else {
+    // A rejected warm start is not a solution at an early interrupt.
+    if (model_status_ == HighsModelStatus::kHighsInterrupt && user_solution)
+      solution_.value_valid = false;
     // There is no primal solution: should be so by default
     assert(!solution_.value_valid);
   }
