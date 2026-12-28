@@ -139,6 +139,34 @@ static HighsInt rowBoundsAvx(const HighsCDouble& activity, double side,
 }  // namespace
 #endif
 
+#include <cstdint>
+#include <limits>
+
+// Match double(floor(x)) or double(ceil(x)) for a compensated bound.
+// A rounded double that looks integral still needs the low-part correction.
+template <bool Down>
+static inline double rowRound115(const HighsCDouble& x) {
+#if !defined(__FAST_MATH__) && !defined(_M_FP_FAST)
+  if (std::numeric_limits<double>::is_iec559 &&
+      std::numeric_limits<double>::digits == 53 &&
+      std::numeric_limits<double>::round_style == std::round_to_nearest) {
+    const double value = double(x);
+    if (std::fabs(value) < 1.0)
+      return Down ? (value < 0 ? -1.0 : 0.0) : (value > 0 ? 1.0 : 0.0);
+    if (std::fabs(value) < 1073741824.0) {
+      const double trunc = static_cast<std::int32_t>(value);
+      const double whole = Down ? trunc - (value < trunc)
+                                : trunc + (value > trunc);
+      const double remainder = double(x - whole);
+      // The sum of these two bounded integers is exactly representable.
+      if (std::fabs(remainder) < 1.0)
+        return Down ? whole - (remainder < 0) : whole + (remainder > 0);
+    }
+  }
+#endif
+  return Down ? double(floor(x)) : double(ceil(x));
+}
+
 static double activityContributionMin(double coef, const double& lb,
                                       const double& ub) {
   if (coef < 0) {
@@ -1498,7 +1526,7 @@ double HighsDomain::adjustedUb(HighsInt col, HighsCDouble boundVal,
   double bound;
 
   if (mipsolver->isColIntegral(col)) {
-    bound = static_cast<double>(floor(boundVal + mipsolver->mipdata_->feastol));
+    bound = rowRound115<true>(boundVal + mipsolver->mipdata_->feastol);
     accept = bound < col_upper_[col] &&
              col_upper_[col] - bound >
                  1000.0 * mipsolver->mipdata_->feastol * std::fabs(bound);
@@ -1530,7 +1558,7 @@ double HighsDomain::adjustedLb(HighsInt col, HighsCDouble boundVal,
   double bound;
 
   if (mipsolver->isColIntegral(col)) {
-    bound = static_cast<double>(ceil(boundVal - mipsolver->mipdata_->feastol));
+    bound = rowRound115<false>(boundVal - mipsolver->mipdata_->feastol);
     accept = bound > col_lower_[col] &&
              bound - col_lower_[col] >
                  1000.0 * mipsolver->mipdata_->feastol * std::fabs(bound);
