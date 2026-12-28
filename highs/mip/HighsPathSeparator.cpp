@@ -354,14 +354,30 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
 
         if (addedSubstitutionRows) continue;
 
+        // Both cuts start from the same cleaned aggregation. Substitutions
+        // restart the loop above. generateCut may overwrite both arrays.
+        const bool keepRow = !aggregatedPath.empty() || bestOutArcCol != -1 ||
+                             bestInArcCol != -1;
+        if (keepRow) aggregatedPath.emplace_back(baseRowInds, baseRowVals);
+
         // generate cut
         double rhs = 0;
         success = cutGen.generateCut(transLp, baseRowInds, baseRowVals, rhs);
 
-        lpAggregator.getCurrentAggregation(baseRowInds, baseRowVals, true);
-        if (!aggregatedPath.empty() || bestOutArcCol != -1 ||
-            bestInArcCol != -1)
-          aggregatedPath.emplace_back(baseRowInds, baseRowVals);
+        if (keepRow) {
+          // Restore the row and negate both copies. Path mixing still needs
+          // the reverse row after the second generateCut changes its input.
+          auto& saved = aggregatedPath.back();
+          baseRowInds = saved.first;
+          baseRowVals.resize(saved.second.size());
+          for (size_t k = 0; k < saved.second.size(); ++k) {
+            const double reversed = -saved.second[k];
+            saved.second[k] = reversed;
+            baseRowVals[k] = reversed;
+          }
+        } else {
+          lpAggregator.getCurrentAggregation(baseRowInds, baseRowVals, true);
+        }
 
         // generate reverse cut
         rhs = 0;
