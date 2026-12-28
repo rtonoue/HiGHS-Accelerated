@@ -372,9 +372,13 @@ class HighsGFkSolve {
 
     HighsInt basisSwapPos = 0;
 
+    // Each nonzero solution component scatters its contribution to the
+    // other equations. The factorization and basis swap order are fixed.
+    std::vector<unsigned int> accumulated;
     bool performedBasisSwap;
     do {
       performedBasisSwap = false;
+      accumulated.assign(rhs.size(), 0);
 
       for (int rhsIndex = 0; rhsIndex < kNumRhs; ++rhsIndex)
         solution[rhsIndex].clear();
@@ -386,13 +390,7 @@ class HighsGFkSolve {
 
         for (int rhsIndex = 0; rhsIndex < kNumRhs; ++rhsIndex) {
           if (!hasSolution[rhsIndex]) continue;
-          solval[rhsIndex] = 0;
-
-          for (const SolutionEntry& solentry : solution[rhsIndex]) {
-            HighsInt pos = findNonzero(row, solentry.index);
-            if (pos != -1) solval[rhsIndex] += Avalue[pos] * solentry.weight;
-          }
-
+          solval[rhsIndex] = accumulated[kNumRhs * row + rhsIndex];
           solval[rhsIndex] =
               rhs[kNumRhs * row + rhsIndex] + k - (solval[rhsIndex] % k);
         }
@@ -412,9 +410,16 @@ class HighsGFkSolve {
           assert(solval[rhsIndex] >= 0 && solval[rhsIndex] < k);
 
           // only record nonzero solution values
-          if (solval[rhsIndex] != 0)
+          if (solval[rhsIndex] != 0) {
             solution[rhsIndex].emplace_back(
                 SolutionEntry{col, solval[rhsIndex]});
+            // Only the rows still to be solved will read these sums.
+            // Use the same unsigned arithmetic as the row-wise dot product.
+            for (HighsInt e = colhead[col]; e != -1; e = Anext[e]) {
+              accumulated[kNumRhs * Arow[e] + rhsIndex] +=
+                  Avalue[e] * solval[rhsIndex];
+            }
+          }
         }
       }
 
