@@ -3499,6 +3499,59 @@ void HEkk::computeSimplexPrimalInfeasible() {
   analysis_.simplexTimerStop(ComputePrIfsClock);
 }
 
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(__FAST_MATH__)
+#include <immintrin.h>
+#define EARLYMIP_DUAL_BLOCKS
+// Keep positive violations even below tolerance: they affect the maximum
+// and the sum. Only the count uses the inclusive tolerance comparison.
+__attribute__((target("avx512f,avx2"), noinline))
+static HighsInt dualBlocks512(
+    const HighsInt n, const int8_t* flag, const int8_t* move,
+    const double* dual, const double* lo, const double* hi, const double tol,
+    HighsInt& count, double& maximum, double& sum) {
+  const __m512d infinity = _mm512_set1_pd(kHighsInf);
+  const __m512i sign = _mm512_set1_epi64(-9223372036854775807LL - 1);
+  const HighsInt end = n - n % 8;
+  for (HighsInt i = 0; i < end; i += 8) {
+    const __m128i flags = _mm_loadl_epi64(
+        reinterpret_cast<const __m128i*>(flag + i));
+    const __mmask8 active = ~_mm_movemask_epi8(
+        _mm_cmpeq_epi8(flags, _mm_setzero_si128()));
+    if (!active) continue;
+    const __m512d d = _mm512_maskz_loadu_pd(active, dual + i);
+    const __m512i lower = _mm512_castpd_si512(_mm512_maskz_loadu_pd(active, lo + i));
+    const __m512d negativeLower = _mm512_castsi512_pd(_mm512_xor_si512(lower, sign));
+    const __mmask8 noLower =
+        _mm512_mask_cmp_pd_mask(active, negativeLower, infinity, _CMP_GE_OQ);
+    const __m512d upper = _mm512_maskz_loadu_pd(noLower, hi + i);
+    const __mmask8 freeVar =
+        _mm512_mask_cmp_pd_mask(noLower, upper, infinity, _CMP_GE_OQ);
+    // Promote to int before negation, just like the scalar expression.
+    const __m128i moves = _mm_loadl_epi64(
+        reinterpret_cast<const __m128i*>(move + i));
+    const __m256i neg = _mm256_sub_epi32(
+        _mm256_setzero_si256(), _mm256_cvtepi8_epi32(moves));
+    const __m512d magnitude =
+        _mm512_castsi512_pd(_mm512_andnot_si512(sign, _mm512_castpd_si512(d)));
+    const __m512d v = _mm512_mask_mul_pd(
+        magnitude, active & ~freeVar, _mm512_cvtepi32_pd(neg), d);
+    unsigned mask = _mm512_mask_cmp_pd_mask(active, v, _mm512_setzero_pd(), _CMP_GT_OQ);
+    if (!mask) continue;
+    alignas(64) double lanes[8];
+    _mm512_store_pd(lanes, v);
+    do {
+      const double x = lanes[__builtin_ctz(mask)];
+      if (x >= tol) ++count;
+      maximum = std::max(x, maximum);
+      sum += x;
+      mask &= mask - 1;
+    } while (mask);
+  }
+  return end;
+}
+#endif
+
 void HEkk::computeSimplexDualInfeasible() {
   analysis_.simplexTimerStart(ComputeDuIfsClock);
   // Computes num/max/sum of dual infeasibilities in phase 1 and phase
@@ -3514,7 +3567,19 @@ void HEkk::computeSimplexDualInfeasible() {
   max_dual_infeasibility = 0;
   sum_dual_infeasibility = 0;
 
-  for (HighsInt iCol = 0; iCol < lp_.num_col_ + lp_.num_row_; iCol++) {
+  HighsInt first_dual = 0;
+#ifdef EARLYMIP_DUAL_BLOCKS
+  if (lp_.num_col_ + lp_.num_row_ >= 8 &&
+      __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx2") &&
+      __builtin_cpu_supports("popcnt"))
+    first_dual = dualBlocks512(
+        lp_.num_col_ + lp_.num_row_, basis_.nonbasicFlag_.data(),
+        basis_.nonbasicMove_.data(), info_.workDual_.data(),
+        info_.workLower_.data(), info_.workUpper_.data(),
+        scaled_dual_feasibility_tolerance, num_dual_infeasibility,
+        max_dual_infeasibility, sum_dual_infeasibility);
+#endif
+  for (HighsInt iCol = first_dual; iCol < lp_.num_col_ + lp_.num_row_; iCol++) {
     if (!basis_.nonbasicFlag_[iCol]) continue;
     // Nonbasic column
     const double dual = info_.workDual_[iCol];
