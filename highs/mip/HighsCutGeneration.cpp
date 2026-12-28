@@ -590,6 +590,111 @@ static inline void scoreCmir(const HighsInt* ids, HighsInt count,
 }
 }  // namespace
 
+// Only the first pass is independent across deltas. Each lane accumulates
+// one candidate in the original index order, including the initial terms.
+namespace {
+#ifdef HIGHS_CMIR_PACKED
+template <class Accept>
+__attribute__((target("avx2")))
+static void batchCmirScales(
+    const std::vector<double>& deltas, double rhs,
+    const std::vector<HighsInt>& ids, const double* vals, const double* sol,
+    const double* upper, double tol, double cont, double norm,
+    double fmin, double fmax, double maxScale, Accept& accept) {
+  double ds[4], scales[4], fractions[4], factors[4], v[4], n[4];
+  int filled = 0;
+  for (double delta : deltas) {
+    const double scale = 1.0 / delta;
+    const double scaledRhs = rhs * scale;
+    const double downRhs = fast_floor(scaledRhs);
+    const double f = scaledRhs - downRhs;
+    if (f < fmin || f > fmax) continue;
+    const double inv = 1.0 / (1.0 - f);
+    if (inv > maxScale) continue;
+    const double c = scale * inv;
+    ds[filled] = delta;
+    scales[filled] = scale;
+    fractions[filled] = f;
+    factors[filled] = inv;
+    v[filled] = c * cont - downRhs;
+    n[filled] = c * c * norm;
+    if (++filled != 4) continue;
+    const __m256d zero = _mm256_setzero_pd();
+    const __m256d tiny = _mm256_set1_pd(kHighsTiny);
+    const __m256d t = _mm256_set1_pd(tol);
+    const __m256d mul = _mm256_loadu_pd(scales);
+    const __m256d frac = _mm256_loadu_pd(fractions);
+    const __m256d factor = _mm256_loadu_pd(factors);
+    __m256d viol = _mm256_loadu_pd(v);
+    __m256d sqr = _mm256_loadu_pd(n);
+    for (HighsInt j : ids) {
+      const __m256d a = _mm256_mul_pd(_mm256_set1_pd(vals[j]), mul);
+      const __m256d down = _mm256_floor_pd(_mm256_add_pd(a, tiny));
+      const __m256d fj = _mm256_sub_pd(a, down);
+      const __m256d lift = _mm256_mul_pd(_mm256_sub_pd(fj, frac), factor);
+      const __m256d aj = _mm256_add_pd(down, _mm256_max_pd(lift, zero));
+      const __m256d x = _mm256_set1_pd(sol[j]);
+      const __m256d ub = _mm256_set1_pd(upper[j]);
+      const __m256d lowerSkip = _mm256_and_pd(
+          _mm256_cmp_pd(aj, zero, _CMP_GT_OQ), _mm256_cmp_pd(x, t, _CMP_LE_OQ));
+      const __m256d upperSkip = _mm256_and_pd(
+          _mm256_cmp_pd(aj, zero, _CMP_LT_OQ),
+          _mm256_cmp_pd(x, _mm256_sub_pd(ub, t), _CMP_GE_OQ));
+      const __m256d kept = _mm256_andnot_pd(_mm256_or_pd(lowerSkip, upperSkip), aj);
+      viol = _mm256_add_pd(viol, _mm256_mul_pd(aj, x));
+      sqr = _mm256_add_pd(sqr, _mm256_mul_pd(kept, kept));
+    }
+    _mm256_storeu_pd(v, viol);
+    _mm256_storeu_pd(n, sqr);
+    for (int k = 0; k < 4; ++k) accept(ds[k], v[k], n[k]);
+    filled = 0;
+  }
+  for (int k = 0; k < filled; ++k) {
+    scoreCmir(ids.data(), (HighsInt)ids.size(), vals, sol, upper, tol, scales[k],
+              fractions[k], factors[k], v[k], n[k]);
+    accept(ds[k], v[k], n[k]);
+  }
+}
+#endif
+
+template <bool Batch, class Accept>
+static inline void firstCmirScales(
+    const std::vector<double>& deltas, double rhs,
+    const std::vector<HighsInt>& integerinds, const double* vals,
+    const double* sol, const double* upper, double feastol,
+    double continuouscontribution, double continuoussqrnorm,
+    double f0min, double f0max, double maxCMirScale, Accept& accept) {
+#ifdef HIGHS_CMIR_PACKED
+  if (Batch && deltas.size() >= 4 && __builtin_cpu_supports("avx2")) {
+    batchCmirScales(deltas, rhs, integerinds, vals, sol, upper, feastol,
+                    continuouscontribution, continuoussqrnorm, f0min, f0max,
+                    maxCMirScale, accept);
+    return;
+  }
+#endif
+  // R65 fallback and diagnostic reference.
+  for (double delta : deltas) {
+    double scale = 1.0 / delta;
+    double scalrhs = double(rhs) * scale;
+    double downrhs = fast_floor(scalrhs);
+
+    double f0 = scalrhs - downrhs;
+    if (f0 < f0min || f0 > f0max) continue;
+    double oneoveroneminusf0 = 1.0 / (1.0 - f0);
+    if (oneoveroneminusf0 > maxCMirScale) continue;
+
+    double contscale = scale * oneoveroneminusf0;
+    double sqrnorm = contscale * contscale * continuoussqrnorm;
+    double viol = contscale * continuouscontribution - downrhs;
+
+    scoreCmir(integerinds.data(), (HighsInt)integerinds.size(), vals,
+              sol, upper, feastol, scale, f0,
+              oneoveroneminusf0, viol, sqrnorm);
+    accept(delta, viol, sqrnorm);
+  }
+}
+}  // namespace
+
 bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
                                                     bool onlyInitialCMIRScale) {
   using std::abs;
@@ -667,31 +772,16 @@ bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
   double bestdelta = -1;
   double bestefficacy = minEfficacy;
 
-  for (double delta : deltas) {
-    double scale = 1.0 / delta;
-    double scalrhs = double(rhs) * scale;
-    double downrhs = fast_floor(scalrhs);
-
-    double f0 = scalrhs - downrhs;
-    if (f0 < f0min || f0 > f0max) continue;
-    double oneoveroneminusf0 = 1.0 / (1.0 - f0);
-    if (oneoveroneminusf0 > maxCMirScale) continue;
-
-    double contscale = scale * oneoveroneminusf0;
-    double sqrnorm = contscale * contscale * continuoussqrnorm;
-    double viol = contscale * continuouscontribution - downrhs;
-
-    scoreCmir(integerinds.data(), (HighsInt)integerinds.size(), vals,
-              solval.data(), upper.data(), feastol, scale, f0,
-              oneoveroneminusf0, viol, sqrnorm);
-
-    // TODO: Add some minimum violation check, e.g., 0.001 * feastol?
+  auto take = [&](double delta, double viol, double sqrnorm) {
     double efficacy = viol / sqrt(sqrnorm);
     if (efficacy > bestefficacy) {
       bestdelta = delta;
       bestefficacy = efficacy;
     }
-  }
+  };
+  firstCmirScales<true>(deltas, double(rhs), integerinds, vals, solval.data(),
+      upper.data(), feastol, continuouscontribution, continuoussqrnorm,
+      f0min, f0max, maxCMirScale, take);
 
   if (bestdelta == -1) return false;
 
