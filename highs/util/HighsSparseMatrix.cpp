@@ -1570,6 +1570,8 @@ void HighsSparseMatrix::priceByRowWithSwitch(
   // standard row-wise PRICE either immediately based on historical
   // density or during hyper-sparse PRICE if there is too much fill-in
   HighsInt next_index = from_index;
+  // A pre-existing prefix might already contain entries to be removed.
+  bool needs_tight = result.count != 0;
   // Possibly don't perform hyper-sparse PRICE based on historical density
   //
   // Ensure that result was set up for this number of columns, and
@@ -1607,8 +1609,14 @@ void HighsSparseMatrix::priceByRowWithSwitch(
             double value0 = result.array[iCol];
             double value1 = value0 + multiplier * this->value_[iEl];
             if (value0 == 0) result.index[result.count++] = iCol;
-            result.array[iCol] =
-                (fabs(value1) < kHighsTiny) ? kHighsZero : value1;
+            if (fabs(value1) >= kHighsTiny) {
+              result.array[iCol] = value1;
+            } else {
+              // Keep the existing sentinel and unordered-value behaviour.
+              needs_tight = true;
+              result.array[iCol] =
+                  (fabs(value1) < kHighsTiny) ? kHighsZero : value1;
+            }
           }
         }
       }
@@ -1655,7 +1663,7 @@ void HighsSparseMatrix::priceByRowWithSwitch(
     } else {
       // PRICE is complete maintaining nonzeros of result
       // Remove small values
-      result.tight();
+      if (needs_tight) result.tight();
     }
   }
 }
