@@ -63,11 +63,24 @@ static void solveMatrixT(const HighsInt X_Start, const HighsInt x_end,
   }
 }
 
+// Between factorizations b_index is idle. Use the existing storage
+// for the child pivot slots of transposed L, leaving lr_index in row
+// coordinates for arithmetic. A negative row count in slot zero is
+// distinct from any basis row and also invalidates the view on extension.
+static inline const HighsInt* lowerChildren(const std::vector<HighsInt>& work,
+                                          HighsInt rows, size_t entries) {
+  return rows > 0 && entries && work.size() > entries && work[0] == -rows
+             ? work.data() + 1
+             : nullptr;
+}
+
+template <bool direct = false>
 static void solveHyper(const HighsInt h_size, const HighsInt* h_lookup,
                        const HighsInt* h_pivot_index,
                        const double* h_pivot_value, const HighsInt* h_start,
                        const HighsInt* h_end, const HighsInt* h_index,
-                       const double* h_value, HVector* rhs) {
+                       const double* h_value, HVector* rhs,
+                       const HighsInt* children = nullptr) {
   HighsInt rhs_count = rhs->count;
   HighsInt* rhs_index = rhs->index.data();
   double* rhs_array = rhs->array.data();
@@ -98,7 +111,7 @@ static void solveHyper(const HighsInt h_size, const HighsInt* h_lookup,
 
     for (;;) {
       if (Hk < h_end[Hi]) {
-        HighsInt Hi_sub = h_lookup[h_index[Hk++]];
+        HighsInt Hi_sub = direct ? children[Hk++] : h_lookup[h_index[Hk++]];
         if (list_mark[Hi_sub] == 0) {  // Go to a child
           list_mark[Hi_sub] = 1;       // Mark as touched
           list_stack[++n_stack] = Hi;  // Store current into stack
@@ -263,6 +276,7 @@ void HFactor::setupGeneral(
   b_var.resize(b_max_dim);
   b_start.resize(b_max_dim + 1, 0);
   b_index.resize(basis_matrix_limit_size);
+  if (!b_index.empty()) b_index[0] = 0;
   b_value.resize(basis_matrix_limit_size);
 
   // Allocate space for pivot records
@@ -574,6 +588,7 @@ void HFactor::setTimeLimit(const double time_limit) {
 }
 
 void HFactor::luClear() {
+  if (!b_index.empty()) b_index[0] = 0;
   l_start.clear();
   l_start.push_back(0);
   l_index.clear();
@@ -1460,15 +1475,21 @@ void HFactor::buildFinish() {
 
   // LR elements
   iwork.assign(&lr_start[0], &lr_start[num_row]);
+  HighsInt* children =
+      num_row > 0 && !lr_index.empty() && b_index.size() > lr_index.size()
+          ? b_index.data() + 1
+          : nullptr;
   for (HighsInt i = 0; i < num_row; i++) {
     const HighsInt index = l_pivot_index[i];
     for (HighsInt k = l_start[i]; k < l_start[i + 1]; k++) {
       HighsInt iRow = l_pivot_lookup[l_index[k]];
       HighsInt i_put = iwork[iRow]++;
+      if (children) children[i_put] = i;
       lr_index[i_put] = index;
       lr_value[i_put] = l_value[k];
     }
   }
+  if (children) b_index[0] = -num_row;
 
   // U pointer
   u_start.push_back(0);
@@ -1920,8 +1941,15 @@ void HFactor::btranL(HVector& rhs, const double expected_density,
     factor_timer.start(FactorBtranLowerHyper, factor_timer_clock_pointer);
     const HighsInt* lr_index = this->lr_index.data();
     const double* lr_value = this->lr_value.data();
-    solveHyper(num_row, l_pivot_lookup.data(), l_pivot_index.data(), 0,
-               lr_start.data(), &lr_start[1], &lr_index[0], &lr_value[0], &rhs);
+    const HighsInt* children =
+        lowerChildren(b_index, num_row, this->lr_index.size());
+    if (children)
+      solveHyper<true>(num_row, l_pivot_lookup.data(), l_pivot_index.data(), 0,
+                       lr_start.data(), &lr_start[1], lr_index, lr_value, &rhs,
+                       children);
+    else
+      solveHyper(num_row, l_pivot_lookup.data(), l_pivot_index.data(), 0,
+                 lr_start.data(), &lr_start[1], lr_index, lr_value, &rhs);
     factor_timer.stop(FactorBtranLowerHyper, factor_timer_clock_pointer);
   }
 
@@ -3106,6 +3134,7 @@ InvertibleRepresentation HFactor::getInvert() const {
 }
 
 void HFactor::setInvert(const InvertibleRepresentation& invert) {
+  if (!b_index.empty()) b_index[0] = 0;
   this->l_pivot_index = invert.l_pivot_index;
   this->l_pivot_lookup = invert.l_pivot_lookup;
   this->l_start = invert.l_start;
