@@ -65,9 +65,10 @@ class Cds {
     for (Index j = 0; j < n; ++j) {
       const double len = static_cast<double>(p_.A.end(j) - p_.A.begin(j)) / static_cast<double>(maxlen);
       act_[j] = 1e-3 * len + 1e-6 * std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+      const double default_phase = rlb_[j];
       const double h = lim_.hint && static_cast<Index>(lim_.hint->size()) >= n
                            ? std::round((*lim_.hint)[j])
-                           : rlb_[j];
+                           : default_phase;
       phase_[j] = std::clamp(h, rlb_[j], rub_[j]);
       if (rlb_[j] < rub_[j]) heap_push(j);
     }
