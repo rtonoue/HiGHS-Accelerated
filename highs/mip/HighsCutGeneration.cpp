@@ -516,6 +516,8 @@ static HighsInt scoreCmirBlocks(const HighsInt* ids, HighsInt count,
                                const double* upper, double feastol, double scale,
                                double f0, double inv, double& viol,
                                double& sqrnorm) {
+  // The caller passes two distinct local scalars, disjoint from the row.
+  double vSum = viol, nSum = sqrnorm;
   const __m256d zero = _mm256_setzero_pd();
   const __m256d tol = _mm256_set1_pd(feastol);
   const __m256d tiny = _mm256_set1_pd(kHighsTiny);
@@ -553,10 +555,12 @@ static HighsInt scoreCmirBlocks(const HighsInt* ids, HighsInt count,
     _mm256_storeu_pd(v, _mm256_mul_pd(aj, x));
     _mm256_storeu_pd(n, _mm256_mul_pd(kept, kept));
     for (int lane = 0; lane < 4; ++lane) {
-      viol += v[lane];
-      sqrnorm += n[lane];
+      vSum += v[lane];
+      nSum += n[lane];
     }
   }
+  viol = vSum;
+  sqrnorm = nSum;
   return i;
 }
 #endif
