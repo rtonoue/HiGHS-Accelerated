@@ -501,6 +501,91 @@ bool HighsCutGeneration::separateLiftedMixedIntegerCover() {
 
 static double fast_floor(double x) { return (int64_t)x - (x < (int64_t)x); }
 
+// The indices are collected by a single forward pass over the cut.
+// Lane arithmetic is independent. Keep both reductions strictly sequential.
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(HIGHSINT64) && \
+    !defined(CMIR_SCALAR) && !defined(__FAST_MATH__) && !defined(__FMA__)
+#include <immintrin.h>
+#define HIGHS_CMIR_PACKED
+#endif
+namespace {
+#ifdef HIGHS_CMIR_PACKED
+__attribute__((target("avx2")))
+static HighsInt scoreCmirBlocks(const HighsInt* ids, HighsInt count,
+                               const double* vals, const double* sol,
+                               const double* upper, double feastol, double scale,
+                               double f0, double inv, double& viol,
+                               double& sqrnorm) {
+  const __m256d zero = _mm256_setzero_pd();
+  const __m256d tol = _mm256_set1_pd(feastol);
+  const __m256d tiny = _mm256_set1_pd(kHighsTiny);
+  const __m256d multiplier = _mm256_set1_pd(scale);
+  const __m256d fraction = _mm256_set1_pd(f0);
+  const __m256d factor = _mm256_set1_pd(inv);
+  HighsInt i = 0;
+  for (; i <= count - 4; i += 4) {
+    const HighsInt first = ids[i];
+    __m256d a, x, ub;
+    if (ids[i + 3] - first == 3) {
+      a = _mm256_loadu_pd(vals + first);
+      x = _mm256_loadu_pd(sol + first);
+      ub = _mm256_loadu_pd(upper + first);
+    } else {
+      const __m128i ix =
+          _mm_loadu_si128(reinterpret_cast<const __m128i*>(ids + i));
+      a = _mm256_i32gather_pd(vals, ix, 8);
+      x = _mm256_i32gather_pd(sol, ix, 8);
+      ub = _mm256_i32gather_pd(upper, ix, 8);
+    }
+    const __m256d scaled = _mm256_mul_pd(a, multiplier);
+    const __m256d down = _mm256_floor_pd(_mm256_add_pd(scaled, tiny));
+    const __m256d fj = _mm256_sub_pd(scaled, down);
+    const __m256d lift = _mm256_mul_pd(_mm256_sub_pd(fj, fraction), factor);
+    const __m256d aj = _mm256_add_pd(down, _mm256_max_pd(lift, zero));
+    const __m256d lowerSkip = _mm256_and_pd(
+        _mm256_cmp_pd(aj, zero, _CMP_GT_OQ), _mm256_cmp_pd(x, tol, _CMP_LE_OQ));
+    const __m256d upperSkip = _mm256_and_pd(
+        _mm256_cmp_pd(aj, zero, _CMP_LT_OQ),
+        _mm256_cmp_pd(x, _mm256_sub_pd(ub, tol), _CMP_GE_OQ));
+    const __m256d kept =
+        _mm256_andnot_pd(_mm256_or_pd(lowerSkip, upperSkip), aj);
+    double v[4], n[4];
+    _mm256_storeu_pd(v, _mm256_mul_pd(aj, x));
+    _mm256_storeu_pd(n, _mm256_mul_pd(kept, kept));
+    for (int lane = 0; lane < 4; ++lane) {
+      viol += v[lane];
+      sqrnorm += n[lane];
+    }
+  }
+  return i;
+}
+#endif
+
+static inline void scoreCmir(const HighsInt* ids, HighsInt count,
+                             const double* vals, const double* sol,
+                             const double* upper, double feastol, double scale,
+                             double f0, double inv, double& viol,
+                             double& sqrnorm) {
+  HighsInt i = 0;
+#ifdef HIGHS_CMIR_PACKED
+  if (count >= 4 && __builtin_cpu_supports("avx2"))
+    i = scoreCmirBlocks(ids, count, vals, sol, upper, feastol, scale, f0, inv,
+                        viol, sqrnorm);
+#endif
+  for (; i < count; ++i) {
+    const HighsInt j = ids[i];
+    const double scaled = vals[j] * scale;
+    const double down = fast_floor(scaled + kHighsTiny);
+    const double fj = scaled - down;
+    const double aj = down + std::max(0.0, (fj - f0) * inv);
+    viol += aj * sol[j];
+    if (aj > 0 && sol[j] <= feastol) continue;
+    if (aj < 0 && sol[j] >= upper[j] - feastol) continue;
+    sqrnorm += aj * aj;
+  }
+}
+}  // namespace
+
 bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
                                                     bool onlyInitialCMIRScale) {
   using std::abs;
@@ -592,13 +677,9 @@ bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
     double sqrnorm = contscale * contscale * continuoussqrnorm;
     double viol = contscale * continuouscontribution - downrhs;
 
-    for (HighsInt j : integerinds) {
-      double scalaj = vals[j] * scale;
-      double downaj = fast_floor(scalaj + kHighsTiny);
-      double fj = scalaj - downaj;
-      double aj = downaj + std::max(0.0, (fj - f0) * oneoveroneminusf0);
-      updateViolationAndNorm(j, aj, viol, sqrnorm);
-    }
+    scoreCmir(integerinds.data(), (HighsInt)integerinds.size(), vals,
+              solval.data(), upper.data(), feastol, scale, f0,
+              oneoveroneminusf0, viol, sqrnorm);
 
     // TODO: Add some minimum violation check, e.g., 0.001 * feastol?
     double efficacy = viol / sqrt(sqrnorm);
@@ -626,13 +707,9 @@ bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
     double sqrnorm = contscale * contscale * continuoussqrnorm;
     double viol = contscale * continuouscontribution - downrhs;
 
-    for (HighsInt j : integerinds) {
-      double scalaj = vals[j] * scale;
-      double downaj = fast_floor(scalaj + kHighsTiny);
-      double fj = scalaj - downaj;
-      double aj = downaj + std::max(0.0, (fj - f0) * oneoveroneminusf0);
-      updateViolationAndNorm(j, aj, viol, sqrnorm);
-    }
+    scoreCmir(integerinds.data(), (HighsInt)integerinds.size(), vals,
+              solval.data(), upper.data(), feastol, scale, f0,
+              oneoveroneminusf0, viol, sqrnorm);
 
     double efficacy = viol / sqrt(sqrnorm);
     if (efficacy > bestefficacy) {
@@ -671,13 +748,9 @@ bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
     double sqrnorm = contscale * contscale * continuoussqrnorm;
     double viol = contscale * continuouscontribution - downrhs;
 
-    for (HighsInt j : integerinds) {
-      double scalaj = vals[j] * scale;
-      double downaj = fast_floor(scalaj + kHighsTiny);
-      double fj = scalaj - downaj;
-      double aj = downaj + std::max(0.0, (fj - f0) * oneoveroneminusf0);
-      updateViolationAndNorm(j, aj, viol, sqrnorm);
-    }
+    scoreCmir(integerinds.data(), (HighsInt)integerinds.size(), vals,
+              solval.data(), upper.data(), feastol, scale, f0,
+              oneoveroneminusf0, viol, sqrnorm);
 
     double efficacy = viol / sqrt(sqrnorm);
     if (efficacy > bestefficacy) {
