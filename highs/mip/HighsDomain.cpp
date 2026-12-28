@@ -11,6 +11,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <queue>
 
@@ -45,7 +46,7 @@ static double activityContributionMax(double coef, const double& lb,
   }
 }
 
-static HighsCDouble computeDelta(double val, double oldbound, double newbound,
+static HighsCDouble baseDelta(double val, double oldbound, double newbound,
                                  double inf, HighsInt& numinfs) {
   if (oldbound == inf) {
     --numinfs;
@@ -58,6 +59,31 @@ static HighsCDouble computeDelta(double val, double oldbound, double newbound,
             static_cast<HighsCDouble>(oldbound)) *
            val;
   }
+}
+
+// From zero to a unit bound (or back), both the difference and the
+// product are exact. Keep the general path for infinities and extreme
+// coefficients, including values unsafe for the compensated split.
+static inline bool isUnitMove(double val, double oldbound, double newbound) {
+#if !defined(__FAST_MATH__) && !defined(_M_FP_FAST)
+  return std::numeric_limits<double>::is_iec559 &&
+         std::numeric_limits<double>::digits == 53 &&
+         std::numeric_limits<double>::round_style == std::round_to_nearest &&
+         ((oldbound == 0 && std::abs(newbound) == 1) ||
+          (newbound == 0 && std::abs(oldbound) == 1)) &&
+         std::abs(val) >= 1e-140 && std::abs(val) <= 1e140;
+#else
+  return false;
+#endif
+}
+
+static inline HighsCDouble computeDelta(double val, double oldbound,
+                                        double newbound, double inf,
+                                        HighsInt& numinfs) {
+  if (isUnitMove(val, oldbound, newbound))
+    return HighsCDouble((newbound - oldbound) * val);
+
+  return baseDelta(val, oldbound, newbound, inf, numinfs);
 }
 
 static inline double boundRange(double upper_bound, double lower_bound,
