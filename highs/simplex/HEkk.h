@@ -264,7 +264,7 @@ class HEkk {
 
  private:
   bool isUnconstrainedLp() const;
-  void initialiseForSolve();
+  HighsInt initialiseForSolve();
   void setSimplexOptions();
   void updateSimplexOptions();
   void initialiseSimplexLpRandomVectors();
@@ -310,7 +310,8 @@ class HEkk {
                        const HighsInt debug_report = kDebugReportOff);
   void fullPrice(const HVector& full_col, HVector& full_row);
   void computePrimal();
-  void computeDual();
+  // Return the BTRAN output count, or -1 if there was no BTRAN.
+  HighsInt computeDual();
   double computeDualForTableauColumn(const HighsInt iVar,
                                      const HVector& tableau_column) const;
   bool reinvertOnNumericalTrouble(const std::string method_name,

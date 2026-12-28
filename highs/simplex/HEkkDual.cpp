@@ -26,6 +26,11 @@
 using std::fabs;
 
 HighsStatus HEkkDual::solve(const bool pass_force_phase2) {
+  return solveWithInitialDual(pass_force_phase2, nullptr);
+}
+
+HighsStatus HEkkDual::solveWithInitialDual(
+    const bool pass_force_phase2, const HighsInt* initial_btran_count) {
   // Initialise control data for a particular solve
   initialiseSolve();
 
@@ -58,9 +63,26 @@ HighsStatus HEkkDual::solve(const bool pass_force_phase2) {
   }
 
   // Determine the duals without cost perturbation
-  ekk_instance_.initialiseCost(SimplexAlgorithm::kDual, kSolvePhaseUnknown);
-  ekk_instance_.computeDual();
-  ekk_instance_.computeSimplexDualInfeasible();
+  // initialiseForSolve used the same unperturbed costs, basis and bounds.
+  // The first BTRAN started at density 1. Both passes take the ordinary
+  // path. Replay the running average, including a zero output count.
+  const bool reuse_initial_dual =
+      initial_btran_count && info.simplex_strategy == kSimplexStrategyDualPlain &&
+      info.dual_col_density > 0.9 &&
+      options.highs_debug_level <= kHighsDebugLevelCheap &&
+      !analysis->analyse_simplex_time && !analysis->analyse_simplex_data &&
+      !analysis->analyse_simplex_summary_data &&
+      !analysis->analyse_simplex_runtime_data &&
+      !analysis->analyse_factor_time && !analysis->analyse_factor_data;
+  if (reuse_initial_dual) {
+    if (*initial_btran_count >= 0)
+      ekk_instance_.updateOperationResultDensity(
+          double(*initial_btran_count) / solver_num_row, info.dual_col_density);
+  } else {
+    ekk_instance_.initialiseCost(SimplexAlgorithm::kDual, kSolvePhaseUnknown);
+    ekk_instance_.computeDual();
+    ekk_instance_.computeSimplexDualInfeasible();
+  }
   // Record whether the solution with unperturbed costs is dual feasible
   const bool dual_feasible_with_unperturbed_costs =
       info.num_dual_infeasibilities == 0;

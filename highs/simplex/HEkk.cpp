@@ -1012,7 +1012,9 @@ HighsStatus HEkk::solve(const bool force_phase2) {
 
   previous_iteration_cycling_detected = -kHighsIInf;
 
-  initialiseForSolve();
+  const auto initial_scale = options_->cost_scale_factor;
+  const double initial_tolerance = options_->dual_feasibility_tolerance;
+  const HighsInt initial_btran_count = initialiseForSolve();
 
   const HighsDebugStatus simplex_nla_status =
       simplex_nla_.debugCheckData("Before HEkk::solve()");
@@ -1081,7 +1083,11 @@ HighsStatus HEkk::solve(const bool force_phase2) {
                    simplexStrategyToString(kSimplexStrategyDual).c_str());
     }
     HEkkDual dual_solver(*this);
-    call_status = dual_solver.solve(force_phase2);
+    const bool fresh = initial_btran_count >= -1 &&
+                       initial_scale == options_->cost_scale_factor &&
+                       initial_tolerance == options_->dual_feasibility_tolerance;
+    call_status = dual_solver.solveWithInitialDual(
+        force_phase2, fresh ? &initial_btran_count : nullptr);
     assert(called_return_from_solve_);
     return_status = interpretCallStatus(options_->log_options, call_status,
                                         return_status, "HEkkDual::solve");
@@ -1592,7 +1598,7 @@ bool HEkk::isUnconstrainedLp() const {
   return is_unconstrained_lp;
 }
 
-void HEkk::initialiseForSolve() {
+HighsInt HEkk::initialiseForSolve() {
   const HighsStatus return_status = initialiseSimplexLpBasisAndFactor();
   assert(return_status == HighsStatus::kOk);
   assert(status_.has_basis);
@@ -1605,7 +1611,8 @@ void HEkk::initialiseForSolve() {
   initialiseBound(SimplexAlgorithm::kPrimal, kSolvePhaseUnknown, false);
   initialiseNonbasicValueAndMove();
   computePrimal();                // Timed
-  computeDual();                  // Timed
+  const bool initial_density = info_.dual_col_density == 1.0;
+  const HighsInt btran_count = computeDual();  // Timed
   computeSimplexInfeasible();     // Timed
   computeDualObjectiveValue();    // Timed
   computePrimalObjectiveValue();  // Timed
@@ -1618,6 +1625,8 @@ void HEkk::initialiseForSolve() {
   model_status_ = HighsModelStatus::kNotset;
   if (primal_feasible && dual_feasible)
     model_status_ = HighsModelStatus::kOptimal;
+  // -1 means no BTRAN. -2 prevents reuse if the starting density changes.
+  return initial_density ? btran_count : -2;
 }
 
 void HEkk::setSimplexOptions() {
@@ -3197,7 +3206,7 @@ static inline void subtractDualPrices(const HighsSparseMatrix& a,
   }
 }
 
-void HEkk::computeDual() {
+HighsInt HEkk::computeDual() {
   analysis_.simplexTimerStart(ComputeDualClock);
   // If debugging, save the current duals
   const bool debug_compute_dual = false;
@@ -3229,7 +3238,8 @@ void HEkk::computeDual() {
     }
   }
 
-  if (dual_col.count) {
+  const bool did_btran = dual_col.count != 0;
+  if (did_btran) {
     fullBtran(dual_col);
     if (analysis_.analyse_simplex_summary_data) {
       // Create a local buffer for the values of reduced costs
@@ -3256,6 +3266,7 @@ void HEkk::computeDual() {
   info_.sum_dual_infeasibilities = kHighsIllegalInfeasibilityMeasure;
 
   analysis_.simplexTimerStop(ComputeDualClock);
+  return did_btran ? dual_col.count : -1;
 }
 
 double HEkk::computeDualForTableauColumn(const HighsInt iVar,
