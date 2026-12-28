@@ -95,9 +95,11 @@ class HighsGFkSolve {
   std::vector<HighsInt> rowpositions;
   std::vector<HighsInt> rowposColsizes;
 
-  // priority queue to reuse free slots
-  std::priority_queue<HighsInt, std::vector<HighsInt>, std::greater<HighsInt>>
-      freeslots;
+  // After unlinking a coefficient its column predecessor is unused.
+  // Store a free list in those slots. Logical row and column traversal
+  // depend on the column keys and insertion order, not slot numbers.
+  HighsInt freeHead = -1;
+  HighsInt freeCount = 0;
 
   void link(HighsInt pos);
 
@@ -125,7 +127,7 @@ class HighsGFkSolve {
   const std::vector<HighsInt>& getArow() const { return Arow; }
   const std::vector<HighsInt>& getAcol() const { return Acol; }
   const std::vector<unsigned>& getAvalue() const { return Avalue; }
-  HighsInt numNonzeros() const { return int(Avalue.size() - freeslots.size()); }
+  HighsInt numNonzeros() const { return int(Avalue.size() - freeCount); }
   HighsInt findNonzero(HighsInt row, HighsInt col);
 
   template <unsigned int k, int kNumRhs = 1, typename T>
@@ -135,7 +137,8 @@ class HighsGFkSolve {
     Acol.clear();
     Arow.clear();
 
-    freeslots = decltype(freeslots)();
+    freeHead = -1;
+    freeCount = 0;
 
     numCol = Astart.size() - 1;
     this->numRow = numRow;
@@ -266,7 +269,7 @@ class HighsGFkSolve {
               k;
 
         for (HighsInt pivotRowPos : rowpositions) {
-          HighsInt nonzeroPos = findNonzero(Arow[coliter], Acol[pivotRowPos]);
+          HighsInt nonzeroPos = findNonzero(row, Acol[pivotRowPos]);
 
           if (nonzeroPos == -1) {
             assert(Acol[pivotRowPos] != pivotCol);

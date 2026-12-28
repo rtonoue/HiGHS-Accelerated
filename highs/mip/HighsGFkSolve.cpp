@@ -47,7 +47,9 @@ void HighsGFkSolve::unlink(HighsInt pos) {
   --rowsize[Arow[pos]];
 
   Avalue[pos] = 0;
-  freeslots.push(pos);
+  Aprev[pos] = freeHead;
+  freeHead = pos;
+  ++freeCount;
 }
 
 void HighsGFkSolve::storeRowPositions(HighsInt pos) {
@@ -84,7 +86,7 @@ HighsInt HighsGFkSolve::findNonzero(HighsInt row, HighsInt col) {
 void HighsGFkSolve::addNonzero(HighsInt row, HighsInt col, unsigned int val) {
   assert(findNonzero(row, col) == -1);
   HighsInt pos;
-  if (freeslots.empty()) {
+  if (freeHead == -1) {
     pos = Avalue.size();
     Avalue.push_back(val);
     Arow.push_back(row);
@@ -94,8 +96,9 @@ void HighsGFkSolve::addNonzero(HighsInt row, HighsInt col, unsigned int val) {
     ARleft.push_back(-1);
     ARright.push_back(-1);
   } else {
-    pos = freeslots.top();
-    freeslots.pop();
+    pos = freeHead;
+    freeHead = Aprev[pos];
+    --freeCount;
     Avalue[pos] = val;
     Arow[pos] = row;
     Acol[pos] = col;
