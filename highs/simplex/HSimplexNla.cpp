@@ -430,7 +430,7 @@ HighsDebugStatus HSimplexNla::debugCheckData(const std::string message) const {
   }
   //  if (options_->highs_debug_level < kHighsDebugLevelCheap) return
   //  HighsDebugStatus::kOk;
-  HighsLp check_lp = *lp_;
+  const HighsLp& check_lp = *lp_;
   bool error0_found = false;
   bool error1_found = false;
   bool error2_found = false;
@@ -457,14 +457,14 @@ HighsDebugStatus HSimplexNla::debugCheckData(const std::string message) const {
       assert(!error_found);
       return HighsDebugStatus::kLogicalError;
     }
-  } else {
-    check_lp.applyScale();
   }
   HighsInt error_col = -1;
-  for (HighsInt iCol = 0; iCol < check_lp.num_col_ + 1; iCol++) {
-    if (check_lp.a_matrix_.start_[iCol] != factor_Astart[iCol]) {
-      error_col = iCol;
-      break;
+  if (factor_Astart != check_lp.a_matrix_.start_.data()) {
+    for (HighsInt iCol = 0; iCol < check_lp.num_col_ + 1; iCol++) {
+      if (check_lp.a_matrix_.start_[iCol] != factor_Astart[iCol]) {
+        error_col = iCol;
+        break;
+      }
     }
   }
   error_found = error_col >= 0;
@@ -480,10 +480,12 @@ HighsDebugStatus HSimplexNla::debugCheckData(const std::string message) const {
   }
   HighsInt nnz = check_lp.a_matrix_.numNz();
   HighsInt error_el = -1;
-  for (HighsInt iEl = 0; iEl < nnz; iEl++) {
-    if (check_lp.a_matrix_.index_[iEl] != factor_Aindex[iEl]) {
-      error_el = iEl;
-      break;
+  if (factor_Aindex != check_lp.a_matrix_.index_.data()) {
+    for (HighsInt iEl = 0; iEl < nnz; iEl++) {
+      if (check_lp.a_matrix_.index_[iEl] != factor_Aindex[iEl]) {
+        error_el = iEl;
+        break;
+      }
     }
   }
   error_found = error_el >= 0;
@@ -497,21 +499,45 @@ HighsDebugStatus HSimplexNla::debugCheckData(const std::string message) const {
     assert(!error_found);
     return HighsDebugStatus::kLogicalError;
   }
-  for (HighsInt iEl = 0; iEl < nnz; iEl++) {
-    if (check_lp.a_matrix_.value_[iEl] != factor_Avalue[iEl]) {
-      error_el = iEl;
-      break;
-    }
-  }
-  error_found = error_el >= 0;
-  if (error_found) {
+  // The factor has its own scaled matrix only for an unscaled LP
+  // with scaling factors. Match HighsLp::applyScale without scaling
+  // costs or bounds: only matrix entries are compared here.
+  const auto& a = check_lp.a_matrix_;
+  const auto& scale = check_lp.scale_;
+  assert(!scale_ || !check_lp.is_scaled_ || scale.has_scaling);
+  const bool apply_scale =
+      scale_ && !check_lp.is_scaled_ && scale.has_scaling;
+
+  auto value_error = [&](HighsInt el, double expected) {
     highsLogUser(options_->log_options, HighsLogType::kError,
                  "CheckNlaData: (%s) scale_ is %s check_lp.a_matrix_.value_ != "
                  "factor_Avalue for el %d (%g != %g)\n",
-                 message.c_str(), scale_status.c_str(), (int)error_el,
-                 check_lp.a_matrix_.value_[error_el], factor_Avalue[error_el]);
-    assert(!error_found);
+                 message.c_str(), scale_status.c_str(), (int)el,
+                 expected, factor_Avalue[el]);
+    assert(false);
     return HighsDebugStatus::kLogicalError;
+  };
+  if (!apply_scale) {
+    // Even shared values need a numeric check: NaN != NaN.
+    for (HighsInt el = 0; el < nnz; ++el)
+      if (a.value_[el] != factor_Avalue[el])
+        return value_error(el, a.value_[el]);
+  } else if (a.isColwise() && a.start_[0] == 0) {
+    for (HighsInt col = 0; col < a.num_col_; ++col) {
+      const HighsInt end = a.start_[col + 1];
+      for (HighsInt el = a.start_[col]; el < end; ++el) {
+        const HighsInt row = a.index_[el];
+        const double expected = a.value_[el] * (scale.col[col] * scale.row[row]);
+        if (expected != factor_Avalue[el]) return value_error(el, expected);
+      }
+    }
+  } else {
+    // Retain the matrix implementation for nonstandard storage.
+    HighsSparseMatrix scaled = a;
+    scaled.applyScale(scale);
+    for (HighsInt el = 0; el < nnz; ++el)
+      if (scaled.value_[el] != factor_Avalue[el])
+        return value_error(el, scaled.value_[el]);
   }
   return HighsDebugStatus::kOk;
 }
