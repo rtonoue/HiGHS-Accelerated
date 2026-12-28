@@ -164,6 +164,34 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
     vals[numNz] = 0;
   };
 
+  // The output flag may turn false while applying the shifts.
+  const bool positiveAtEntry = integersPositive;
+  auto chooseSimple = [&](HighsInt col, double value, double lb, double ub) {
+    const bool lower = positiveAtEntry
+                           ? ((lb != -kHighsInf && value > 0) || ub == kHighsInf)
+                           : lbDist[col] < ubDist[col];
+    boundTypes[col] = lower ? BoundType::kSimpleLb : BoundType::kSimpleUb;
+  };
+
+  // A failed transformation or a column lost to cancellation must leave
+  // the same provisional direction as before, even for later untransform.
+  auto restoreSimple = [&](HighsInt col, double value) {
+    if (!lprelaxation.isColIntegral(col) ||
+        boundTypes[col] == BoundType::kVariableLb ||
+        boundTypes[col] == BoundType::kVariableUb)
+      return;
+    if (simpleLbDist[col] < simpleUbDist[col] - mip.mipdata_->feastol) {
+      boundTypes[col] = BoundType::kSimpleLb;
+    } else if (simpleUbDist[col] <
+               simpleLbDist[col] - mip.mipdata_->feastol) {
+      boundTypes[col] = BoundType::kSimpleUb;
+    } else if (value > 0) {
+      boundTypes[col] = BoundType::kSimpleLb;
+    } else {
+      boundTypes[col] = BoundType::kSimpleUb;
+    }
+  };
+
   HighsInt i = 0;
   while (i < numNz) {
     HighsInt col = inds[i];
@@ -178,6 +206,7 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
     }
 
     if (lb == -kHighsInf && ub == kHighsInf) {
+      for (HighsInt j = 0; j < i; ++j) restoreSimple(inds[j], vals[j]);
       vectorsum.clear();
       return false;
     }
@@ -226,19 +255,9 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
     if (lprelaxation.isColIntegral(col)) {
       if (ub - lb <= 1.5 || boundDist[col] != 0.0 || simpleLbDist[col] == 0 ||
           simpleUbDist[col] == 0) {
-        // since we skip the handling of variable bound constraints for all
-        // binary and some general-integer variables here, the bound type used
-        // should be a simple lower or upper bound
-        if (simpleLbDist[col] < simpleUbDist[col] - mip.mipdata_->feastol) {
-          boundTypes[col] = BoundType::kSimpleLb;
-        } else if (simpleUbDist[col] <
-                   simpleLbDist[col] - mip.mipdata_->feastol) {
-          boundTypes[col] = BoundType::kSimpleUb;
-        } else if (vals[i] > 0) {
-          boundTypes[col] = BoundType::kSimpleLb;
-        } else {
-          boundTypes[col] = BoundType::kSimpleUb;
-        }
+        // Visit retained entries in final order. If the same integer occurs
+        // more than once, the last occurrence determines all of its shifts.
+        chooseSimple(col, vals[i], lb, ub);
         i++;
         continue;
       }
@@ -333,8 +352,10 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
     i++;
   }
 
-  if (!vectorsum.getNonzeros().empty()) {
+  const bool aggregated = !vectorsum.getNonzeros().empty();
+  if (aggregated) {
     for (HighsInt i = 0; i != numNz; ++i) {
+      restoreSimple(inds[i], vals[i]);
       if (vals[i] != 0.0) vectorsum.add(inds[i], vals[i]);
     }
 
@@ -362,41 +383,6 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
     inds.resize(numNz);
   }
 
-  for (HighsInt j = 0; j != numNz; ++j) {
-    HighsInt col = inds[j];
-
-    // get bounds
-    double lb = getLb(col);
-    double ub = getUb(col);
-
-    // variable should not be free
-    assert(lb != -kHighsInf || ub != kHighsInf);
-
-    // set bound type for previously unprocessed integer-constrained variables
-    if (!lprelaxation.isColIntegral(col)) continue;
-
-    // do not overwrite bound type for integral slacks from vlb / vub
-    // constraints
-    if (boundTypes[col] == BoundType::kVariableLb ||
-        boundTypes[col] == BoundType::kVariableUb)
-      continue;
-
-    // complement integers to make coefficients positive if both bounds are
-    // finite; otherwise, complement integers with closest bound.
-    // take into account 'integersPositive' provided by caller.
-    if (integersPositive) {
-      if ((lb != -kHighsInf && vals[j] > 0) || ub == kHighsInf)
-        boundTypes[col] = BoundType::kSimpleLb;
-      else
-        boundTypes[col] = BoundType::kSimpleUb;
-    } else {
-      if (lbDist[col] < ubDist[col])
-        boundTypes[col] = BoundType::kSimpleLb;
-      else
-        boundTypes[col] = BoundType::kSimpleUb;
-    }
-  }
-
   upper.resize(numNz);
   solval.resize(numNz);
 
@@ -405,6 +391,14 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
 
     double lb = getLb(col);
     double ub = getUb(col);
+
+    assert(lb != -kHighsInf || ub != kHighsInf);
+    const bool integral = lprelaxation.isColIntegral(col);
+    // Aggregation can introduce columns or change signs. The sparse sum
+    // gives each surviving column one entry, so its shift can follow here.
+    if (aggregated && integral && boundTypes[col] != BoundType::kVariableLb &&
+        boundTypes[col] != BoundType::kVariableUb)
+      chooseSimple(col, vals[j], lb, ub);
 
     upper[j] = ub - lb;
 
@@ -435,7 +429,7 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
     }
 
     // check if all integer-constrained variables have positive coefficients
-    if (lprelaxation.isColIntegral(col))
+    if (integral)
       integersPositive = integersPositive && vals[j] > 0;
   }
 
