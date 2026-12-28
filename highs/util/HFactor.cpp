@@ -1606,6 +1606,28 @@ static HighsInt lowerAvx2(HighsInt n, const HighsInt* row,
       remaining -= 8;
       continue;
     }
+    // Equal offsets mean none of the eight rows updates another
+    // pivot. Skip positive zeros and visit the rest in reverse order.
+    if (Backward && start[i] == start[remaining]) {
+      const __m256i zero = _mm256_setzero_si256();
+      const unsigned zeroLo = _mm256_movemask_pd(_mm256_castsi256_pd(
+          _mm256_cmpeq_epi64(_mm256_castpd_si256(lo), zero)));
+      const unsigned zeroHi = _mm256_movemask_pd(_mm256_castsi256_pd(
+          _mm256_cmpeq_epi64(_mm256_castpd_si256(hi), zero)));
+      unsigned mask = 255u ^ (zeroLo | (zeroHi << 4));
+      while (mask) {
+        const unsigned lane = 31u - __builtin_clz(mask);
+        const HighsInt pivot = row[i + lane];
+        if (fabs(rhs[pivot]) > kHighsTiny) {
+          index[count++] = pivot;
+        } else {
+          rhs[pivot] = 0.0;
+        }
+        mask ^= 1u << lane;
+      }
+      remaining -= 8;
+      continue;
+    }
     // A miss may be part of a long active region. Do two groups in
     // original order before probing again. Re-read all dependent pivots.
     const HighsInt len = remaining < 16 ? remaining : 16;
