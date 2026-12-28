@@ -1978,6 +1978,58 @@ void HFactor::ftranFT(HVector& vector) const {
   }
 }
 
+namespace {
+// Only writes to the index list may be deferred. RHS updates stay in
+// original order, including when a row occurs twice in the same block.
+static inline unsigned firstBit96(unsigned mask) {
+  // All callers have a nonempty mask, so ctz can use a baseline bit scan.
+#if defined(__GNUC__) || defined(__clang__)
+  return static_cast<unsigned>(__builtin_ctz(mask));
+#else
+  unsigned bit = 0;
+  while ((mask & 1u) == 0u) {
+    mask >>= 1;
+    ++bit;
+  }
+  return bit;
+#endif
+}
+
+static inline HighsInt scatterFT96(HighsInt start, HighsInt end,
+                                    const HighsInt* pf_index,
+                                    const double* pf_value,
+                                    double pivot_multiplier,
+                                    HighsInt rhs_count, HighsInt* rhs_index,
+                                    double* rhs_array) {
+  HighsInt k = start;
+  for (; end - k >= 8; k += 8) {
+    unsigned mask = 0;
+    for (unsigned lane = 0; lane < 8; ++lane) {
+      const HighsInt pos = k + static_cast<HighsInt>(lane);
+      const HighsInt row = pf_index[pos];
+      const double before = rhs_array[row];
+      const double after = before - pivot_multiplier * pf_value[pos];
+      mask |= static_cast<unsigned>(before == 0) << lane;
+      rhs_array[row] = (fabs(after) < kHighsTiny) ? kHighsZero : after;
+    }
+    // Never speculatively write an unused, possibly out-of-bounds slot.
+    while (mask) {
+      rhs_index[rhs_count++] = pf_index[k + firstBit96(mask)];
+      mask &= mask - 1;
+    }
+  }
+  for (; k < end; ++k) {
+    const HighsInt row = pf_index[k];
+    const double before = rhs_array[row];
+    const double after = before - pivot_multiplier * pf_value[k];
+    if (before == 0) rhs_index[rhs_count++] = row;
+    rhs_array[row] = (fabs(after) < kHighsTiny) ? kHighsZero : after;
+  }
+  return rhs_count;
+}
+
+}  // namespace
+
 void HFactor::btranFT(HVector& vector) const {
   // Alias to non constant
   assert(vector.count >= 0);
@@ -1999,13 +2051,8 @@ void HFactor::btranFT(HVector& vector) const {
       const HighsInt start = pf_start[i];
       const HighsInt end = pf_start[i + 1];
       rhs_synthetic_tick += (end - start);
-      for (HighsInt k = start; k < end; k++) {
-        HighsInt iRow = pf_index[k];
-        double value0 = rhs_array[iRow];
-        double value1 = value0 - pivot_multiplier * pf_value[k];
-        if (value0 == 0) rhs_index[rhs_count++] = iRow;
-        rhs_array[iRow] = (fabs(value1) < kHighsTiny) ? kHighsZero : value1;
-      }
+      rhs_count = scatterFT96(start, end, pf_index, pf_value,
+                              pivot_multiplier, rhs_count, rhs_index, rhs_array);
     }
   }
   vector.synthetic_tick += rhs_synthetic_tick * 15 + pf_pivot_count * 10;
