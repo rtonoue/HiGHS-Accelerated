@@ -60,6 +60,51 @@ void HEkkDualRow::clear() {
   workCount = 0;
 }
 
+#include <cmath>
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(HIGHSINT64) && \
+    !defined(__FAST_MATH__) && !defined(__FMA__)
+#include <immintrin.h>
+#define EARLYMIP_PACK_AVX2
+#endif
+static void packOld(HighsInt n, const HighsInt* ids, const double* x,
+                    HighsInt offset, HighsInt* out, double* values) {
+  for (HighsInt i = 0; i < n; ++i) {
+    const HighsInt index = ids[i];
+    const double value = x[index];
+    out[i] = index + offset;
+    values[i] = value;
+  }
+}
+
+#ifdef EARLYMIP_PACK_AVX2
+__attribute__((target("avx2")))
+static void packAvx2(HighsInt n, const HighsInt* ids, const double* x,
+                     HighsInt offset, HighsInt* out, double* values) {
+  const __m256i base = _mm256_set1_epi32(offset);
+  HighsInt i = 0;
+  for (; i <= n - 8; i += 8) {
+    const __m256i idx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ids+i));
+    const __m256d lo = _mm256_i32gather_pd(x, _mm256_castsi256_si128(idx), 8);
+    const __m256d hi = _mm256_i32gather_pd(x, _mm256_extracti128_si256(idx,1), 8);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out+i), _mm256_add_epi32(idx,base));
+    _mm256_storeu_pd(values+i,lo);
+    _mm256_storeu_pd(values+i+4,hi);
+  }
+  packOld(n-i, ids+i, x, offset, out+i, values+i);
+}
+#endif
+
+static void packFast(HighsInt n, const HighsInt* ids, const double* x,
+                     HighsInt offset, HighsInt* out, double* values) {
+#ifdef EARLYMIP_PACK_AVX2
+  if (n >= 8 && __builtin_cpu_supports("avx2"))
+    return packAvx2(n, ids, x, offset, out, values);
+#endif
+  packOld(n, ids, x, offset, out, values);
+}
+
+
 void HEkkDualRow::chooseMakepack(const HVector* row, const HighsInt offset) {
   /**
    * Pack the indices and values for the row
@@ -69,12 +114,10 @@ void HEkkDualRow::chooseMakepack(const HVector* row, const HighsInt offset) {
   const HighsInt rowCount = row->count;
   const HighsInt* rowIndex = row->index.data();
   const double* rowArray = row->array.data();
-  for (HighsInt i = 0; i < rowCount; i++) {
-    const HighsInt index = rowIndex[i];
-    const double value = rowArray[index];
-    packIndex[packCount] = index + offset;
-    packValue[packCount++] = value;
-  }
+  if (rowCount <= 0) return;
+  packFast(rowCount, rowIndex, rowArray, offset,
+             packIndex.data() + packCount, packValue.data() + packCount);
+  packCount += rowCount;
 }
 
 void HEkkDualRow::choosePossible() {
