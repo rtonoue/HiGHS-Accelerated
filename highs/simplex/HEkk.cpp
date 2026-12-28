@@ -3055,13 +3055,19 @@ static inline void subtractDualPrices(const HighsSparseMatrix& a,
   }
 }
 
-static inline void setupDualColumn(HVector& col, const HighsInt size) {
+static inline void setupDualColumn(HVector& col, const HighsInt size,
+                                   const double expected_density) {
   col.size = size;
   col.count = 0;
   col.index.resize(size);
   col.array.assign(size, 0.0);
-  col.cwork.assign(size + 6400, 0);
-  col.iwork.assign(size_t(size) * 4, 0);
+  // The same density is passed unchanged to both BTRAN stages. Only
+  // solveHyper needs the mark array and stack. Keep them if either
+  // stage might use it, including equality and unordered comparisons.
+  if (!(expected_density > kHyperBtranU && expected_density > kHyperBtranL)) {
+    col.cwork.assign(size + 6400, 0);
+    col.iwork.assign(size_t(size) * 4, 0);
+  }
   col.packCount = 0;
   col.packFlag = false;
   col.synthetic_tick = 0;
@@ -3089,8 +3095,8 @@ void HEkk::computeDual() {
   dual_col.count = 0;
   if (first < num_row) {
     // This local BTRAN never requests an update copy. Keep HVector's
-    // solve workspace but leave packIndex and packValue unallocated.
-    setupDualColumn(dual_col, num_row);
+    // solve workspace only if the hyper-sparse path is possible.
+    setupDualColumn(dual_col, num_row, info_.dual_col_density);
     for (HighsInt iRow = first; iRow < num_row; ++iRow) {
       const double value = info_.workDual_[basis_.basicIndex_[iRow]];
       if (value) {
