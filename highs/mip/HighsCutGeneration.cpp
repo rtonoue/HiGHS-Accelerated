@@ -367,12 +367,24 @@ bool HighsCutGeneration::separateLiftedMixedIntegerCover() {
     HighsCDouble ulminusetaplusone = HighsCDouble(ub) - eta + 1.0;
     HighsCDouble cplusthreshold = ulminusetaplusone * vals[j];
 
-    HighsInt cplusend =
-        std::upper_bound(cover.begin(), cover.end(), double(cplusthreshold),
-                         [&](double cplusthreshold, HighsInt i) {
-                           return cplusthreshold > vals[i];
-                         }) -
-        cover.begin();
+    // The cover is sorted by decreasing value. Use the candidate's
+    // position to bracket the first value strictly below the threshold.
+    const double threshold = double(cplusthreshold);
+    auto less = [&](double limit, HighsInt idx) { return limit > vals[idx]; };
+    HighsInt cplusend;
+    if (threshold > vals[cover.front()]) {
+      cplusend = 0;
+    } else if (threshold > vals[j]) {
+      cplusend = std::upper_bound(cover.begin() + 1, cover.begin() + i,
+                                  threshold, less) -
+                 cover.begin();
+    } else if (i + 1 == coversize || threshold > vals[cover[i + 1]]) {
+      cplusend = i + 1;
+    } else {
+      cplusend = std::upper_bound(cover.begin() + i + 2, cover.end(),
+                                  threshold, less) -
+                 cover.begin();
+    }
 
     while (computed < cplusend) {
       HighsInt idx = cover[computed++];
