@@ -1055,8 +1055,16 @@ bool HighsCutGeneration::postprocessCut(const HighsDomain& globaldom) {
   // remove small coefficients and check whether the remaining support is
   // integral
   integralSupport = true;
+  HighsInt firstZero = rowlen, lastZero = -1;
+  auto recordZero = [&](HighsInt i) {
+    if (lastZero < 0) lastZero = i;
+    firstZero = i;
+  };
   for (HighsInt i = rowlen - 1; i >= 0; --i) {
-    if (vals[i] == 0) continue;
+    if (vals[i] == 0) {
+      recordZero(i);
+      continue;
+    }
     if (std::abs(vals[i]) <= minCoefficientValue) {
       if (vals[i] < 0) {
         double ub = globaldom.col_upper_[inds[i]];
@@ -1073,6 +1081,7 @@ bool HighsCutGeneration::postprocessCut(const HighsDomain& globaldom) {
       }
 
       vals[i] = 0.0;
+      recordZero(i);
       continue;
     }
 
@@ -1080,8 +1089,8 @@ bool HighsCutGeneration::postprocessCut(const HighsDomain& globaldom) {
       integralSupport = false;
   }
 
-  // remove zeros in place
-  for (HighsInt i = rowlen - 1; i >= 0; --i) {
+  // Keep the order of swaps. Outside this range every entry is nonzero.
+  for (HighsInt i = lastZero; i >= firstZero; --i) {
     if (vals[i] == 0.0) {
       --rowlen;
       inds[i] = inds[rowlen];
