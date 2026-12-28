@@ -406,19 +406,43 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
       return false;
     };
 
-    vectorsum.cleanup(IsZero);
-    if (maxError > mip.mipdata_->feastol) {
+    const auto& columns = vectorsum.getNonzeros();
+    if (columns.size() <= inds.size() && columns.size() <= vals.size() &&
+        !(maxError > mip.mipdata_->feastol)) {
+      // The suffix is already in output order. Match cleanup's swap with
+      // the last retained entry, reading each unique sum only once.
+      numNz = static_cast<HighsInt>(columns.size());
+      for (HighsInt i = numNz; i-- > 0;) {
+        const HighsInt col = columns[i];
+        const double value = vectorsum.getValue(col);
+        vectorsum.values[col] = 0.0;
+        if (!IsZero(col, value)) {
+          inds[i] = col;
+          vals[i] = value;
+        } else if (i < --numNz) {
+          inds[i] = inds[numNz];
+          vals[i] = vals[numNz];
+        }
+      }
+      vectorsum.nonzeroinds.clear();
+      inds.resize(numNz);
+      vals.resize(numNz);
+    } else {
+      // Preserve the original allocation behaviour when output may grow.
+      vectorsum.cleanup(IsZero);
+      if (maxError > mip.mipdata_->feastol) {
+        vectorsum.clear();
+        return false;
+      }
+
+      inds = vectorsum.getNonzeros();
+      numNz = inds.size();
+
+      vals.resize(numNz);
+      for (HighsInt j = 0; j != numNz; ++j) vals[j] = vectorsum.getValue(inds[j]);
+
       vectorsum.clear();
-      return false;
     }
-
-    inds = vectorsum.getNonzeros();
-    numNz = inds.size();
-
-    vals.resize(numNz);
-    for (HighsInt j = 0; j != numNz; ++j) vals[j] = vectorsum.getValue(inds[j]);
-
-    vectorsum.clear();
   } else {
     vals.resize(numNz);
     inds.resize(numNz);
