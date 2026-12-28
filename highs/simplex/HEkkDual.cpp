@@ -2290,6 +2290,49 @@ void HEkkDual::updateDual() {
   //  shift_back");
 }
 
+// The BFRT and pivot columns are FTRAN outputs. Each active pivot row
+// occurs only once. Stage the unmarked violations in the FTRAN work array,
+// and publish the list at the original point, after the primal error check.
+static inline bool updateSparsePrimal(
+    HighsInt n, const HighsInt* idx, const double* x,
+    double theta, double tol, const double* lower, const double* upper,
+    bool squared, double* values, double* infeas, const char* mark,
+    HighsInt* scratch, HighsInt& end) {
+  end = 0;
+  HighsInt excessive = 0;
+  for (HighsInt i = 0; i < n; ++i) {
+    const HighsInt row = idx[i];
+    values[row] -= theta * x[row];
+    const double v = values[row];
+    double violation = 0;
+    if (v < lower[row] - tol) {
+      violation = lower[row] - v;
+    } else if (v > upper[row] + tol) {
+      violation = v - upper[row];
+    }
+    infeas[row] = squared ? violation * violation : fabs(violation);
+    if (violation) {
+      scratch[end] = row;
+      end += !mark[row] && infeas[row] != 0;
+    }
+    if (v <= -kExcessivePrimalValue || v >= kExcessivePrimalValue)
+      ++excessive;
+  }
+  return excessive == 0;
+}
+
+static inline void appendSparseRows(
+    HighsInt n, const HighsInt* /*idx*/, const double* infeas, char* mark,
+    HighsInt* list, HighsInt& count, const HighsInt* scratch) {
+  for (HighsInt i = 0; i < n; ++i) {
+    const HighsInt row = scratch[i];
+    if (!mark[row] && infeas[row]) {
+      list[count++] = row;
+      mark[row] = 1;
+    }
+  }
+}
+
 void HEkkDual::updatePrimal(HVector* DSE_Vector) {
   // Update the primal values and any edge weights
   //
@@ -2305,13 +2348,48 @@ void HEkkDual::updatePrimal(HVector* DSE_Vector) {
   // steepest edge weights) or row_ep = B^{-T}e_p.
   //
   // Update - primal and weight
-  dualRHS.updatePrimal(&col_BFRT, 1);
-  dualRHS.updateInfeasList(&col_BFRT);
+  auto canLimit = [&](const HVector& col) {
+    return col.count > 0 && col.iwork.size() >= static_cast<size_t>(col.count) && col.count <= 0.4 * ekk_instance_.lp_.num_row_ &&
+           dualRHS.workCount >= 0 && dualRHS.workCutoff <= 0;
+  };
+  auto updateSparse = [&](HVector& col, double step, HighsInt& end) {
+    dualRHS.analysis->simplexTimerStart(UpdatePrimalClock);
+    auto& info = ekk_instance_.info_;
+    const bool ok = updateSparsePrimal(
+        col.count, col.index.data(), col.array.data(), step,
+        ekk_instance_.options_->primal_feasibility_tolerance,
+        info.baseLower_.data(), info.baseUpper_.data(),
+        info.store_squared_primal_infeasibility, info.baseValue_.data(),
+        dualRHS.work_infeasibility.data(), dualRHS.workMark.data(),
+        col.iwork.data(), end);
+    dualRHS.analysis->simplexTimerStop(UpdatePrimalClock);
+    return ok;
+  };
+  auto appendSparse = [&](HVector& col, HighsInt end) {
+    if (end < 0) {
+      dualRHS.updateInfeasList(&col);
+      return;
+    }
+    dualRHS.analysis->simplexTimerStart(UpdatePrimalClock);
+    appendSparseRows(end, col.index.data(), dualRHS.work_infeasibility.data(),
+                     dualRHS.workMark.data(), dualRHS.workIndex.data(),
+                     dualRHS.workCount, col.iwork.data());
+    dualRHS.analysis->simplexTimerStop(UpdatePrimalClock);
+  };
+  HighsInt bfrtEnd = -1;
+  if (canLimit(col_BFRT))
+    updateSparse(col_BFRT, 1, bfrtEnd);
+  else
+    dualRHS.updatePrimal(&col_BFRT, 1);
+  appendSparse(col_BFRT, bfrtEnd);
   double x_out = baseValue[row_out];
   double l_out = baseLower[row_out];
   double u_out = baseUpper[row_out];
   theta_primal = (x_out - (delta_primal < 0 ? l_out : u_out)) / alpha_col;
-  const bool ok_update_primal = dualRHS.updatePrimal(&col_aq, theta_primal);
+  HighsInt aqEnd = -1;
+  const bool ok_update_primal = canLimit(col_aq)
+      ? updateSparse(col_aq, theta_primal, aqEnd)
+      : dualRHS.updatePrimal(&col_aq, theta_primal);
   if (!ok_update_primal) {
     rebuild_reason = kRebuildReasonExcessivePrimalValue;
     return;
@@ -2350,7 +2428,7 @@ void HEkkDual::updatePrimal(HVector* DSE_Vector) {
     edge_weight[row_out] = new_pivotal_edge_weight;
     num_devex_iterations++;
   }
-  dualRHS.updateInfeasList(&col_aq);
+  appendSparse(col_aq, aqEnd);
 
   // Whether or not dual steepest edge weights are being used, have to
   // add in DSE_Vector->synthetic_tick_ since this contains the
