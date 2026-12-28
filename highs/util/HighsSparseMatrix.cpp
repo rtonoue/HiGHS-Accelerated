@@ -1333,52 +1333,59 @@ void HighsSparseMatrix::createRowwisePartitioned(
   vector<HighsInt>& ar_index = this->index_;
   vector<double>& ar_value = this->value_;
 
-  // Use ar_p_end and ar_end to compute lengths, which are then transformed into
-  // the p_ends and ends of the inserted entries
-  std::vector<HighsInt> ar_end;
-  ar_start.resize(num_row + 1);
+  // Keep row starts fixed during insertion. Only a supplied partition
+  // needs a second set of counts and write cursors.
+  ar_start.resize(static_cast<std::size_t>(num_row) + 1);
   ar_p_end.assign(num_row, 0);
-  ar_end.assign(num_row, 0);
-  // Count the nonzeros of nonbasic and basic columns in each row
-  for (HighsInt iCol = 0; iCol < num_col; iCol++) {
-    if (all_in_partition || in_partition[iCol]) {
-      for (HighsInt iEl = a_start[iCol]; iEl < a_start[iCol + 1]; iEl++) {
-        HighsInt iRow = a_index[iEl];
-        ar_p_end[iRow]++;
-      }
-    } else {
-      for (HighsInt iEl = a_start[iCol]; iEl < a_start[iCol + 1]; iEl++) {
-        HighsInt iRow = a_index[iEl];
-        ar_end[iRow]++;
-      }
+  std::vector<HighsInt> ar_end;
+  if (!all_in_partition) ar_end.resize(num_row, 0);
+  HighsInt* const inside = ar_p_end.data();
+  HighsInt* const outside = ar_end.data();
+  const HighsInt* const starts = a_start.data();
+  const HighsInt* const rows = a_index.data();
+
+  if (all_in_partition) {
+    // Column boundaries do not affect a single histogram.
+    for (HighsInt el = 0; el < num_nz; ++el) ++inside[rows[el]];
+  } else {
+    for (HighsInt col = 0; col < num_col; ++col) {
+      HighsInt* const count = in_partition[col] ? inside : outside;
+      const HighsInt end = starts[col + 1];
+      for (HighsInt el = starts[col]; el < end; ++el) ++count[rows[el]];
     }
   }
-  // Compute the starts and turn the lengths into ends
+
+  // Turn counts into cursors while computing the prefix sum. Empty
+  // rows have identical starts, partition boundaries and ends.
+  HighsInt offset = 0;
   ar_start[0] = 0;
-  for (HighsInt iRow = 0; iRow < num_row; iRow++)
-    ar_start[iRow + 1] = ar_start[iRow] + ar_p_end[iRow] + ar_end[iRow];
-  for (HighsInt iRow = 0; iRow < num_row; iRow++) {
-    ar_end[iRow] = ar_start[iRow] + ar_p_end[iRow];
-    ar_p_end[iRow] = ar_start[iRow];
+  for (HighsInt row = 0; row < num_row; ++row) {
+    const HighsInt split = offset + inside[row];
+    inside[row] = offset;
+    offset = split;
+    if (!all_in_partition) {
+      offset += outside[row];
+      outside[row] = split;
+    }
+    ar_start[row + 1] = offset;
   }
-  // Insert the entries
+  assert(offset == num_nz);
+
+  // Preserve input order within each part. The inside cursor finishes
+  // at the partition boundary, or at the row end without a partition.
   ar_index.resize(num_nz);
   ar_value.resize(num_nz);
-  for (HighsInt iCol = 0; iCol < num_col; iCol++) {
-    if (all_in_partition || in_partition[iCol]) {
-      for (HighsInt iEl = a_start[iCol]; iEl < a_start[iCol + 1]; iEl++) {
-        HighsInt iRow = a_index[iEl];
-        HighsInt iToEl = ar_p_end[iRow]++;
-        ar_index[iToEl] = iCol;
-        ar_value[iToEl] = a_value[iEl];
-      }
-    } else {
-      for (HighsInt iEl = a_start[iCol]; iEl < a_start[iCol + 1]; iEl++) {
-        HighsInt iRow = a_index[iEl];
-        HighsInt iToEl = ar_end[iRow]++;
-        ar_index[iToEl] = iCol;
-        ar_value[iToEl] = a_value[iEl];
-      }
+  HighsInt* const columns = ar_index.data();
+  double* const values = ar_value.data();
+  const double* const coefficients = a_value.data();
+  for (HighsInt col = 0; col < num_col; ++col) {
+    HighsInt* const next =
+        (all_in_partition || in_partition[col]) ? inside : outside;
+    const HighsInt end = starts[col + 1];
+    for (HighsInt el = starts[col]; el < end; ++el) {
+      const HighsInt dest = next[rows[el]]++;
+      columns[dest] = col;
+      values[dest] = coefficients[el];
     }
   }
   this->format_ = MatrixFormat::kRowwisePartitioned;
