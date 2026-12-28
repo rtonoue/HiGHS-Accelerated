@@ -1154,6 +1154,38 @@ class DominanceRows {
   }
 };
 
+namespace {
+// The original signature test is purely necessary. A hit still needs the
+// complete check, including exact coefficients and any splay-tree rotations.
+struct DominanceScreen {
+  uint32_t missing;
+  uint32_t forbidden;
+
+  DominanceScreen(const std::pair<uint32_t, uint32_t>& anchor, HighsInt direction)
+      : missing(~(direction == 1 ? anchor.first : anchor.second)),
+        forbidden(direction == 1 ? anchor.second : anchor.first) {}
+
+  bool reject(const std::pair<uint32_t, uint32_t>& other, HighsInt directionK) const {
+    const uint32_t minus = directionK == 1 ? other.first : other.second;
+    const uint32_t plus = directionK == 1 ? other.second : other.first;
+    return ((missing & minus) | (forbidden & ~plus)) != 0;
+  }
+
+  // Even failed checks can consume the budget for predictive bound analysis.
+  // Read bound finiteness at the time of the check, not when entering the row.
+  static void account(bool fixable, bool sameType, bool finiteJ, bool finiteK,
+                      size_t& checks, size_t& predictive) {
+    if (fixable && finiteK) {
+      ++checks;
+    } else if (sameType && (finiteJ || finiteK)) {
+      ++checks;
+      ++predictive;
+    }
+  }
+};
+
+}  // namespace
+
 HPresolve::Result HPresolve::dominatedColumns(
     HighsPostsolveStack& postsolve_stack) {
   // See section 6.4 "Dominated columns", Achterberg et al., Presolve Reductions
@@ -1488,6 +1520,20 @@ HPresolve::Result HPresolve::dominatedColumns(
         snapshots.remember(row, rowpositions);
       }
       bool onlyPredBndAnalysis = !boundImplied && !hasCliques;
+      const DominanceScreen screen(signatures[col], direction);
+      // A rejected pair must leave the same two counters as checkCols.
+      // Nothing here searches or rotates a sparse row tree.
+      auto reject = [&](HighsInt k, HighsInt directionK, bool sameType) {
+        if (!screen.reject(signatures[k], directionK)) return false;
+        const bool finiteK = directionK > 0 ? model->col_lower_[k] != -kHighsInf
+                                           : model->col_upper_[k] != kHighsInf;
+        const bool finiteJ = direction > 0 ? model->col_upper_[col] != kHighsInf
+                                           : model->col_lower_[col] != -kHighsInf;
+        DominanceScreen::account(!onlyPredBndAnalysis, sameType, finiteJ,
+                                 finiteK, numDomChecks,
+                                 numDomChecksPredBndAnalysis);
+        return true;
+      };
       for (const HighsSliceNonzero& nonz : getStoredRow()) {
         // get column index
         HighsInt k = nonz.index();
@@ -1507,7 +1553,8 @@ HPresolve::Result HPresolve::dominatedColumns(
         // try to fix variables or strengthen bounds
         // check already known non-zeros in respective columns in advance to
         // avoid (potentially slow) element-wise comparison if possible.
-        if (checkDominationNonZero(row, direction * bestVal, direction * ak)) {
+        if (checkDominationNonZero(row, direction * bestVal, direction * ak) &&
+            !reject(k, direction, sameVarType)) {
           HPRESOLVE_CHECKED_CALL(checkCols(row, col, k, direction, HighsInt{1},
                                            boundImplied, hasCliques,
                                            sameVarType));
@@ -1515,7 +1562,8 @@ HPresolve::Result HPresolve::dominatedColumns(
         }
 
         if (!colDeleted[k] &&
-            checkDominationNonZero(row, direction * bestVal, -direction * ak)) {
+            checkDominationNonZero(row, direction * bestVal, -direction * ak) &&
+            !reject(k, -direction, sameVarType)) {
           HPRESOLVE_CHECKED_CALL(checkCols(row, col, k, direction, HighsInt{-1},
                                            boundImplied, hasCliques,
                                            sameVarType));
