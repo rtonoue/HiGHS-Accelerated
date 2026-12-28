@@ -469,6 +469,47 @@ void HSimplexNla::reportPackValue(const std::string message,
   printf("\n");
 }
 
+
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(__FAST_MATH__)
+#include <immintrin.h>
+#define EARLYMIP_SHARED_VALUES
+// When both arrays are the same, only a NaN can compare unequal.
+// Do not pre-evaluate floating comparisons: a later signalling NaN
+// must not raise an exception before an earlier error is handled.
+// Recheck subnormals in order too, to preserve the denormal operand
+// status flag (or trap) on x86.
+__attribute__((target("avx512f"), noinline))
+static HighsInt sharedValues512(const double* values, const HighsInt n) {
+  const __m512i magnitude = _mm512_set1_epi64(0x7fffffffffffffffLL);
+  const __m512i normal = _mm512_set1_epi64(0x0010000000000000LL);
+  const __m512i range = _mm512_set1_epi64(0x7fe0000000000000LL);
+  const HighsInt end = n - n % 8;
+  for (HighsInt i = 0; i < end; i += 8) {
+    const __m512i x = _mm512_loadu_si512(values + i);
+    const __m512i bits = _mm512_and_si512(x, magnitude);
+    // Unsigned subtraction maps subnormals below the lower bound to
+    // values above the range. Signed zero requires no special handling.
+    if (_mm512_mask_cmpgt_epu64_mask(_mm512_test_epi64_mask(bits, bits),
+                                     _mm512_sub_epi64(bits, normal), range))
+      return i;
+  }
+  return end;
+}
+#endif
+
+static HighsInt firstMatrixDifference(const double* values, const double* factor,
+                                      const HighsInt n) {
+  HighsInt i = 0;
+#ifdef EARLYMIP_SHARED_VALUES
+  if (values == factor && n >= 8 && __builtin_cpu_supports("avx512f"))
+    i = sharedValues512(values, n);
+#endif
+  for (; i < n; ++i)
+    if (values[i] != factor[i]) return i;
+  return -1;
+}
+
 HighsDebugStatus HSimplexNla::debugCheckData(const std::string message) const {
   std::string scale_status;
   if (scale_ == NULL) {
@@ -566,10 +607,9 @@ HighsDebugStatus HSimplexNla::debugCheckData(const std::string message) const {
     return HighsDebugStatus::kLogicalError;
   };
   if (!apply_scale) {
-    // Even shared values need a numeric check: NaN != NaN.
-    for (HighsInt el = 0; el < nnz; ++el)
-      if (a.value_[el] != factor_Avalue[el])
-        return value_error(el, a.value_[el]);
+    const HighsInt el =
+        firstMatrixDifference(a.value_.data(), factor_Avalue, nnz);
+    if (el >= 0) return value_error(el, a.value_[el]);
   } else if (a.isColwise() && a.start_[0] == 0) {
     for (HighsInt col = 0; col < a.num_col_; ++col) {
       const HighsInt end = a.start_[col + 1];
