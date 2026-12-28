@@ -3030,30 +3030,50 @@ static inline void subtractDualPrices(const HighsSparseMatrix& a,
   }
 }
 
+static inline void setupDualColumn(HVector& col, const HighsInt size) {
+  col.size = size;
+  col.count = 0;
+  col.index.resize(size);
+  col.array.assign(size, 0.0);
+  col.cwork.assign(size + 6400, 0);
+  col.iwork.assign(size_t(size) * 4, 0);
+  col.packCount = 0;
+  col.packFlag = false;
+  col.synthetic_tick = 0;
+  col.next = 0;
+}
+
 void HEkk::computeDual() {
   analysis_.simplexTimerStart(ComputeDualClock);
-  // Create a local buffer for the pi vector
-  HVector dual_col;
-  dual_col.setup(lp_.num_row_);
-  dual_col.clear();
-  for (HighsInt iRow = 0; iRow < lp_.num_row_; iRow++) {
-    const double value = info_.workCost_[basis_.basicIndex_[iRow]] +
-                         info_.workShift_[basis_.basicIndex_[iRow]];
-    if (value) {
-      dual_col.index[dual_col.count++] = iRow;
-      dual_col.array[iRow] = value;
-    }
-  }
   // If debugging, save the current duals
   const bool debug_compute_dual = false;
   if (debug_compute_dual) {
     debugComputeDual(true);
     debugSimplexDualInfeasible("(old duals)", true);
   }
-  // Copy the costs in case the basic costs are all zero
+  // Form the shifted costs once, then gather basic costs in row order.
   const HighsInt num_tot = lp_.num_col_ + lp_.num_row_;
   for (HighsInt i = 0; i < num_tot; i++)
     info_.workDual_[i] = info_.workCost_[i] + info_.workShift_[i];
+
+  HVector dual_col;
+  const HighsInt num_row = lp_.num_row_;
+  HighsInt first = 0;
+  while (first < num_row && !info_.workDual_[basis_.basicIndex_[first]])
+    ++first;
+  dual_col.count = 0;
+  if (first < num_row) {
+    // This local BTRAN never requests an update copy. Keep HVector's
+    // solve workspace but leave packIndex and packValue unallocated.
+    setupDualColumn(dual_col, num_row);
+    for (HighsInt iRow = first; iRow < num_row; ++iRow) {
+      const double value = info_.workDual_[basis_.basicIndex_[iRow]];
+      if (value) {
+        dual_col.index[dual_col.count++] = iRow;
+        dual_col.array[iRow] = value;
+      }
+    }
+  }
 
   if (dual_col.count) {
     fullBtran(dual_col);
