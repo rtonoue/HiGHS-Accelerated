@@ -171,6 +171,12 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
   HighsInt currentPath[maxPathLen];
   std::vector<std::pair<std::vector<HighsInt>, std::vector<double>>>
       aggregatedPath;
+  // Reuse the mixing buffers across paths in this separation round.
+  // Reserve lazily, since most rounds may not reach a mixing cut.
+  std::vector<HighsInt> inds;
+  std::vector<double> solval;
+  std::vector<double> upper;
+  std::vector<uint8_t> isIntegral;
   std::array<double, 2> scales;
   for (HighsInt i = 0; i != lp.num_row_; ++i) {
     switch (rowtype[i]) {
@@ -397,10 +403,10 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
         // generate path mixing cut
         HighsHashTable<HighsInt, HighsInt> indexPos;
 
-        std::vector<HighsInt> inds;
-        std::vector<double> solval;
-        std::vector<double> upper;
-        std::vector<uint8_t> isIntegral;
+        inds.clear();
+        solval.clear();
+        upper.clear();
+        isIntegral.clear();
         inds.reserve(lp.num_col_ + lp.num_row_);
         solval.reserve(lp.num_col_ + lp.num_row_);
         upper.reserve(lp.num_col_ + lp.num_row_);
