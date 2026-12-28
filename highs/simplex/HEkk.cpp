@@ -2975,16 +2975,39 @@ void HEkk::fullPrice(const HVector& full_col, HVector& full_row) {
   analysis_.simplexTimerStop(PriceFullClock);
 }
 
+// Fresh solutions here are never packed for a basis update.
+template <bool transpose>
+static inline void setupSolveColumn(HVector& col, const HighsInt size,
+                                   const double expected_density) {
+  col.size = size;
+  col.count = 0;
+  col.index.resize(size);
+  col.array.assign(size, 0.0);
+  // The same density is passed unchanged to both triangular solves. Only
+  // solveHyper needs the mark array and stack. Keep them if either
+  // stage might use it, including equality and unordered comparisons.
+  const double upper = transpose ? kHyperBtranU : kHyperFtranU;
+  const double lower = transpose ? kHyperBtranL : kHyperFtranL;
+  if (!(expected_density > upper && expected_density > lower)) {
+    col.cwork.assign(size + 6400, 0);
+    col.iwork.assign(size_t(size) * 4, 0);
+  }
+  col.packCount = 0;
+  col.packFlag = false;
+  col.synthetic_tick = 0;
+  col.next = 0;
+}
+
 void HEkk::computePrimal() {
   analysis_.simplexTimerStart(ComputePrimalClock);
   const HighsInt num_row = lp_.num_row_;
   const HighsInt num_col = lp_.num_col_;
   // Setup a local buffer for the values of basic variables
   HVector primal_col;
-  // setup already clears a fresh vector. Accumulate structural columns
+  // Start with a fresh zero vector. Accumulate structural columns
   // followed by logical columns, preserving the order and tiny-value rule
   // of HighsSparseMatrix::collectAj across the entire right-hand side.
-  primal_col.setup(num_row);
+  setupSolveColumn<false>(primal_col, num_row, info_.primal_col_density);
   const HighsSparseMatrix& matrix = lp_.a_matrix_;
   assert(matrix.isColwise() && matrix.num_col_ == num_col);
   const auto* flag = basis_.nonbasicFlag_.data();
@@ -3055,25 +3078,6 @@ static inline void subtractDualPrices(const HighsSparseMatrix& a,
   }
 }
 
-static inline void setupDualColumn(HVector& col, const HighsInt size,
-                                   const double expected_density) {
-  col.size = size;
-  col.count = 0;
-  col.index.resize(size);
-  col.array.assign(size, 0.0);
-  // The same density is passed unchanged to both BTRAN stages. Only
-  // solveHyper needs the mark array and stack. Keep them if either
-  // stage might use it, including equality and unordered comparisons.
-  if (!(expected_density > kHyperBtranU && expected_density > kHyperBtranL)) {
-    col.cwork.assign(size + 6400, 0);
-    col.iwork.assign(size_t(size) * 4, 0);
-  }
-  col.packCount = 0;
-  col.packFlag = false;
-  col.synthetic_tick = 0;
-  col.next = 0;
-}
-
 void HEkk::computeDual() {
   analysis_.simplexTimerStart(ComputeDualClock);
   // If debugging, save the current duals
@@ -3096,7 +3100,7 @@ void HEkk::computeDual() {
   if (first < num_row) {
     // This local BTRAN never requests an update copy. Keep HVector's
     // solve workspace only if the hyper-sparse path is possible.
-    setupDualColumn(dual_col, num_row, info_.dual_col_density);
+    setupSolveColumn<true>(dual_col, num_row, info_.dual_col_density);
     for (HighsInt iRow = first; iRow < num_row; ++iRow) {
       const double value = info_.workDual_[basis_.basicIndex_[iRow]];
       if (value) {
