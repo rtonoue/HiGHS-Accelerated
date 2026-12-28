@@ -445,8 +445,20 @@ bool HighsCutGeneration::separateLiftedMixedIntegerCover() {
 
   HighsInt kmin = floor(eta - upperl - 0.5);
 
+  // For -al <= a < 0 the first interval examined has k = -1.
+  // If kmin is -1 too, all smaller inputs give the same lower value.
+  // Keep the original compensated expressions for both constants.
+  const double firstBoundary = double(-1 * al + r);
+  const double firstLift = double(-1 * (al - r));
+  const bool firstInterval = kmin <= -1 && al > 0.0 &&
+                             firstBoundary >= -double(al) &&
+                             std::isfinite(firstBoundary) &&
+                             std::isfinite(firstLift);
+
   auto phi_l = [&](double a) {
     assert(a < 0);
+    if (firstInterval && (kmin == -1 || a >= -double(al)))
+      return a >= firstBoundary ? a : firstLift;
 
     int64_t k = std::min(int64_t(a / double(al)), int64_t(-1));
 
