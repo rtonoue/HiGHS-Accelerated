@@ -15,6 +15,7 @@
 #include "mip/HighsDomain.h"
 #include "mip/HighsLpRelaxation.h"
 #include "mip/HighsMipSolverData.h"
+#include "stop572.h"
 #include "util/HighsCDouble.h"
 #include "util/HighsHash.h"
 
@@ -724,6 +725,49 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
   maxabscoef_[rowindex] = maxabscoef;
   // Also overwrite the key when the matrix recycles a deleted slot.
   cutHash_[rowindex] = h;
+
+  // Check just the current row, without updating pool selection history.
+  if (auto* epoch572=tableau572::current()) {
+    if (epoch572->pool==this && epoch572->inserted(rowindex,propagate,isConflict)) {
+      epoch572->passed=[&]() {
+        const auto& solution=epoch572->lp->getLpSolver().getSolution();
+        if (!solution.value_valid) return false;
+        const auto& sol=solution.col_value;
+        const HighsDomain& domain=epoch572->domain();
+        const double feastol=mipsolver.mipdata_->feastol;
+        const HighsInt start=matrix_.getRowStart(rowindex);
+        const HighsInt end=matrix_.getRowEnd(rowindex);
+        const HighsInt* ARindex=matrix_.getARindex();
+        const double* ARvalue=matrix_.getARvalue();
+        double viol=-rhs_[rowindex];
+        for (HighsInt j=start; j!=end; ++j)
+          viol+=ARvalue[j]*sol[ARindex[j]];
+        if (!(viol>feastol)) return false;
+        HighsCDouble rownorm = 0.0;
+        HighsInt numActiveNzs = 0;
+        for (HighsInt j = start; j != end; ++j) {
+          HighsInt col = ARindex[j];
+          double solval = sol[col];
+          if (ARvalue[j] > 0) {
+            if (solval > domain.col_lower_[col] + feastol) {
+              rownorm += ARvalue[j] * ARvalue[j];
+              numActiveNzs += 1;
+            }
+          } else {
+            if (solval < domain.col_upper_[col] - feastol) {
+              rownorm += ARvalue[j] * ARvalue[j];
+              numActiveNzs += 1;
+            }
+          }
+        }
+
+        if (!numActiveNzs || !(double(rownorm)>0.0)) return false;
+        double score = viol / (numActiveNzs * sqrt(double(rownorm)));
+        const double threshold=minScoreFactor*std::max(score,bestObservedScore);
+        return std::isfinite(score) && score>=threshold;
+      }();
+    }
+  }
 
   // printf("density: %.2f%%\n", 100.0 * Rlen / (double)matrix_.numCols());
   for (HighsDomain::CutpoolPropagation* propagationdomain : propagationDomains)

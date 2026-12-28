@@ -33,6 +33,15 @@
 #include "live507.h"
 #include "tree_rins.h"
 #include "lower_bound_order.h"
+#include "stop572.h"
+int64_t tableau572::Epoch::nodes() const {
+  auto& d=*lp->getMipSolver().mipdata_;
+  auto& w=d.workers[0];
+  return d.num_nodes+(w.search_ptr_?w.search_ptr_->nnodes:0);
+}
+const HighsDomain& tableau572::Epoch::domain() const {
+  return lp->getMipSolver().mipdata_->workers[0].search_ptr_->getLocalDomain();
+}
 
 using std::fabs;
 
@@ -101,6 +110,7 @@ void HighsMipSolver::runTask(F&& f, highs::parallel::TaskGroup& tg,
 }
 
 void HighsMipSolver::run() {
+  tableau572::Epoch solveScope572;
   cds_async::Guard cdsGuard;
   modelstatus_ = HighsModelStatus::kNotset;
   max_submip_level = std::max(submip_level, max_submip_level);
@@ -280,6 +290,7 @@ restart:
   mipdata_->printDisplayLine();
 
   const HighsInt max_num_workers = getMaxNumWorkers();
+  tableau572::Epoch epoch572;
   HighsInt num_workers = 1;
   highs::parallel::TaskGroup tg;
 
@@ -578,6 +589,7 @@ restart:
   };
 
   auto performRestart = [&] {
+    epoch572.disable();
     highsLogUser(options_mip_->log_options, HighsLogType::kInfo,
                  "\nRestarting search from the root node\n");
     mipdata_->performRestart();
@@ -954,6 +966,8 @@ restart:
   std::vector<RestartVote> workerRestartVotes(getMaxNumWorkers(),
                                               RestartVote::kNoCheck);
   bool root_node = true;  // Don't separate the root node again
+  if (!submip && max_num_workers == 1 && options_mip_->threads == 1)
+    epoch572.start(master_worker.getLpRelaxation(),mipdata_->getCutPool());
   HighsInt nodeLim = max_num_workers > 1 ? 1 : kHighsIInf;  // for ramp up
   while (!mipdata_->nodequeue.empty()) {
     // Possibly query existence of an external solution
