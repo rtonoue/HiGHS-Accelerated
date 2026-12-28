@@ -340,8 +340,9 @@ void HighsCutPool::separate(const std::vector<double>& sol,
       if (thread_safe) continue;
       ++ages_[i];
       if (ages_[i] >= agelim) {
-        uint64_t h = compute_cut_hash(&ARindex[start], &ARvalue[start],
-                                      maxabscoef_[i], end - start);
+        const uint64_t h = cutHash_[i];
+        assert(h == compute_cut_hash(ARindex + start, ARvalue + start,
+                                     maxabscoef_[i], end - start));
 
         for (HighsDomain::CutpoolPropagation* propagationdomain :
              propagationDomains)
@@ -673,6 +674,7 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
     hasSynced_.resize(rowindex + 1);
     rownormalization_.resize(rowindex + 1);
     maxabscoef_.resize(rowindex + 1);
+    cutHash_.resize(rowindex + 1);
     rowintegral.resize(rowindex + 1);
   }
 
@@ -689,6 +691,8 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
 
   rownormalization_[rowindex] = normalization;
   maxabscoef_[rowindex] = maxabscoef;
+  // Also overwrite the key when the matrix recycles a deleted slot.
+  cutHash_[rowindex] = h;
 
   // printf("density: %.2f%%\n", 100.0 * Rlen / (double)matrix_.numCols());
   for (HighsDomain::CutpoolPropagation* propagationdomain : propagationDomains)
