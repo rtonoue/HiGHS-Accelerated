@@ -5,6 +5,9 @@
 /*    Available as open-source under the MIT License                     */
 /*                                                                       */
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+#if defined(__SSE2__) && !defined(EARLYMIP_DISABLE_SIMD)
+#include <emmintrin.h>
+#endif
 #include <algorithm>
 #include <cassert>
 #include <climits>
@@ -729,21 +732,47 @@ class FeasibilityJumpSolver {
                         double newCost) {
     const double oldCost = row.scoreFor<Sense>(oldLhs);
     const double newLhs = row.incumbentLhs;
+    const double weight = row.weight;
+#if defined(__SSE2__) && !defined(EARLYMIP_DISABLE_SIMD)
+    const __m128d activities = _mm_set_pd(newLhs, oldLhs);
+    const __m128d rhs = _mm_set1_pd(row.rhs);
+    const __m128d costs = _mm_set_pd(newCost, oldCost);
+    const __m128d weights = _mm_set1_pd(weight);
+#endif
     for (const auto& cell : row.coeffs) {
       if (cell.idx == varIdx) continue;
       const double incumbent = problem.incumbentAssignment[cell.idx];
+      bool anyGood = false;
       forEachMove(cell.idx, [&](Move& move) {
+#if defined(__SSE2__) && !defined(EARLYMIP_DISABLE_SIMD)
+        // Keep old and new activities in separate lanes. The reduction is
+        // still a single scalar subtraction, in the original order.
+        const double step = cell.coeff * (move.value - incumbent);
+        const __m128d modified = _mm_add_pd(activities, _mm_set1_pd(step));
+        __m128d violation = Sense == RowType::Gte ? _mm_sub_pd(rhs, modified)
+                                                 : _mm_sub_pd(modified, rhs);
+        // The second operand wins on a tie or NaN, like max(0., x).
+        if (Sense != RowType::Equal)
+          violation = _mm_max_pd(violation, _mm_setzero_pd());
+        const __m128d scores = _mm_or_pd(violation, _mm_set1_pd(-0.0));
+        const __m128d terms =
+            _mm_mul_pd(weights, _mm_sub_pd(scores, costs));
+        const double oldTerm = _mm_cvtsd_f64(terms);
+        const double newTerm = _mm_cvtsd_f64(_mm_unpackhi_pd(terms, terms));
+#else
         const double oldModified =
             oldLhs + cell.coeff * (move.value - incumbent);
         const double oldTerm =
-            row.weight * (row.scoreFor<Sense>(oldModified) - oldCost);
+            weight * (row.scoreFor<Sense>(oldModified) - oldCost);
         const double newModified =
             newLhs + cell.coeff * (move.value - incumbent);
         const double newTerm =
-            row.weight * (row.scoreFor<Sense>(newModified) - newCost);
+            weight * (row.scoreFor<Sense>(newModified) - newCost);
+#endif
         move.score += newTerm - oldTerm;
+        anyGood |= move.score > 0.;
       });
-      updateGoodMoves(cell.idx);
+      setGoodMembership(cell.idx, anyGood);
     }
   }
 
@@ -777,12 +806,18 @@ class FeasibilityJumpSolver {
   }
 
   void updateGoodMoves(int32_t varIdx) {
-    bool anyGoodMoves = bestMove(varIdx).score > 0.;
-    if (anyGoodMoves && goodVarsSetIdx[varIdx] == -1) {
+    setGoodMembership(varIdx, bestMove(varIdx).score > 0.);
+  }
+
+  void setGoodMembership(int32_t varIdx, bool anyGoodMoves) {
+    // The objective weight can change without refreshing the set.
+    // Compare against actual membership, not the previous score.
+    if (anyGoodMoves == (goodVarsSetIdx[varIdx] != -1)) return;
+    if (anyGoodMoves) {
       // Became good, add to good set.
       goodVarsSetIdx[varIdx] = goodVarsSet.size();
       goodVarsSet.push_back(varIdx);
-    } else if (!anyGoodMoves && goodVarsSetIdx[varIdx] != -1) {
+    } else {
       // Became bad, remove from good set.
       auto lastSetIdx = goodVarsSet.size() - 1;
       auto lastVarIdx = goodVarsSet[lastSetIdx];
