@@ -1943,15 +1943,52 @@ void HEkk::computePrimalObjectiveValue() {
   analysis_.simplexTimerStop(ComputePrObjClock);
 }
 
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(__FAST_MATH__)
+#include <emmintrin.h>
+#define EARLYMIP_OBJECTIVE_FLAGS
+// Only classify flags together. Evaluate every selected product in its
+// original position, including products with either operand equal to zero.
+static inline double orderedDualObjective(HighsInt n, const int8_t* flags,
+                                          const double* value, const double* cost) {
+  double sum = 0;
+  const HighsInt end = n - n % 16;
+  for (HighsInt i = 0; i < end; i += 16) {
+    const __m128i f = _mm_loadu_si128(
+        reinterpret_cast<const __m128i*>(flags + i));
+    unsigned active = 0xffffu ^ _mm_movemask_epi8(
+        _mm_cmpeq_epi8(f, _mm_setzero_si128()));
+    if (active == 0xffffu) {
+      for (HighsInt j = i; j < i + 16; ++j) sum += value[j] * cost[j];
+    } else {
+      while (active) {
+        const HighsInt j = i + __builtin_ctz(active);
+        sum += value[j] * cost[j];
+        active &= active - 1;
+      }
+    }
+  }
+  for (HighsInt i = end; i < n; ++i)
+    if (flags[i]) sum += value[i] * cost[i];
+  return sum;
+}
+#endif
+
 void HEkk::computeDualObjectiveValue(const HighsInt phase) {
   analysis_.simplexTimerStart(ComputeDuObjClock);
   info_.dual_objective_value = 0;
   const HighsInt num_tot = lp_.num_col_ + lp_.num_row_;
+#ifdef EARLYMIP_OBJECTIVE_FLAGS
+  info_.dual_objective_value = orderedDualObjective(
+      num_tot, basis_.nonbasicFlag_.data(), info_.workValue_.data(),
+      info_.workDual_.data());
+#else
   for (HighsInt iCol = 0; iCol < num_tot; iCol++) {
     if (basis_.nonbasicFlag_[iCol])
       info_.dual_objective_value +=
           info_.workValue_[iCol] * info_.workDual_[iCol];
   }
+#endif
   info_.dual_objective_value *= cost_scale_;
   if (phase != 1) {
     // In phase 1 the dual objective has no objective
