@@ -1280,12 +1280,37 @@ void HEkkDual::iterate() {
   analysis->simplexTimerStart(IterateFtranClock);
   updateFtranBFRT();
 
-  // updateFtran(); computes the pivotal column in the data structure "column"
-  updateFtran();
-
-  // updateFtranDSE performs the DSE FTRAN on pi_p
-  if (edge_weight_mode == EdgeWeightMode::kSteepestEdge)
-    updateFtranDSE(&row_ep);
+  // Only the serial iteration has both independent right hand sides
+  // here. No scale conversion, callback or per-operation analysis.
+  auto& pair_info = ekk_instance_.info_;
+  const auto& pair_factor = simplex_nla->factor_;
+  if (!rebuild_reason && edge_weight_mode == EdgeWeightMode::kSteepestEdge &&
+      pair_info.simplex_strategy == kSimplexStrategyDualPlain &&
+      !simplex_nla->scale_ && row_ep.count >= 0 &&
+      !analysis->analyse_simplex_time && !analysis->analyse_simplex_data &&
+      !analysis->analyse_simplex_summary_data &&
+      !analysis->analyse_simplex_runtime_data &&
+      !analysis->analyse_factor_time && !analysis->analyse_factor_data &&
+      !analysis->pointer_serial_factor_clocks &&
+      !ekk_instance_.callback_->user_callback &&
+      ekk_instance_.options_->highs_debug_level <= kHighsDebugLevelCheap &&
+      pair_factor.canPairFtran(pair_info.col_aq_density,
+                               pair_info.row_DSE_density)) {
+    col_aq.clear();
+    col_aq.packFlag = true;
+    a_matrix->collectAj(col_aq, variable_in, 1);
+    pair_factor.ftranPair(col_aq, pair_info.col_aq_density, row_ep,
+                          pair_info.row_DSE_density);
+    ekk_instance_.updateOperationResultDensity(
+        double(col_aq.count) * inv_solver_num_row, pair_info.col_aq_density);
+    alpha_col = col_aq.array[row_out];
+    ekk_instance_.updateOperationResultDensity(
+        double(row_ep.count) * inv_solver_num_row, pair_info.row_DSE_density);
+  } else {
+    updateFtran();
+    if (edge_weight_mode == EdgeWeightMode::kSteepestEdge)
+      updateFtranDSE(&row_ep);
+  }
   analysis->simplexTimerStop(IterateFtranClock);
 
   // updateVerify() Checks row-wise pivot against column-wise pivot for

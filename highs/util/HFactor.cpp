@@ -2116,6 +2116,169 @@ static HighsInt upperDiagonal(HighsInt end, const HighsInt* row,
   return end;
 }
 
+
+#if defined(__SSE__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
+#include <cfenv>
+
+bool HFactor::canPairFtran(double density_a, double density_b) const {
+  // The expected density alone suffices to select regular U in each
+  // call. Never attempt a fallback after processing the FT updates.
+  if (update_method != kUpdateMethodFt || !(density_a > kHyperFtranU) ||
+      !(density_b > kHyperFtranU)) return false;
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && !defined(__FAST_MATH__) && !defined(__FMA__)
+  return (_mm_getcsr() & 0xffc0u) == 0x1f80u && std::fegetround() == FE_TONEAREST;
+#else
+  return false;
+#endif
+}
+
+void HFactor::ftranPair(HVector& rhs, double density_a, HVector& rhs2,
+                        double density_b) const {
+  if (&rhs == &rhs2 || rhs.count < 0 || rhs2.count < 0 ||
+      !canPairFtran(density_a, density_b)) {
+    ftranCall(rhs, density_a);
+    ftranCall(rhs2, density_b);
+    return;
+  }
+  ftranL(rhs, density_a, nullptr);
+  ftranFT(rhs);
+  compactForUpdate(rhs);
+  ftranL(rhs2, density_b, nullptr);
+  ftranFT(rhs2);
+  compactForUpdate(rhs2);
+  // Both columns see the same sequence of pivots. Entries and work
+  // counters remain separate, even if a row is repeated within a column.
+  {
+    // Alias to non constant
+    double rhs_synthetic_tick = 0;
+    // Alias to RHS
+    HighsInt* rhs_index = rhs.index.data();
+    double* rhs_array = rhs.array.data();
+    // Alias to factor U
+    const HighsInt* u_start = this->u_start.data();
+    const HighsInt* u_end = this->u_last_p.data();
+    const HighsInt* u_index = this->u_index.data();
+    const double* u_value = this->u_value.data();
+    // Local accumulation of RHS count
+    HighsInt rhs_count = 0;
+    // Transform
+    HighsInt u_pivot_count = u_pivot_index.size();
+    // Original U column ranges are ordered and disjoint. Deletions
+    // can only shorten them. Keep appended update columns in the full loop.
+    const HighsInt n = std::min(num_row, u_pivot_count);
+    // Only search for the split if the first half is diagonal and
+    // the prefix is large enough to amortize a second loop.
+    const HighsInt diagonal = n >= 256 && u_end[n / 2 - 1] == 0
+        ? HighsInt(std::upper_bound(u_end + n / 2, u_end + n, HighsInt(0)) - u_end)
+        : 0;
+    double rhs2_synthetic_tick = 0;
+    HighsInt* rhs2_index = rhs2.index.data();
+    double* rhs2_array = rhs2.array.data();
+    HighsInt rhs2_count = 0;
+    const auto solveColumn = [&](HighsInt i, bool appended) {
+      const HighsInt row = u_pivot_index[i];
+      if (row == -1) return;
+      double x = rhs_array[row];
+      double y = rhs2_array[row];
+      bool a = fabs(x) > kHighsTiny;
+      bool b = fabs(y) > kHighsTiny;
+      if (!a) rhs_array[row] = 0;
+      if (!b) rhs2_array[row] = 0;
+      if (!(a || b)) return;
+      const HighsInt start = u_start[i], end = u_end[i];
+      if (a) {
+        x /= u_pivot_value[i];
+        rhs_index[rhs_count++] = row;
+        rhs_array[row] = x;
+        if (appended) rhs_synthetic_tick += end - start;
+      }
+      if (b) {
+        y /= u_pivot_value[i];
+        rhs2_index[rhs2_count++] = row;
+        rhs2_array[row] = y;
+        if (appended) rhs2_synthetic_tick += end - start;
+      }
+      if (a && b) {
+        for (HighsInt k = start; k < end; ++k) {
+          const HighsInt j = u_index[k];
+          const double v = u_value[k];
+          rhs_array[j] -= x * v;
+          rhs2_array[j] -= y * v;
+        }
+      } else {
+        double* out = a ? rhs_array : rhs2_array;
+        const double multiplier = a ? x : y;
+        for (HighsInt k = start; k < end; ++k)
+          out[u_index[k]] -= multiplier * u_value[k];
+      }
+    };
+    for (HighsInt i = u_pivot_count - 1; i >= n; --i) solveColumn(i,true);
+    for (HighsInt i = n - 1; i >= diagonal; --i) solveColumn(i,false);
+    {
+    // No off-diagonal updates remain. A positive zero already has
+    // the required bit pattern, and division by +1 leaves x unchanged.
+    const auto finishPivot = [&](HighsInt k) {
+      const HighsInt row = u_pivot_index[k];
+      if (row == -1) return;
+      const double x = rhs_array[row];
+      if (fabs(x) > kHighsTiny) {
+        rhs_index[rhs_count++] = row;
+        const double d = u_pivot_value[k];
+        if (d != 1.0) rhs_array[row] = x / d;
+      } else if (x != 0.0 || std::signbit(x)) {
+        rhs_array[row] = 0.0;
+      }
+    };
+    HighsInt remaining = upperDiagonal(diagonal, u_pivot_index.data(),
+                                       u_pivot_value.data(), rhs_index,
+                                       rhs_array, rhs_count);
+    while (remaining >= 2) {
+      finishPivot(remaining - 1);
+      finishPivot(remaining - 2);
+      remaining -= 2;
+    }
+    if (remaining) finishPivot(0);
+    // Save the count
+    rhs.count = rhs_count;
+    rhs.synthetic_tick +=
+        rhs_synthetic_tick * 15 + (u_pivot_count - num_row) * 10;
+    }
+    {
+    // No off-diagonal updates remain. A positive zero already has
+    // the required bit pattern, and division by +1 leaves x unchanged.
+    const auto finishPivot = [&](HighsInt k) {
+      const HighsInt row = u_pivot_index[k];
+      if (row == -1) return;
+      const double x = rhs2_array[row];
+      if (fabs(x) > kHighsTiny) {
+        rhs2_index[rhs2_count++] = row;
+        const double d = u_pivot_value[k];
+        if (d != 1.0) rhs2_array[row] = x / d;
+      } else if (x != 0.0 || std::signbit(x)) {
+        rhs2_array[row] = 0.0;
+      }
+    };
+    HighsInt remaining = upperDiagonal(diagonal, u_pivot_index.data(),
+                                       u_pivot_value.data(), rhs2_index,
+                                       rhs2_array, rhs2_count);
+    while (remaining >= 2) {
+      finishPivot(remaining - 1);
+      finishPivot(remaining - 2);
+      remaining -= 2;
+    }
+    if (remaining) finishPivot(0);
+    // Save the count
+    rhs2.count = rhs2_count;
+    rhs2.synthetic_tick +=
+        rhs2_synthetic_tick * 15 + (u_pivot_count - num_row) * 10;
+    }
+  }
+  rhs.reIndex();
+  rhs2.reIndex();
+}
+
 void HFactor::ftranU(HVector& rhs, const double expected_density,
                      HighsTimerClock* factor_timer_clock_pointer) const {
   assert(rhs.count >= 0);
