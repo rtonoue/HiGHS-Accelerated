@@ -7104,6 +7104,43 @@ HPresolve::Result HPresolve::removeDoubletonEquations(
   return Result::kOk;
 }
 
+static bool reorderStrengtheningIndices(std::vector<HighsInt>& indices,
+                                        const std::vector<double>& reducedcost,
+                                        size_t dirty) {
+  auto precedes = [&](HighsInt i1, HighsInt i2) {
+    return std::make_pair(reducedcost[i1], i1) >
+           std::make_pair(reducedcost[i2], i2);
+  };
+
+  // A dirty prefix and one new slack are outside the sorted range. Limit
+  // insertions to floor(log2(n)), even if most keys were removed.
+  if (dirty >= std::numeric_limits<size_t>::digits - 1 ||
+      (size_t{2} << dirty) > indices.size()) {
+    pdqsort(indices.begin(), indices.end(), precedes);
+    return false;
+  }
+
+  auto first = indices.begin();
+  auto slack = indices.end() - 1;
+  auto sorted = first + dirty;
+  while (sorted != first) {
+    const HighsInt id = *(sorted - 1);
+    if (sorted != slack && precedes(*sorted, id)) {
+      auto pos = std::lower_bound(sorted, slack, id, precedes);
+      std::move(sorted, pos, sorted - 1);
+      *(pos - 1) = id;
+    }
+    --sorted;
+  }
+  const HighsInt id = *slack;
+  auto pos = std::lower_bound(first, slack, id, precedes);
+  if (pos != slack) {
+    std::move_backward(pos, slack, indices.end());
+    *pos = id;
+  }
+  return true;
+}
+
 HPresolve::Result HPresolve::strengthenInequalities(
     HighsPostsolveStack& postsolve_stack, HighsInt& num_strengthened) {
   std::vector<int8_t> complementation;
@@ -7230,14 +7267,12 @@ HPresolve::Result HPresolve::strengthenInequalities(
     const double smallVal =
         std::max(100 * primal_feastol,
                  primal_feastol * static_cast<double>(maxviolation));
+    size_t dirty = indices.size();
     while (true) {
       if (maxviolation - continuouscontribution <= smallVal || indices.empty())
         break;
 
-      pdqsort(indices.begin(), indices.end(), [&](HighsInt i1, HighsInt i2) {
-        return std::make_pair(reducedcost[i1], i1) >
-               std::make_pair(reducedcost[i2], i2);
-      });
+      reorderStrengtheningIndices(indices, reducedcost, dirty);
 
       HighsCDouble lambda = maxviolation - continuouscontribution;
 
@@ -7249,9 +7284,12 @@ HPresolve::Result HPresolve::strengthenInequalities(
         double delta = upper[index] * reducedcost[index];
 
         if (upper[index] <= 1000.0 && reducedcost[index] > smallVal &&
-            lambda - delta <= smallVal)
+            lambda - delta <= smallVal) {
+          // Scanning backwards: the first hit bounds every modified position.
+          // Erasing small entries preserves the order of untouched survivors.
+          if (cover.empty()) dirty = i;
           cover.push_back(index);
-        else
+        } else
           lambda -= delta;
       }
 
