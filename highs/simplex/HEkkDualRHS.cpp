@@ -305,6 +305,47 @@ void HEkkDualRHS::chooseMultiHyperGraphPart(HighsInt* chIndex,
   analysis->simplexTimerStop(ChuzrDualClock);
 }
 
+// The x86-64 baseline remains usable without AVX. Do not fuse the multiply
+// and subtract or change the order of the two feasibility comparisons.
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(__FAST_MATH__) && \
+    !defined(__FMA__)
+#include <immintrin.h>
+#define EARLYMIP_PRIMAL_AVX
+namespace {
+template <bool Square>
+__attribute__((target("avx")))
+static bool updatePrimalAvx(HighsInt end, double theta, double tol,
+                            const double* column, const double* lower,
+                            const double* upper, double* base, double* infeas) {
+  const __m256d step = _mm256_set1_pd(theta);
+  const __m256d epsilon = _mm256_set1_pd(tol);
+  const __m256d sign = _mm256_set1_pd(-0.0);
+  const __m256d limit = _mm256_set1_pd(kExcessivePrimalValue);
+  __m256d excessive = _mm256_setzero_pd();
+  for (HighsInt i = 0; i < end; i += 4) {
+    const __m256d x = _mm256_sub_pd(
+        _mm256_loadu_pd(base+i), _mm256_mul_pd(step, _mm256_loadu_pd(column+i)));
+    _mm256_storeu_pd(base+i, x);
+    const __m256d lo = _mm256_loadu_pd(lower+i);
+    const __m256d hi = _mm256_loadu_pd(upper+i);
+    const __m256d below = _mm256_cmp_pd(x, _mm256_sub_pd(lo, epsilon), _CMP_LT_OQ);
+    const __m256d above = _mm256_andnot_pd(
+        below, _mm256_cmp_pd(x, _mm256_add_pd(hi, epsilon), _CMP_GT_OQ));
+    // Both operands of inactive lanes must be +0 before subtraction.
+    // In particular, a feasible infinite bound must not yield inf-inf.
+    const __m256d a = _mm256_or_pd(_mm256_and_pd(below, lo), _mm256_and_pd(above, x));
+    const __m256d b = _mm256_or_pd(_mm256_and_pd(below, x), _mm256_and_pd(above, hi));
+    const __m256d d = _mm256_sub_pd(a, b);
+    _mm256_storeu_pd(infeas+i, Square ? _mm256_mul_pd(d, d) : _mm256_andnot_pd(sign, d));
+    excessive = _mm256_or_pd(excessive, _mm256_cmp_pd(
+        _mm256_andnot_pd(sign, x), limit, _CMP_GE_OQ));
+  }
+  return _mm256_movemask_pd(excessive) != 0;
+}
+}  // namespace
+#endif
+
 bool HEkkDualRHS::updatePrimal(HVector* column, double theta) {
   analysis->simplexTimerStart(UpdatePrimalClock);
 
@@ -322,7 +363,18 @@ bool HEkkDualRHS::updatePrimal(HVector* column, double theta) {
   bool updatePrimal_inDense = columnCount < 0 || columnCount > 0.4 * numRow;
 
   const HighsInt to_entry = updatePrimal_inDense ? numRow : columnCount;
-  for (HighsInt iEntry = 0; iEntry < to_entry; iEntry++) {
+  HighsInt first_entry = 0;
+#ifdef EARLYMIP_PRIMAL_AVX
+  if (updatePrimal_inDense && to_entry >= 4 && __builtin_cpu_supports("avx")) {
+    first_entry = to_entry - to_entry % 4;
+    auto kernel = ekk_instance_.info_.store_squared_primal_infeasibility
+                      ? updatePrimalAvx<true>
+                      : updatePrimalAvx<false>;
+    num_excessive_primal = kernel(first_entry, theta, Tp, columnArray, baseLower,
+                                  baseUpper, baseValue, work_infeasibility.data());
+  }
+#endif
+  for (HighsInt iEntry = first_entry; iEntry < to_entry; iEntry++) {
     const HighsInt iRow =
         updatePrimal_inDense ? iEntry : variable_index[iEntry];
     baseValue[iRow] -= theta * columnArray[iRow];
