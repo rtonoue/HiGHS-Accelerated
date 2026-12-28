@@ -87,19 +87,25 @@ void HEkkDualRow::choosePossible() {
                                                             : 1e-6;
   const double Td = ekk_instance_.options_->dual_feasibility_tolerance;
   const HighsInt move_out = workDelta < 0 ? -1 : 1;
-  workTheta = kHighsInf;
-  workCount = 0;
-
+  // Stable compaction. The next slot is at most i, and workData has
+  // room for all packed entries. Only the accepted prefix is consumed.
+  HighsInt accepted = 0;
   for (HighsInt i = 0; i < packCount; i++) {
     const HighsInt iCol = packIndex[i];
-    const HighsInt move = workMove[iCol];
-    const double alpha = packValue[i] * move_out * move;
-    if (alpha > Ta) {
-      workData[workCount++] = make_pair(iCol, alpha);
-      const double relax = workDual[iCol] * move + Td;
-      if (workTheta * alpha > relax) workTheta = relax / alpha;
-    }
+    const double alpha = packValue[i] * move_out * workMove[iCol];
+    workData[accepted] = make_pair(iCol, alpha);
+    accepted += alpha > Ta;
   }
+  // Keep the original order and arithmetic of the relaxed ratio test.
+  double theta = kHighsInf;
+  for (HighsInt i = 0; i < accepted; i++) {
+    const HighsInt iCol = workData[i].first;
+    const double alpha = workData[i].second;
+    const double relax = workDual[iCol] * workMove[iCol] + Td;
+    if (theta * alpha > relax) theta = relax / alpha;
+  }
+  workCount = accepted;
+  workTheta = theta;
 }
 
 void HEkkDualRow::chooseJoinpack(const HEkkDualRow* otherRow) {
