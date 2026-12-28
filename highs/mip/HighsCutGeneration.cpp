@@ -6,6 +6,47 @@
 /*                                                                       */
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 #include "mip/HighsCutGeneration.h"
+#include <cstdint>
+#include <cstring>
+#include <limits>
+
+namespace {
+// This fast path only handles normal-to-normal binary64 exponent shifts.
+// The probe has eight distinct bytes. Both little- and big-endian targets
+// work when the integer and floating-point byte layouts agree.
+struct CutScaleRange {
+  unsigned first;
+  unsigned span;
+
+  static bool supported(int shift) {
+    if (shift < -1022 || shift > 10 || sizeof(double) != sizeof(uint64_t) ||
+        !std::numeric_limits<double>::is_iec559 ||
+        std::numeric_limits<double>::digits != 53 ||
+        std::numeric_limits<double>::max_exponent != 1024)
+      return false;
+    return bits(5023992867734651.0) == UINT64_C(0x4331d94b7e3c447b);
+  }
+
+  static uint64_t bits(const double& x) {
+    uint64_t word = 0;
+    if (sizeof(x) == sizeof(word)) std::memcpy(&word, &x, sizeof(word));
+    return word;
+  }
+
+  explicit CutScaleRange(int shift) {
+    // The caller checked the shift before either subtraction.
+    first = static_cast<unsigned>(1 - std::min(0, shift));
+    span = static_cast<unsigned>(2046 - std::max(0, shift)) - first;
+  }
+
+  bool contains(uint64_t word) const {
+    const unsigned exponent = static_cast<unsigned>((word >> 52) & 2047);
+    return exponent - first <= span;
+  }
+};
+}  // namespace
+
+
 
 #include "../extern/pdqsort/pdqsort.h"
 #include "mip/HighsDomain.h"
@@ -918,6 +959,20 @@ double HighsCutGeneration::scale(double val) {
 
   // Scale rhs
   rhs = ldexp(rhs, expshift);
+
+  if (CutScaleRange::supported(expshift)) {
+    const double factor = std::ldexp(1.0, expshift);
+    const CutScaleRange range(expshift);
+    for (HighsInt i = 0; i != rowlen; ++i) {
+      const uint64_t word = CutScaleRange::bits(vals[i]);
+      if (range.contains(word))
+        vals[i] *= factor;
+      else if ((word << 1) != 0)
+        vals[i] = std::ldexp(vals[i], expshift);
+      // Both signed zeros already have the required representation.
+    }
+    return factor;
+  }
 
   // Scale row
   for (HighsInt i = 0; i != rowlen; ++i)
