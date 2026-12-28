@@ -480,8 +480,29 @@ bool HighsCutGeneration::separateLiftedMixedIntegerCover() {
 
   int64_t kmax = floor(upperl - eta + 0.5);
 
+  // Reuse the first (i,h) = (0,0) interval for every non-cover term.
+  const bool hasFirst = cplussize > 0 && upper[cover[0]] >= 0.0;
+  HighsCDouble firstLimit = 0.0;
+  double firstValue = 0.0;
+  if (hasFirst) {
+    firstLimit = (m[0] + 0 * a[0]) + a[0] - cplusthreshold;
+    firstValue = double((u[0] + 0) * ulminusetaplusone * (al - r));
+  }
+
+  // For an empty prefix m[0] is zero and al comes from a double.
+  // In this bounded range z/al is in [eps^2,1]. The compensated
+  // quotient truncates to 0 or 1. A trial at p = -1 cannot succeed
+  // when both its original thresholds are nonpositive.
+  const double eps = std::numeric_limits<double>::epsilon();
+  const bool skipNegative =
+      cplussize == 0 && std::numeric_limits<double>::is_iec559 &&
+      std::numeric_limits<double>::digits == 53 &&
+      double(al) >= eps && double(al) <= 1.0 / eps &&
+      m[0] + (-1) * al + r <= 0.0 && m[0] + 0 * al <= 0.0;
+
   auto gamma_l = [&](double z) {
     assert(z > 0);
+    if (hasFirst && z <= firstLimit) return firstValue;
     for (HighsInt i = 0; i < cplussize; ++i) {
       HighsInt upperi = static_cast<HighsInt>(upper[cover[i]]);
 
@@ -510,7 +531,9 @@ bool HighsCutGeneration::separateLiftedMixedIntegerCover() {
       }
     }
 
-    int64_t p = ((int64_t)(double)((z - m[cplussize]) / al)) - 1;
+    int64_t p = 0;
+    if (!(skipNegative && z >= eps && z <= double(al)))
+      p = ((int64_t)(double)((z - m[cplussize]) / al)) - 1;
     for (;; ++p) {
       if (z <= m[cplussize] + p * al + r) {
         assert(m[cplussize] + p * al <= z);
