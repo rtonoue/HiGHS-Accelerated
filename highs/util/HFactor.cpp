@@ -760,7 +760,18 @@ void HFactor::buildSimple() {
         }
         if (mr_count_before[iRow] > 1) {
           pivot_k = k;
-          count++;
+          if (++count == 2) {
+            // This column cannot be a singleton any more. The first
+            // singleton row still takes precedence over every other row.
+            while (++k < end) {
+              if (mr_count_before[b_index[k]] == 1) {
+                pivot_k = k;
+                found_row_singleton = 1;
+                break;
+              }
+            }
+            break;
+          }
         }
       }
 
