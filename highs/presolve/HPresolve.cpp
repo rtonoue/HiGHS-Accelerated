@@ -1042,6 +1042,54 @@ void HPresolve::shrinkProblem(HighsPostsolveStack& postsolve_stack) {
   analysis_.resetNumDeleted();
 }
 
+
+// While checking dominance, findNonzero may rotate a row tree, but its
+// in-order positions are unchanged. Store only these positions, never
+// coefficients, bounds, costs, or the outcome of a dominance check.
+class DominanceRows {
+  struct Entry {
+    HighsInt start = -1;
+    HighsInt size = 0;
+  };
+  std::vector<Entry> entries;
+  std::vector<HighsInt> touched;
+  std::vector<HighsInt> positions;
+
+ public:
+  explicit DominanceRows(HighsInt numRows) : entries(numRows) {}
+
+  bool load(HighsInt row, HighsInt size, std::vector<HighsInt>& dest) {
+    const HighsInt pos = entries[row].start;
+    if (pos < 0) return false;
+    if (entries[row].size != size) {
+      invalidate();
+      return false;
+    }
+    const auto first = positions.begin() + pos;
+    dest.assign(first, first + size);
+    return true;
+  }
+
+  void remember(HighsInt row, const std::vector<HighsInt>& src) {
+    // A one-off visit should not duplicate the row. Record the snapshot
+    // only when the second visit confirms reuse in the same matrix.
+    if (entries[row].start == -1) {
+      entries[row].start = -2;
+      touched.push_back(row);
+      return;
+    }
+    entries[row].start = static_cast<HighsInt>(positions.size());
+    entries[row].size = static_cast<HighsInt>(src.size());
+    positions.insert(positions.end(), src.begin(), src.end());
+  }
+
+  void invalidate() {
+    for (HighsInt row : touched) entries[row].start = -1;
+    touched.clear();
+    positions.clear();
+  }
+};
+
 HPresolve::Result HPresolve::dominatedColumns(
     HighsPostsolveStack& postsolve_stack) {
   // See section 6.4 "Dominated columns", Achterberg et al., Presolve Reductions
@@ -1171,6 +1219,7 @@ HPresolve::Result HPresolve::dominatedColumns(
 
   // perform predictive bound analysis?
   bool allowPredBndAnalysis = true;
+  DominanceRows snapshots(model->num_row_);
 
   for (HighsInt j = 0; j < model->num_col_; ++j) {
     // skip deleted columns
@@ -1207,6 +1256,9 @@ HPresolve::Result HPresolve::dominatedColumns(
 
     // lambda for fixing variables
     auto fixCol = [&](HighsInt col, HighsInt direction) {
+      // A fixing and its singleton/doubleton cascades can delete or
+      // replace positions in any row. Bound-only changes cannot.
+      snapshots.invalidate();
       numFixedCols++;
       if (direction > 0) {
         HPRESOLVE_CHECKED_CALL(fixColToUpper(postsolve_stack, col));
@@ -1367,7 +1419,10 @@ HPresolve::Result HPresolve::dominatedColumns(
     // lambda for finding a domination relationship in the given row
     auto checkRow = [&](HighsInt row, HighsInt col, HighsInt direction,
                         double bestVal, bool boundImplied, bool hasCliques) {
-      storeRow(row);
+      if (!snapshots.load(row, rowsize[row], rowpositions)) {
+        storeRow(row);
+        snapshots.remember(row, rowpositions);
+      }
       bool onlyPredBndAnalysis = !boundImplied && !hasCliques;
       for (const HighsSliceNonzero& nonz : getStoredRow()) {
         // get column index
@@ -2540,8 +2595,37 @@ HPresolve::Result HPresolve::applyConflictGraphSubstitutions(
   return Result::kOk;
 }
 
+
+// Materialize an in-order snapshot without allocating a second vector.
+// The visited prefix and the stack of unvisited ancestors are disjoint.
+static bool collectPositions(HighsInt root, HighsInt size,
+                             const std::vector<HighsInt>& left,
+                             const std::vector<HighsInt>& right,
+                             std::vector<HighsInt>& result) {
+  if (size < 0) return false;
+  const size_t n = static_cast<size_t>(size);
+  result.resize(n);
+  size_t top = n, written = 0;
+  HighsInt node = root;
+  while (node != -1 || top != n) {
+    while (node != -1) {
+      if (top == written) return false;
+      result[--top] = node;
+      node = left[node];
+    }
+    node = result[top++];
+    result[written++] = node;
+    node = right[node];
+  }
+  return written == n;
+}
+
 void HPresolve::getRowPositions(HighsInt row,
                                 std::vector<HighsInt>& myrowpositions) const {
+  if (collectPositions(rowroot[row], rowsize[row], ARleft, ARright,
+                       myrowpositions))
+    return;
+  // Fall back to the original traversal if the stored size is stale.
   myrowpositions.clear();
 
   auto rowvector = getSortedRowVector(row);
