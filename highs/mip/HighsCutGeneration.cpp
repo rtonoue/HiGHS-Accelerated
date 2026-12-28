@@ -1615,11 +1615,8 @@ bool HighsCutGeneration::tryGenerateCut(std::vector<HighsInt>& inds_,
   if (hasUnboundedInts)
     return cmirCutGenerationHeuristic(minEfficacy, onlyInitialCMIRScale);
 
-  // 0. Save data before determining cover and applying lifting functions
+  // Lifting changes coefficients, but preserves row length and indices.
   tmpVals.assign(vals, vals + rowlen);
-  tmpInds.assign(inds, inds + rowlen);
-  tmpComplementation = complementation;
-  tmpSolval = solval;
   HighsCDouble tmpRhs = rhs;
 
   // 1. Determine a cover, cover does not need to be minimal as neither of
@@ -1671,17 +1668,18 @@ bool HighsCutGeneration::tryGenerateCut(std::vector<HighsInt>& inds_,
       // accept cut and increase minimum efficiency requirement for cmir cut
       minMirEfficacy += efficacy;
       std::swap(tmpRhs, rhs);
+      // Only a retained lifted cut can need restoration after c-MIR.
+      tmpComplementation = complementation;
+      tmpSolval = solval;
     }
   }
 
-  // restore indices and values; lifting methods do not modify complementation
-  // and, thus, complementation-related data does not have to be restored here.
-  inds = tmpInds.data();
+  // c-MIR also preserves the column order. Reuse the caller's indices.
   vals = tmpVals.data();
 
   if (cmirCutGenerationHeuristic(minMirEfficacy, onlyInitialCMIRScale)) {
     // take the cmir cut as it is better
-    inds_.swap(tmpInds);
+    inds_.resize(rowlen);
     vals_.swap(tmpVals);
     inds = inds_.data();
     vals = vals_.data();
