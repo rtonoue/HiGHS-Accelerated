@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
+#include <cstring>
 #include <numeric>
 #include <queue>
 
@@ -1420,6 +1422,7 @@ HighsInt HighsDomain::propagateRowUpper(const HighsInt* Rindex,
   if (ninfmin > 1) return 0;
   HighsInt numchgs = 0;
   for (HighsInt i = 0; i != Rlen; ++i) {
+    const HighsInt before = numchgs;
     HighsCDouble minresact;
     double actcontribution = activityContributionMin(
         Rvalue[i], col_lower_[Rindex[i]], col_upper_[Rindex[i]]);
@@ -1449,6 +1452,26 @@ HighsInt HighsDomain::propagateRowUpper(const HighsInt* Rindex,
       if (accept)
         boundchgs[numchgs++] = {bound, Rindex[i], HighsBoundType::kLower};
     }
+
+    // The row side, activity and tolerances are constant in this call.
+    // A queued change is applied later, never while this loop is running.
+    if (ninfmin == 0) {
+      const HighsInt first = i;
+      while (i + 1 < Rlen &&
+             std::memcmp(&Rvalue[first], &Rvalue[i + 1], sizeof(double)) == 0 &&
+             Rvalue[first] != 0.0 && std::isfinite(Rvalue[first])) {
+        const HighsInt a = Rindex[first], b = Rindex[i + 1];
+        if (std::memcmp(&col_lower_[a], &col_lower_[b], sizeof(double)) != 0 ||
+            std::memcmp(&col_upper_[a], &col_upper_[b], sizeof(double)) != 0 ||
+            mipsolver->isColIntegral(a) != mipsolver->isColIntegral(b))
+          break;
+        ++i;
+        if (numchgs != before) {
+          boundchgs[numchgs] = boundchgs[before];
+          boundchgs[numchgs++].column = b;
+        }
+      }
+    }
   }
 
   return numchgs;
@@ -1464,6 +1487,7 @@ HighsInt HighsDomain::propagateRowLower(const HighsInt* Rindex,
   if (ninfmax > 1) return 0;
   HighsInt numchgs = 0;
   for (HighsInt i = 0; i != Rlen; ++i) {
+    const HighsInt before = numchgs;
     HighsCDouble maxresact;
     double actcontribution = activityContributionMax(
         Rvalue[i], col_lower_[Rindex[i]], col_upper_[Rindex[i]]);
@@ -1491,6 +1515,26 @@ HighsInt HighsDomain::propagateRowLower(const HighsInt* Rindex,
       double bound = adjustedLb(Rindex[i], boundVal, accept);
       if (accept)
         boundchgs[numchgs++] = {bound, Rindex[i], HighsBoundType::kLower};
+    }
+
+    // The row side, activity and tolerances are constant in this call.
+    // A queued change is applied later, never while this loop is running.
+    if (ninfmax == 0) {
+      const HighsInt first = i;
+      while (i + 1 < Rlen &&
+             std::memcmp(&Rvalue[first], &Rvalue[i + 1], sizeof(double)) == 0 &&
+             Rvalue[first] != 0.0 && std::isfinite(Rvalue[first])) {
+        const HighsInt a = Rindex[first], b = Rindex[i + 1];
+        if (std::memcmp(&col_lower_[a], &col_lower_[b], sizeof(double)) != 0 ||
+            std::memcmp(&col_upper_[a], &col_upper_[b], sizeof(double)) != 0 ||
+            mipsolver->isColIntegral(a) != mipsolver->isColIntegral(b))
+          break;
+        ++i;
+        if (numchgs != before) {
+          boundchgs[numchgs] = boundchgs[before];
+          boundchgs[numchgs++].column = b;
+        }
+      }
     }
   }
 
