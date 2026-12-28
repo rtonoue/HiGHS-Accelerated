@@ -1278,13 +1278,11 @@ void HEkkDual::iterate() {
   if (isBadBasisChange()) return;
 
   analysis->simplexTimerStart(IterateFtranClock);
-  updateFtranBFRT();
-
   // Only the serial iteration has both independent right hand sides
   // here. No scale conversion, callback or per-operation analysis.
   auto& pair_info = ekk_instance_.info_;
   const auto& pair_factor = simplex_nla->factor_;
-  if (!rebuild_reason && edge_weight_mode == EdgeWeightMode::kSteepestEdge &&
+  const bool pair_ok = !rebuild_reason && edge_weight_mode == EdgeWeightMode::kSteepestEdge &&
       pair_info.simplex_strategy == kSimplexStrategyDualPlain &&
       !simplex_nla->scale_ && row_ep.count >= 0 &&
       !analysis->analyse_simplex_time && !analysis->analyse_simplex_data &&
@@ -1295,7 +1293,17 @@ void HEkkDual::iterate() {
       !ekk_instance_.callback_->user_callback &&
       ekk_instance_.options_->highs_debug_level <= kHighsDebugLevelCheap &&
       pair_factor.canPairFtran(pair_info.col_aq_density,
-                               pair_info.row_DSE_density)) {
+                               pair_info.row_DSE_density);
+  const bool defer_flip = pair_ok && dualRow.workCount > 0 &&
+      pair_factor.canPairFtran(pair_info.col_aq_density,
+                               pair_info.col_BFRT_density);
+  // updateFlip must precede collectAj; it updates bounds and the objective.
+  // The deferred solve is used only with no analysis or callbacks.
+  if (defer_flip)
+    dualRow.updateFlip(&col_BFRT);
+  else
+    updateFtranBFRT();
+  if (pair_ok) {
     // Only the full-clear branch of HVectorBase::clear guarantees +0
     // even for entries absent from the old index list.
     const bool fresh_column =
@@ -1304,8 +1312,16 @@ void HEkkDual::iterate() {
     col_aq.clear();
     col_aq.packFlag = true;
     a_matrix->collectAj(col_aq, variable_in, 1);
-    pair_factor.ftranPair(col_aq, pair_info.col_aq_density, row_ep,
-                          pair_info.row_DSE_density, fresh_column);
+    if (defer_flip && col_BFRT.count)
+      pair_factor.ftranTriple(col_aq, pair_info.col_aq_density, row_ep,
+                              pair_info.row_DSE_density, fresh_column,
+                              col_BFRT, pair_info.col_BFRT_density);
+    else
+      pair_factor.ftranPair(col_aq, pair_info.col_aq_density, row_ep,
+                            pair_info.row_DSE_density, fresh_column);
+    if (defer_flip)
+      ekk_instance_.updateOperationResultDensity(
+          double(col_BFRT.count) * inv_solver_num_row, pair_info.col_BFRT_density);
     ekk_instance_.updateOperationResultDensity(
         double(col_aq.count) * inv_solver_num_row, pair_info.col_aq_density);
     alpha_col = col_aq.array[row_out];

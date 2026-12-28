@@ -219,6 +219,10 @@ class HFactor {
   void ftranPair(HVector& a, double density_a, HVector& b,
                  double density_b, bool fresh_column = false) const;
 
+  // Nonempty BFRT and two independent vectors, serial FT only.
+  void ftranTriple(HVector& rhs, double density_a, HVector& rhs2,
+                   double density_b, bool fresh_column, HVector& rhs3,
+                   double density_c) const;
   void ftranCall(std::vector<double>& vector,
                  HighsTimerClock* factor_timer_clock_pointer = NULL);
 

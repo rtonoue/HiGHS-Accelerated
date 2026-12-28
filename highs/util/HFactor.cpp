@@ -2364,6 +2364,251 @@ void HFactor::ftranPair(HVector& rhs, double density_a, HVector& rhs2,
   rhs2.reIndex();
 }
 
+
+void HFactor::ftranTriple(HVector& rhs, double density_a, HVector& rhs2,
+                          double density_b, bool fresh_column, HVector& rhs3,
+                          double density_c) const {
+  if (&rhs == &rhs2 || &rhs == &rhs3 || &rhs2 == &rhs3 ||
+      rhs.count < 0 || rhs2.count < 0 || rhs3.count <= 0 ||
+      !canPairFtran(density_a, density_b) ||
+      !canPairFtran(density_a, density_c)) {
+    if (rhs3.count) ftranCall(rhs3, density_c);
+    ftranPair(rhs, density_a, rhs2, density_b, fresh_column);
+    return;
+  }
+  // BFRT passed the same regular-U eligibility test as the other RHSs.
+  // Do not touch its pack flags or erase the scatter history separately.
+  ftranL(rhs3, density_c, nullptr);
+  ftranFT(rhs3);
+  compactForUpdate(rhs3);
+  if (fresh_column && num_row >= 16 && rhs.count <= 8 &&
+      (rhs.count * inv_num_row > kHyperCancel || density_a > kHyperFtranL)) {
+    startLowerFromColumn(rhs, num_row, l_pivot_lookup.data(),
+                         l_pivot_index.data(), l_start.data(), l_index.data(),
+                         l_value.data());
+  } else {
+    ftranL(rhs, density_a, nullptr);
+  }
+  ftranFT(rhs);
+  compactForUpdate(rhs);
+  ftranL(rhs2, density_b, nullptr);
+  ftranFT(rhs2);
+  compactForUpdate(rhs2);
+  {
+#if defined(__x86_64__) && defined(__SSE2__) && defined(__GNUC__) && \
+    !defined(_MSC_VER) && !defined(EARLYMIP_DISABLE_SIMD) && \
+    !defined(HIGHSINT64) && !defined(__FAST_MATH__) && !defined(__FMA__)
+#define EARLYMIP_TRIPLE_SSE
+#endif
+    // Alias to non constant
+    double rhs_synthetic_tick = 0;
+    // Alias to RHS
+    HighsInt* rhs_index = rhs.index.data();
+    double* rhs_array = rhs.array.data();
+    // Alias to factor U
+    const HighsInt* u_start = this->u_start.data();
+    const HighsInt* u_end = this->u_last_p.data();
+    const HighsInt* u_index = this->u_index.data();
+    const double* u_value = this->u_value.data();
+    // Local accumulation of RHS count
+    HighsInt rhs_count = 0;
+    // Transform
+    HighsInt u_pivot_count = u_pivot_index.size();
+    // Original U column ranges are ordered and disjoint. Deletions
+    // can only shorten them. Keep appended update columns in the full loop.
+    const HighsInt n = std::min(num_row, u_pivot_count);
+    // Only search for the split if the first half is diagonal and
+    // the prefix is large enough to amortize a second loop.
+    const HighsInt diagonal = n >= 256 && u_end[n / 2 - 1] == 0
+        ? HighsInt(std::upper_bound(u_end + n / 2, u_end + n, HighsInt(0)) - u_end)
+        : 0;
+    double rhs2_synthetic_tick = 0;
+    HighsInt* rhs2_index = rhs2.index.data();
+    double* rhs2_array = rhs2.array.data();
+    HighsInt rhs2_count = 0;
+    // Independent right hand sides. Read the shared U ranges once and
+    // preserve the order of operations within each right hand side.
+    double rhs3_synthetic_tick = 0;
+    HighsInt* rhs3_index = rhs3.index.data();
+    double* rhs3_array = rhs3.array.data();
+    HighsInt rhs3_count = 0;
+    const auto solveColumn = [&](HighsInt i, bool appended) {
+      const HighsInt row = u_pivot_index[i];
+      if (row == -1) return;
+      double x = rhs_array[row], y = rhs2_array[row], z = rhs3_array[row];
+      const bool a = fabs(x) > kHighsTiny;
+      const bool b = fabs(y) > kHighsTiny;
+      const bool c = fabs(z) > kHighsTiny;
+      if (!a) rhs_array[row] = 0;
+      if (!b) rhs2_array[row] = 0;
+      if (!c) rhs3_array[row] = 0;
+      if (!(a || b || c)) return;
+      const HighsInt start = u_start[i], end = u_end[i];
+      if (a) {
+        x /= u_pivot_value[i];
+        rhs_index[rhs_count++] = row;
+        rhs_array[row] = x;
+        if (appended) rhs_synthetic_tick += end - start;
+      }
+      if (b) {
+        y /= u_pivot_value[i];
+        rhs2_index[rhs2_count++] = row;
+        rhs2_array[row] = y;
+        if (appended) rhs2_synthetic_tick += end - start;
+      }
+      if (c) {
+        z /= u_pivot_value[i];
+        rhs3_index[rhs3_count++] = row;
+        rhs3_array[row] = z;
+        if (appended) rhs3_synthetic_tick += end - start;
+      }
+      // When three entries are live, keep the original SSE2 pair.
+      // Never scatter into an inactive vector, even with a zero multiplier.
+      if (a && b && c) {
+#ifdef EARLYMIP_TRIPLE_SSE
+        const __m128d scale = _mm_set_pd(y, x);
+#endif
+        for (HighsInt k = start; k < end; ++k) {
+          const HighsInt j = u_index[k];
+          const double v = u_value[k];
+#ifdef EARLYMIP_TRIPLE_SSE
+          const __m128d old = _mm_set_pd(rhs2_array[j], rhs_array[j]);
+          const __m128d delta = _mm_mul_pd(scale, _mm_set1_pd(v));
+          const __m128d updated = _mm_sub_pd(old, delta);
+          _mm_store_sd(rhs_array + j, updated);
+          _mm_storeh_pd(rhs2_array + j, updated);
+#else
+          rhs_array[j] -= x * v;
+          rhs2_array[j] -= y * v;
+#endif
+          rhs3_array[j] -= z * v;
+        }
+      } else if ((a && b) || (a && c) || (b && c)) {
+        double* u = a ? rhs_array : rhs2_array;
+        double* w = c ? rhs3_array : rhs2_array;
+        const double f = a ? x : y, g = c ? z : y;
+#ifdef EARLYMIP_TRIPLE_SSE
+        const __m128d scale = _mm_set_pd(g, f);
+#endif
+        for (HighsInt k = start; k < end; ++k) {
+          const HighsInt j = u_index[k];
+          const double v = u_value[k];
+#ifdef EARLYMIP_TRIPLE_SSE
+          const __m128d old = _mm_set_pd(w[j], u[j]);
+          const __m128d delta = _mm_mul_pd(scale, _mm_set1_pd(v));
+          const __m128d updated = _mm_sub_pd(old, delta);
+          _mm_store_sd(u + j, updated);
+          _mm_storeh_pd(w + j, updated);
+#else
+          u[j] -= f * v;
+          w[j] -= g * v;
+#endif
+        }
+      } else {
+        double* out = a ? rhs_array : b ? rhs2_array : rhs3_array;
+        const double multiplier = a ? x : b ? y : z;
+        for (HighsInt k = start; k < end; ++k)
+          out[u_index[k]] -= multiplier * u_value[k];
+      }
+    };
+
+    for (HighsInt i = u_pivot_count - 1; i >= n; --i) solveColumn(i,true);
+    for (HighsInt i = n - 1; i >= diagonal; --i) solveColumn(i,false);
+    {
+    // No off-diagonal updates remain. A positive zero already has
+    // the required bit pattern, and division by +1 leaves x unchanged.
+    const auto finishPivot = [&](HighsInt k) {
+      const HighsInt row = u_pivot_index[k];
+      if (row == -1) return;
+      const double x = rhs_array[row];
+      if (fabs(x) > kHighsTiny) {
+        rhs_index[rhs_count++] = row;
+        const double d = u_pivot_value[k];
+        if (d != 1.0) rhs_array[row] = x / d;
+      } else if (x != 0.0 || std::signbit(x)) {
+        rhs_array[row] = 0.0;
+      }
+    };
+    HighsInt remaining = upperDiagonal(diagonal, u_pivot_index.data(),
+                                       u_pivot_value.data(), rhs_index,
+                                       rhs_array, rhs_count);
+    while (remaining >= 2) {
+      finishPivot(remaining - 1);
+      finishPivot(remaining - 2);
+      remaining -= 2;
+    }
+    if (remaining) finishPivot(0);
+    // Save the count
+    rhs.count = rhs_count;
+    rhs.synthetic_tick +=
+        rhs_synthetic_tick * 15 + (u_pivot_count - num_row) * 10;
+    }
+    {
+    // No off-diagonal updates remain. A positive zero already has
+    // the required bit pattern, and division by +1 leaves x unchanged.
+    const auto finishPivot = [&](HighsInt k) {
+      const HighsInt row = u_pivot_index[k];
+      if (row == -1) return;
+      const double x = rhs2_array[row];
+      if (fabs(x) > kHighsTiny) {
+        rhs2_index[rhs2_count++] = row;
+        const double d = u_pivot_value[k];
+        if (d != 1.0) rhs2_array[row] = x / d;
+      } else if (x != 0.0 || std::signbit(x)) {
+        rhs2_array[row] = 0.0;
+      }
+    };
+    HighsInt remaining = upperDiagonal(diagonal, u_pivot_index.data(),
+                                       u_pivot_value.data(), rhs2_index,
+                                       rhs2_array, rhs2_count);
+    while (remaining >= 2) {
+      finishPivot(remaining - 1);
+      finishPivot(remaining - 2);
+      remaining -= 2;
+    }
+    if (remaining) finishPivot(0);
+    // Save the count
+    rhs2.count = rhs2_count;
+    rhs2.synthetic_tick +=
+        rhs2_synthetic_tick * 15 + (u_pivot_count - num_row) * 10;
+    }
+    {
+    // No off-diagonal updates remain. A positive zero already has
+    // the required bit pattern, and division by +1 leaves x unchanged.
+    const auto finishPivot = [&](HighsInt k) {
+      const HighsInt row = u_pivot_index[k];
+      if (row == -1) return;
+      const double x = rhs3_array[row];
+      if (fabs(x) > kHighsTiny) {
+        rhs3_index[rhs3_count++] = row;
+        const double d = u_pivot_value[k];
+        if (d != 1.0) rhs3_array[row] = x / d;
+      } else if (x != 0.0 || std::signbit(x)) {
+        rhs3_array[row] = 0.0;
+      }
+    };
+    HighsInt remaining = upperDiagonal(diagonal, u_pivot_index.data(),
+                                       u_pivot_value.data(), rhs3_index,
+                                       rhs3_array, rhs3_count);
+    while (remaining >= 2) {
+      finishPivot(remaining - 1);
+      finishPivot(remaining - 2);
+      remaining -= 2;
+    }
+    if (remaining) finishPivot(0);
+    // Save the count
+    rhs3.count = rhs3_count;
+    rhs3.synthetic_tick +=
+        rhs3_synthetic_tick * 15 + (u_pivot_count - num_row) * 10;
+    }
+
+#undef EARLYMIP_TRIPLE_SSE
+  }
+  rhs3.reIndex();
+  rhs.reIndex();
+  rhs2.reIndex();
+}
+
 void HFactor::ftranU(HVector& rhs, const double expected_density,
                      HighsTimerClock* factor_timer_clock_pointer) const {
   assert(rhs.count >= 0);
