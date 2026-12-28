@@ -120,6 +120,70 @@ void HVectorBase<Real>::pack() {
   }
 }
 
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(HIGHSINT64)
+#include <immintrin.h>
+#endif
+
+namespace {
+template <typename Real>
+HighsInt collectNonzeros(const Real* values, HighsInt* indices, HighsInt size) {
+  HighsInt used = 0;
+  for (HighsInt i = 0; i < size; ++i)
+    if ((double)values[i]) indices[used++] = i;
+  return used;
+}
+
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(HIGHSINT64)
+// Each row contains the set bit positions in ascending order, padded
+// with -1. Only the leading entries are written to the destination.
+struct NonzeroLanes {
+  alignas(8) signed char offset[256][8];
+  NonzeroLanes() {
+    for (int mask = 0; mask != 256; ++mask) {
+      int count = 0;
+      for (int bit = 0; bit != 8; ++bit)
+        if (mask & (1 << bit)) offset[mask][count++] = bit;
+      while (count < 8) offset[mask][count++] = -1;
+    }
+  }
+};
+
+__attribute__((target("avx2,popcnt")))
+HighsInt collectNonzerosAvx2(const double* values, HighsInt* indices,
+                             HighsInt size) {
+  static const NonzeroLanes lanes;
+  const __m256d zero = _mm256_setzero_pd();
+  HighsInt used = 0;
+  HighsInt i = 0;
+  for (; i <= size - 8; i += 8) {
+    // Unordered or unequal also matches the scalar test for NaNs.
+    const int lo = _mm256_movemask_pd(
+        _mm256_cmp_pd(_mm256_loadu_pd(values + i), zero, _CMP_NEQ_UQ));
+    const int hi = _mm256_movemask_pd(
+        _mm256_cmp_pd(_mm256_loadu_pd(values + i + 4), zero, _CMP_NEQ_UQ));
+    const int mask = lo | (hi << 4);
+    const __m128i offsets = _mm_loadl_epi64(
+        reinterpret_cast<const __m128i*>(lanes.offset[mask]));
+    const __m256i pos = _mm256_cvtepi8_epi32(offsets);
+    const __m256i valid = _mm256_cmpgt_epi32(pos, _mm256_set1_epi32(-1));
+    _mm256_maskstore_epi32(indices + used, valid,
+                           _mm256_add_epi32(pos, _mm256_set1_epi32(i)));
+    used += __builtin_popcount(mask);
+  }
+  for (; i < size; ++i)
+    if (values[i]) indices[used++] = i;
+  return used;
+}
+
+HighsInt collectNonzeros(const double* values, HighsInt* indices, HighsInt size) {
+  if (size >= 8 && __builtin_cpu_supports("avx2") &&
+      __builtin_cpu_supports("popcnt"))
+    return collectNonzerosAvx2(values, indices, size);
+  return collectNonzeros<double>(values, indices, size);
+}
+#endif
+}  // namespace
+
 template <typename Real>
 void HVectorBase<Real>::reIndex() {
   /*
@@ -128,9 +192,7 @@ void HVectorBase<Real>::reIndex() {
    */
   // Don't do it if there are relatively few nonzeros
   if (count >= 0 && count <= size * 0.1) return;
-  count = 0;
-  for (HighsInt i = 0; i < size; i++)
-    if ((double)array[i]) index[count++] = i;
+  count = collectNonzeros(array.data(), index.data(), size);
 }
 
 template <typename Real>
