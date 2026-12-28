@@ -20,6 +20,125 @@
 #include "mip/HighsCutPool.h"
 #include "mip/HighsMipSolverData.h"
 
+// Four independent (side - (activity - contribution)) / coefficient
+// evaluations. The sequence of rounded operations matches HighsCDouble.
+#include <cstring>
+#include <limits>
+#include <type_traits>
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(__FAST_MATH__) && \
+    !defined(__FMA__) && !defined(__AVX512F__)
+#include <immintrin.h>
+#define EARLYMIP_ROW_AVX
+namespace {
+static_assert(sizeof(HighsCDouble) == 2 * sizeof(double) &&
+              std::is_standard_layout<HighsCDouble>::value &&
+              std::is_trivially_copyable<HighsCDouble>::value,
+              "Expected the HighsCDouble hi,lo representation");
+
+struct RowPair4 { __m256d hi, lo; };
+
+__attribute__((target("avx")))
+static inline RowPair4 rowSum4(__m256d a, __m256d b) {
+  const __m256d x = _mm256_add_pd(a,b);
+  const __m256d z = _mm256_sub_pd(x,a);
+  const __m256d e = _mm256_sub_pd(a,_mm256_sub_pd(x,z));
+  return {x,_mm256_add_pd(e,_mm256_sub_pd(b,z))};
+}
+
+__attribute__((target("avx")))
+static inline RowPair4 rowSplit4(__m256d a) {
+  const __m256d c = _mm256_mul_pd(_mm256_set1_pd(134217729.),a);
+  const __m256d x = _mm256_sub_pd(c,_mm256_sub_pd(c,a));
+  return {x,_mm256_sub_pd(a,x)};
+}
+
+__attribute__((target("avx")))
+static inline RowPair4 rowDiff4(RowPair4 a, RowPair4 b) {
+  RowPair4 r = rowSum4(a.hi,_mm256_xor_pd(b.hi,_mm256_set1_pd(-0.)));
+  r.lo = _mm256_sub_pd(_mm256_add_pd(r.lo,a.lo),b.lo);
+  return r;
+}
+
+__attribute__((target("avx")))
+static inline bool fourBoundsAvx(const HighsCDouble& activity, double side,
+                          const double* contribution, const double* coeff,
+                          HighsCDouble* out) {
+  double parts[2];
+  std::memcpy(parts,&activity,sizeof(parts));
+  const __m256d sign = _mm256_set1_pd(-0.);
+  const __m256d v = _mm256_loadu_pd(coeff);
+  const __m256d mag = _mm256_andnot_pd(sign,v);
+  const __m256d nonzero = _mm256_cmp_pd(mag,_mm256_setzero_pd(),_CMP_GT_OQ);
+  const double splitLimit = std::numeric_limits<double>::max() / 134217729.;
+  const __m256d valid = _mm256_cmp_pd(mag,_mm256_set1_pd(splitLimit),_CMP_LE_OQ);
+  if (_mm256_movemask_pd(_mm256_and_pd(nonzero,valid)) != 15) return false;
+
+  RowPair4 rem = rowSum4(_mm256_set1_pd(parts[0]),
+                         _mm256_xor_pd(_mm256_loadu_pd(contribution),sign));
+  rem.lo = _mm256_add_pd(rem.lo,_mm256_set1_pd(parts[1]));
+  RowPair4 num = rowSum4(_mm256_xor_pd(rem.hi,sign),_mm256_set1_pd(side));
+  num.lo = _mm256_add_pd(num.lo,_mm256_xor_pd(rem.lo,sign));
+
+  const __m256d unit = _mm256_cmp_pd(mag,_mm256_set1_pd(1.),_CMP_EQ_OQ);
+  const __m256d safe = _mm256_cmp_pd(_mm256_andnot_pd(sign,num.hi),
+      _mm256_set1_pd(std::numeric_limits<double>::max()/268435456.),_CMP_LE_OQ);
+  RowPair4 d, err;
+  if (_mm256_movemask_pd(_mm256_and_pd(unit,safe)) == 15) {
+    // Scaling by +/-1 is exact, including for subnormals. The product
+    // d.hi*v has no low part. Still account for addition of d.lo*v,
+    // followed by the full residual correction (num may be unnormalized).
+    d = {_mm256_mul_pd(num.hi,v),_mm256_mul_pd(num.lo,v)};
+    RowPair4 prod = rowSum4(_mm256_mul_pd(d.lo,v),_mm256_mul_pd(d.hi,v));
+    prod.lo = _mm256_add_pd(_mm256_setzero_pd(),prod.lo);
+    err = rowDiff4(prod,num);
+    err.hi = _mm256_mul_pd(err.hi,v);
+    err.lo = _mm256_mul_pd(err.lo,v);
+  } else {
+    d = {_mm256_div_pd(num.hi,v),_mm256_div_pd(num.lo,v)};
+    const RowPair4 a = rowSplit4(d.hi);
+    const RowPair4 b = rowSplit4(v);
+    const __m256d p = _mm256_mul_pd(d.hi,v);
+    const __m256d e1 = _mm256_sub_pd(p,_mm256_mul_pd(a.hi,b.hi));
+    const __m256d e2 = _mm256_sub_pd(e1,_mm256_mul_pd(a.lo,b.hi));
+    const __m256d e3 = _mm256_sub_pd(e2,_mm256_mul_pd(a.hi,b.lo));
+    const __m256d e = _mm256_sub_pd(_mm256_mul_pd(a.lo,b.lo),e3);
+    // HighsCDouble::operator+=(double) uses the increment as first operand.
+    RowPair4 prod = rowSum4(_mm256_mul_pd(d.lo,v),p);
+    prod.lo = _mm256_add_pd(e,prod.lo);
+    err = rowDiff4(prod,num);
+    err.hi = _mm256_div_pd(err.hi,v);
+    err.lo = _mm256_div_pd(err.lo,v);
+  }
+  const RowPair4 answer = rowDiff4(d,err);
+
+  const __m256d finite = _mm256_set1_pd(std::numeric_limits<double>::max());
+  const __m256d ok1 = _mm256_cmp_pd(_mm256_andnot_pd(sign,answer.hi),finite,_CMP_LE_OQ);
+  const __m256d ok2 = _mm256_cmp_pd(_mm256_andnot_pd(sign,answer.lo),finite,_CMP_LE_OQ);
+  if (_mm256_movemask_pd(_mm256_and_pd(ok1,ok2)) != 15) return false;
+  // Interleave the two components without pointer aliasing.
+  const __m256d even = _mm256_unpacklo_pd(answer.hi,answer.lo);
+  const __m256d odd = _mm256_unpackhi_pd(answer.hi,answer.lo);
+  const __m256d x = _mm256_permute2f128_pd(even,odd,0x20);
+  const __m256d y = _mm256_permute2f128_pd(even,odd,0x31);
+  std::memcpy(static_cast<void*>(out),&x,sizeof(x));
+  std::memcpy(static_cast<void*>(out+2),&y,sizeof(y));
+  return true;
+}
+// Amortize the AVX call and let independent batches overlap. A failed
+// group and its suffix are left to the original per-column evaluator.
+__attribute__((target("avx")))
+static HighsInt rowBoundsAvx(const HighsCDouble& activity, double side,
+                             const double* terms, const double* coeff,
+                             HighsInt n, HighsCDouble* out) {
+  HighsInt k = 0;
+  for (; k < n; k += 4)
+    if (!fourBoundsAvx(activity,side,terms+k,coeff+k,out+k)) break;
+  return k;
+}
+}  // namespace
+#endif
+
 static double activityContributionMin(double coef, const double& lb,
                                       const double& ub) {
   if (coef < 0) {
@@ -1447,20 +1566,51 @@ HighsInt HighsDomain::propagateRowUpper(const HighsInt* Rindex,
   assert(std::isfinite(double(minactivity)));
   if (ninfmin > 1) return 0;
   HighsInt numchgs = 0;
+#ifdef EARLYMIP_ROW_AVX
+  const bool usePacked = ninfmin == 0 && Rlen >= 4 && __builtin_cpu_supports("avx");
+  HighsInt packedStart = 0, packedEnd = 0;
+  HighsCDouble packed[16];
+#endif
   for (HighsInt i = 0; i != Rlen; ++i) {
     const HighsInt before = numchgs;
-    HighsCDouble minresact;
-    double actcontribution = activityContributionMin(
-        Rvalue[i], col_lower_[Rindex[i]], col_upper_[Rindex[i]]);
-    if (ninfmin == 1) {
-      if (actcontribution != -kHighsInf) continue;
-
-      minresact = minactivity;
-    } else {
-      minresact = minactivity - actcontribution;
+    HighsCDouble boundVal;
+#ifdef EARLYMIP_ROW_AVX
+    // If the first two columns can share a result, prefer the reuse loop.
+    // Otherwise precompute independent groups and consume in original order.
+    if (usePacked && i >= packedEnd && Rlen-i >= 4) {
+      const HighsInt p = Rindex[i], q = Rindex[i+1];
+      if (Rvalue[i] != Rvalue[i+1] || col_lower_[p] != col_lower_[q] ||
+          col_upper_[p] != col_upper_[q]) {
+        double terms[16];
+        HighsInt len = std::min<HighsInt>(16,Rlen-i);
+        len -= len%4;
+        for (HighsInt k = 0; k < len; ++k) {
+          const HighsInt col = Rindex[i+k];
+          terms[k] = activityContributionMin(Rvalue[i+k], col_lower_[col], col_upper_[col]);
+        }
+        const HighsInt done = rowBoundsAvx(minactivity, Rupper, terms, Rvalue+i, len, packed);
+        packedStart = i;
+        packedEnd = i+done;
+      }
     }
+    if (i < packedEnd) {
+      boundVal = packed[i-packedStart];
+    } else
+#endif
+    {
+      HighsCDouble minresact;
+      double actcontribution = activityContributionMin(
+          Rvalue[i], col_lower_[Rindex[i]], col_upper_[Rindex[i]]);
+      if (ninfmin == 1) {
+        if (actcontribution != -kHighsInf) continue;
 
-    HighsCDouble boundVal = (Rupper - minresact) / Rvalue[i];
+        minresact = minactivity;
+      } else {
+        minresact = minactivity - actcontribution;
+      }
+
+      boundVal = (Rupper - minresact) / Rvalue[i];
+    }
     if (std::fabs(double(boundVal) * kHighsTiny) > mipsolver->mipdata_->feastol)
       continue;
 
@@ -1512,20 +1662,51 @@ HighsInt HighsDomain::propagateRowLower(const HighsInt* Rindex,
   assert(std::isfinite(double(maxactivity)));
   if (ninfmax > 1) return 0;
   HighsInt numchgs = 0;
+#ifdef EARLYMIP_ROW_AVX
+  const bool usePacked = ninfmax == 0 && Rlen >= 4 && __builtin_cpu_supports("avx");
+  HighsInt packedStart = 0, packedEnd = 0;
+  HighsCDouble packed[16];
+#endif
   for (HighsInt i = 0; i != Rlen; ++i) {
     const HighsInt before = numchgs;
-    HighsCDouble maxresact;
-    double actcontribution = activityContributionMax(
-        Rvalue[i], col_lower_[Rindex[i]], col_upper_[Rindex[i]]);
-    if (ninfmax == 1) {
-      if (actcontribution != kHighsInf) continue;
-
-      maxresact = maxactivity;
-    } else {
-      maxresact = maxactivity - actcontribution;
+    HighsCDouble boundVal;
+#ifdef EARLYMIP_ROW_AVX
+    // If the first two columns can share a result, prefer the reuse loop.
+    // Otherwise precompute independent groups and consume in original order.
+    if (usePacked && i >= packedEnd && Rlen-i >= 4) {
+      const HighsInt p = Rindex[i], q = Rindex[i+1];
+      if (Rvalue[i] != Rvalue[i+1] || col_lower_[p] != col_lower_[q] ||
+          col_upper_[p] != col_upper_[q]) {
+        double terms[16];
+        HighsInt len = std::min<HighsInt>(16,Rlen-i);
+        len -= len%4;
+        for (HighsInt k = 0; k < len; ++k) {
+          const HighsInt col = Rindex[i+k];
+          terms[k] = activityContributionMax(Rvalue[i+k], col_lower_[col], col_upper_[col]);
+        }
+        const HighsInt done = rowBoundsAvx(maxactivity, Rlower, terms, Rvalue+i, len, packed);
+        packedStart = i;
+        packedEnd = i+done;
+      }
     }
+    if (i < packedEnd) {
+      boundVal = packed[i-packedStart];
+    } else
+#endif
+    {
+      HighsCDouble maxresact;
+      double actcontribution = activityContributionMax(
+          Rvalue[i], col_lower_[Rindex[i]], col_upper_[Rindex[i]]);
+      if (ninfmax == 1) {
+        if (actcontribution != kHighsInf) continue;
 
-    HighsCDouble boundVal = (Rlower - maxresact) / Rvalue[i];
+        maxresact = maxactivity;
+      } else {
+        maxresact = maxactivity - actcontribution;
+      }
+
+      boundVal = (Rlower - maxresact) / Rvalue[i];
+    }
     if (std::fabs(double(boundVal) * kHighsTiny) > mipsolver->mipdata_->feastol)
       continue;
 
