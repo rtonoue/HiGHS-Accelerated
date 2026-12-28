@@ -177,7 +177,48 @@ HighsInt collectNonzerosAvx2(const double* values, HighsInt* indices,
   return used;
 }
 
+// Keep nonzero positions in increasing order. Unlike the triangular
+// solves this scan has no tolerance: NaNs count and both zeros do not.
+__attribute__((target("avx512f,avx512vl,avx2,popcnt")))
+HighsInt collectNonzeros512(const double* values, HighsInt* indices,
+                            HighsInt size) {
+  const __m512d zero = _mm512_setzero_pd();
+  const __m512i lanes = _mm512_setr_epi32(
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+  HighsInt i = 0, used = 0;
+  for (; i <= size - 16; i += 16) {
+    const unsigned lo = _mm512_cmp_pd_mask(_mm512_loadu_pd(values + i),
+                                           zero, _CMP_NEQ_UQ);
+    const unsigned hi = _mm512_cmp_pd_mask(_mm512_loadu_pd(values + i + 8),
+                                           zero, _CMP_NEQ_UQ);
+    const unsigned mask = lo | (hi << 8);
+    const __m512i ids = _mm512_add_epi32(lanes, _mm512_set1_epi32(i));
+    const __m512i packed = _mm512_maskz_compress_epi32(mask, ids);
+    const unsigned n = __builtin_popcount(mask);
+    _mm512_mask_storeu_epi32(indices + used, (1u << n) - 1u, packed);
+    used += n;
+  }
+  if (i <= size - 8) {
+    const unsigned mask = _mm512_cmp_pd_mask(_mm512_loadu_pd(values + i),
+                                             zero, _CMP_NEQ_UQ);
+    const __m256i ids = _mm256_add_epi32(_mm512_castsi512_si256(lanes),
+                                        _mm256_set1_epi32(i));
+    const __m256i packed = _mm256_maskz_compress_epi32(mask, ids);
+    const unsigned n = __builtin_popcount(mask);
+    _mm256_mask_storeu_epi32(indices + used, (1u << n) - 1u, packed);
+    used += n;
+    i += 8;
+  }
+  for (; i < size; ++i)
+    if (values[i]) indices[used++] = i;
+  return used;
+}
+
 HighsInt collectNonzeros(const double* values, HighsInt* indices, HighsInt size) {
+  if (size >= 16 && __builtin_cpu_supports("avx512f") &&
+      __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx2") &&
+      __builtin_cpu_supports("popcnt"))
+    return collectNonzeros512(values, indices, size);
   if (size >= 8 && __builtin_cpu_supports("avx2") &&
       __builtin_cpu_supports("popcnt"))
     return collectNonzerosAvx2(values, indices, size);
