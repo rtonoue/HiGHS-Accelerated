@@ -392,6 +392,17 @@ HighsStatus HEkkDual::solve(const bool pass_force_phase2) {
   return ekk_instance_.returnFromSolve(HighsStatus::kOk);
 }
 
+// This tableau row is only used for pricing. It never enters a factor
+// solve or update, and HEkkDualRow packs it into its own work arrays.
+// Keep the full setup for all vectors used by the factorization.
+static void setupPriceVector(HVector& row, HighsInt size) {
+  row.size = size;
+  row.index.resize(size);
+  row.array.assign(size, 0.0);
+  row.packCount = 0;
+  row.clearScalars();
+}
+
 void HEkkDual::initialiseInstance() {
   // Called in constructor for HEkkDual class
   // Copy size, matrix and simplex NLA
@@ -419,7 +430,7 @@ void HEkkDual::initialiseInstance() {
   col_BFRT.setup(solver_num_row);
   col_aq.setup(solver_num_row);
   row_ep.setup(solver_num_row);
-  row_ap.setup(solver_num_col);
+  setupPriceVector(row_ap, solver_num_col);
 
   dev_row_ep.setup(solver_num_row);
   dev_col_DSE.setup(solver_num_row);
