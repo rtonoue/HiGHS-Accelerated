@@ -1921,6 +1921,49 @@ void HighsDomain::updateActivityLbChange(HighsInt col, double oldbound,
       updateCapacity(val, capacityThreshold_[row]);
     }
   }
+  // For a unit tightening the minimum increases or the maximum
+  // decreases. Neither sign can enter the capacity update branch.
+  if (change.unit > 0 && !recordRedundantRows_) {
+    for (; next != end; ++next) {
+      const double val = mip->a_matrix_.value_[next];
+      if (!ModelBoundChange::safeCoefficient(val)) break;
+      const HighsInt row = mip->a_matrix_.index_[next];
+      const HighsCDouble delta(change.unit * val);
+      if (val > 0) {
+        activitymin_[row] += delta;
+        const double upper = mip->row_upper_[row];
+        if (upper == kHighsInf) continue;
+        const HighsInt inf = activitymininf_[row];
+        if (inf == 0 &&
+            activitymin_[row] - upper > mipsolver->mipdata_->feastol) {
+          mipsolver->mipdata_->debugSolution.nodePruned(*this);
+          infeasible_ = true;
+          infeasible_pos = domchgstack_.size();
+          infeasible_reason = Reason::modelRowUpper(row);
+          end = next + 1;
+          next = end;
+          break;
+        }
+        if (inf <= 1 && !propagateflags_[row]) markPropagate(row);
+      } else {
+        activitymax_[row] += delta;
+        const double lower = mip->row_lower_[row];
+        if (lower == -kHighsInf) continue;
+        const HighsInt inf = activitymaxinf_[row];
+        if (inf == 0 &&
+            lower - activitymax_[row] > mipsolver->mipdata_->feastol) {
+          mipsolver->mipdata_->debugSolution.nodePruned(*this);
+          infeasible_ = true;
+          infeasible_pos = domchgstack_.size();
+          infeasible_reason = Reason::modelRowLower(row);
+          end = next + 1;
+          next = end;
+          break;
+        }
+        if (inf <= 1 && !propagateflags_[row]) markPropagate(row);
+      }
+    }
+  }
 #endif
   for (HighsInt i = next; i != end; ++i) {
     const HighsInt row = mip->a_matrix_.index_[i];
@@ -2115,6 +2158,49 @@ void HighsDomain::updateActivityUbChange(HighsInt col, double oldbound,
       else
         activitymin_[row] += delta;
       updateCapacity(val, capacityThreshold_[row]);
+    }
+  }
+  // For a unit tightening the minimum increases or the maximum
+  // decreases. Neither sign can enter the capacity update branch.
+  if (change.unit < 0 && !recordRedundantRows_) {
+    for (; next != end; ++next) {
+      const double val = mip->a_matrix_.value_[next];
+      if (!ModelBoundChange::safeCoefficient(val)) break;
+      const HighsInt row = mip->a_matrix_.index_[next];
+      const HighsCDouble delta(change.unit * val);
+      if (val < 0) {
+        activitymin_[row] += delta;
+        const double upper = mip->row_upper_[row];
+        if (upper == kHighsInf) continue;
+        const HighsInt inf = activitymininf_[row];
+        if (inf == 0 &&
+            activitymin_[row] - upper > mipsolver->mipdata_->feastol) {
+          mipsolver->mipdata_->debugSolution.nodePruned(*this);
+          infeasible_ = true;
+          infeasible_pos = domchgstack_.size();
+          infeasible_reason = Reason::modelRowUpper(row);
+          end = next + 1;
+          next = end;
+          break;
+        }
+        if (inf <= 1 && !propagateflags_[row]) markPropagate(row);
+      } else {
+        activitymax_[row] += delta;
+        const double lower = mip->row_lower_[row];
+        if (lower == -kHighsInf) continue;
+        const HighsInt inf = activitymaxinf_[row];
+        if (inf == 0 &&
+            lower - activitymax_[row] > mipsolver->mipdata_->feastol) {
+          mipsolver->mipdata_->debugSolution.nodePruned(*this);
+          infeasible_ = true;
+          infeasible_pos = domchgstack_.size();
+          infeasible_reason = Reason::modelRowLower(row);
+          end = next + 1;
+          next = end;
+          break;
+        }
+        if (inf <= 1 && !propagateflags_[row]) markPropagate(row);
+      }
     }
   }
 #endif
