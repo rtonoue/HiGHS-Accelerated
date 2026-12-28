@@ -446,7 +446,9 @@ restart:
   master_worker.resetSearch();
   master_worker.resetSepa();
   master_worker.nodequeue.clear();
-  master_worker.nodequeue.setNumCol(numCol());
+  // A single worker puts its nodes in the shared queue. Avoid retaining
+  // two empty sets per column in the unused private queue during search.
+  if (max_num_workers > 1) master_worker.nodequeue.setNumCol(numCol());
   master_worker.upper_bound = mipdata_->upper_bound;
   master_worker.upper_limit = mipdata_->upper_limit;
   master_worker.optimality_limit = mipdata_->optimality_limit;
