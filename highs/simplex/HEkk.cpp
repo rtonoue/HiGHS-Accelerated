@@ -3267,6 +3267,8 @@ void HEkk::computePrimal() {
 // The full-price result is consumed exactly once by computeDual. Keep the
 // order and small-value test of priceByColumn(false), including subtraction
 // of positive zero for an empty, cancelled or discarded dot product.
+// Avoid a per-column lookahead on irregular columns.
+
 static inline void subtractDualPrices(const HighsSparseMatrix& a,
                                       const HVector& column, double* dual) {
   assert(a.isColwise());
@@ -3274,11 +3276,52 @@ static inline void subtractDualPrices(const HighsSparseMatrix& a,
   const HighsInt* row = a.index_.data();
   const double* coeff = a.value_.data();
   const double* x = column.array.data();
+  // Select the paired loop only if an initial pair has matching lengths.
+  // Check again at each pair, as later columns may differ.
+  if (a.num_col_ < 2 || start[1] - start[0] != start[2] - start[1]) {
+    for (HighsInt j = 0; j < a.num_col_; ++j) {
+      double value = 0.0;
+      const HighsInt end = start[j + 1];
+      for (HighsInt i = start[j]; i < end; ++i) value += x[row[i]] * coeff[i];
+      dual[j] -= std::fabs(value) > kHighsTiny ? value : 0.0;
+    }
+    return;
+  }
+  // If the average length is below four, avoid looking ahead at every
+  // column. Consume the first two terms together when both exist.
+  if (a.num_col_ && (start[a.num_col_] - start[0]) / 4 < a.num_col_) {
+    for (HighsInt j = 0; j < a.num_col_; ++j) {
+      HighsInt i = start[j];
+      const HighsInt end = start[j + 1];
+      double value = 0.0;
+      if (end - i >= 2) {
+        value += x[row[i]] * coeff[i];
+        value += x[row[i + 1]] * coeff[i + 1];
+        i += 2;
+      }
+      for (; i < end; ++i) value += x[row[i]] * coeff[i];
+      dual[j] -= std::fabs(value) > kHighsTiny ? value : 0.0;
+    }
+    return;
+  }
   for (HighsInt j = 0; j < a.num_col_; ++j) {
-    double value = 0.0;
+    const HighsInt begin = start[j];
     const HighsInt end = start[j + 1];
-    for (HighsInt i = start[j]; i < end; ++i) value += x[row[i]] * coeff[i];
-    dual[j] -= std::fabs(value) > kHighsTiny ? value : 0.0;
+    const HighsInt len = end - begin;
+    double value = 0.0;
+    if (len >= 4 && j + 1 < a.num_col_ && start[j + 2] - end == len) {
+      double next = 0.0;
+      for (HighsInt i = begin; i < end; ++i) {
+        value += x[row[i]] * coeff[i];
+        next += x[row[i + len]] * coeff[i + len];
+      }
+      dual[j] -= std::fabs(value) > kHighsTiny ? value : 0.0;
+      ++j;
+      dual[j] -= std::fabs(next) > kHighsTiny ? next : 0.0;
+    } else {
+      for (HighsInt i = begin; i < end; ++i) value += x[row[i]] * coeff[i];
+      dual[j] -= std::fabs(value) > kHighsTiny ? value : 0.0;
+    }
   }
 }
 
