@@ -72,8 +72,18 @@ class HighsBinarySemaphore {
         break;
     }
 
+    acquireSlow();
+  }
+
+  // A notification can race both the initial check and taking the lock.
+  void acquireWithoutSpinning() {
+    if (!try_acquire()) acquireSlow();
+  }
+
+ private:
+  void acquireSlow() {
     std::unique_lock<std::mutex> lg{data_->mutex};
-    int prev = data_->count.exchange(-1, std::memory_order_relaxed);
+    int prev = data_->count.exchange(-1, std::memory_order_acquire);
     if (prev == 1) {
       data_->count.store(0, std::memory_order_relaxed);
       return;
@@ -86,6 +96,7 @@ class HighsBinarySemaphore {
     data_->count.store(0, std::memory_order_relaxed);
   }
 
+ public:
   std::unique_lock<std::mutex> lockMutexForAcquire() {
     return std::unique_lock<std::mutex>{data_->mutex};
   }

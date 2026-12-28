@@ -883,6 +883,11 @@ restart:
                           const bool skip_separation, const HighsInt nodeLim,
                           const HighsInt plungeLimit, double avgiter) {
     auto processNode = [&](HighsInt i) {
+      if (!submip && indices.size() > 1 &&
+          !options_mip_->mip_search_simulate_concurrency) {
+        auto* deque = HighsTaskExecutor::getThisWorkerDeque();
+        if (deque) deque->preferBlockingWait();
+      }
       HighsMipWorker& worker = mipdata_->workers[i];
       int64_t nodes_explored = 0;
       if (!skip_separation) {
