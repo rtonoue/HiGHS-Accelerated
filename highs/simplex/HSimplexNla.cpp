@@ -107,6 +107,12 @@ void HSimplexNla::ftran(HVector& rhs, const double expected_density,
   applyBasisMatrixColScale(rhs);
 }
 
+void HSimplexNla::btranUnitInScaledSpace(
+    HVector& rhs, const double expected_density,
+    HighsTimerClock* factor_timer_clock_pointer) const {
+  factor_.btranImpl(rhs, expected_density, factor_timer_clock_pointer, true);
+}
+
 void HSimplexNla::btranInScaledSpace(
     HVector& rhs, const double expected_density,
     HighsTimerClock* factor_timer_clock_pointer) const {

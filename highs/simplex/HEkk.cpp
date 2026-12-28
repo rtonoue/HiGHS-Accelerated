@@ -2129,7 +2129,7 @@ double HEkk::computeDualSteepestEdgeWeight(const HighsInt iRow,
   row_ep.index[0] = iRow;
   row_ep.array[iRow] = 1;
   row_ep.packFlag = false;
-  simplex_nla_.btranInScaledSpace(row_ep, info_.row_ep_density,
+  simplex_nla_.btranUnitInScaledSpace(row_ep, info_.row_ep_density,
                                   analysis_.pointer_serial_factor_clocks);
   const double local_row_ep_density = (1.0 * row_ep.count) / lp_.num_row_;
   updateOperationResultDensity(local_row_ep_density, info_.row_ep_density);

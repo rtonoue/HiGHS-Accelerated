@@ -484,8 +484,11 @@ class HFactor {
               HighsTimerClock* factor_timer_clock_pointer = NULL) const;
   void ftranU(HVector& vector, const double expected_density,
               HighsTimerClock* factor_timer_clock_pointer = NULL) const;
-  void btranU(HVector& vector, const double expected_density,
-              HighsTimerClock* factor_timer_clock_pointer = NULL) const;
+  void btranImpl(HVector& vector, double expected_density,
+                 HighsTimerClock* factor_timer_clock_pointer, bool unit_rhs) const;
+  void btranU(HVector& vector, double expected_density,
+              HighsTimerClock* factor_timer_clock_pointer = NULL,
+              bool unit_rhs = false) const;
 
   void ftranFT(HVector& vector) const;
   void btranFT(HVector& vector) const;

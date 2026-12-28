@@ -501,10 +501,16 @@ static bool lowerIndexed(HighsInt n, const HighsInt* row, const HighsInt* start,
 
 void HFactor::btranCall(HVector& vector, const double expected_density,
                         HighsTimerClock* factor_timer_clock_pointer) const {
+  btranImpl(vector, expected_density, factor_timer_clock_pointer, false);
+}
+
+void HFactor::btranImpl(HVector& vector, const double expected_density,
+                        HighsTimerClock* factor_timer_clock_pointer,
+                        bool unit_rhs) const {
   const bool use_indices = vector.count >= 0;
   FactorTimer factor_timer;
   factor_timer.start(FactorBtran, factor_timer_clock_pointer);
-  btranU(vector, expected_density, factor_timer_clock_pointer);
+  btranU(vector, expected_density, factor_timer_clock_pointer, unit_rhs);
   bool indexed = false;
   if (use_indices && update_method == kUpdateMethodFt && num_row >= 32 &&
       vector.size == num_row && lr_start[num_row / 4] == 0 &&
@@ -2233,7 +2239,8 @@ void HFactor::ftranU(HVector& rhs, const double expected_density,
 }
 
 void HFactor::btranU(HVector& rhs, const double expected_density,
-                     HighsTimerClock* factor_timer_clock_pointer) const {
+                     HighsTimerClock* factor_timer_clock_pointer,
+                     bool unit_rhs) const {
   FactorTimer factor_timer;
   factor_timer.start(FactorBtranUpper, factor_timer_clock_pointer);
   if (update_method == kUpdateMethodPf) {
@@ -2261,7 +2268,8 @@ void HFactor::btranU(HVector& rhs, const double expected_density,
       const HighsInt pivot = u_pivot_lookup[row];
       const bool isolated = ur_start[pivot] == ur_lastp[pivot];
       // A short prefix cannot pay for a sequential verification pass.
-      if (isolated || pivot >= num_row / 4) {
+      const bool known_unit = unit_rhs && rhs.size == num_row;
+      if (known_unit || isolated || pivot >= num_row / 4) {
         const auto positiveZeros = [](const double* a, HighsInt n) {
           std::uint64_t mask = 0;
           for (HighsInt k = 0; k < n; ++k) {
@@ -2274,7 +2282,14 @@ void HFactor::btranU(HVector& rhs, const double expected_density,
         };
         // Include signed zero and unlisted tiny values in the fallback.
         const double* a = rhs.array.data();
-        if (positiveZeros(a, row) && positiveZeros(a + row + 1, num_row - row - 1)) {
+        // Only DSE initialization owns a clean, dedicated unit vector.
+        // General callers may have unlisted tiny entries or negative zeros.
+        const auto clear_except_row = [&]() {
+          return positiveZeros(a, row) &&
+                 positiveZeros(a + row + 1, num_row - row - 1);
+        };
+        assert(!known_unit || (a[row] == 1 && clear_except_row()));
+        if (known_unit || clear_except_row()) {
           first = pivot;
           if (isolated) stop = pivot + 1;
         }
