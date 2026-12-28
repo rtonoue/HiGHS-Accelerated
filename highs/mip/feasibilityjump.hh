@@ -72,6 +72,29 @@ struct Constraint {
   double weight;
   double incumbentLhs;
   int32_t violatedIdx;
+  uint32_t lastRefresh = 0;
+  double maxStep = 0;
+
+  // Bound the change in activity from any currently stored single move.
+  // Only resetMoves changes a move's destination. A historical maximum
+  // stays conservative even when one of the destinations is replaced.
+  void noteStep(double step) {
+    if (!(std::abs(step) <= maxStep))
+      maxStep = std::isfinite(step) ? std::abs(step)
+                                    : std::numeric_limits<double>::infinity();
+  }
+
+  bool unchangedScore(double oldLhs, uint32_t generation) const {
+    if (lastRefresh != generation || !std::isfinite(maxStep) ||
+        !std::isfinite(weight) || !std::isfinite(rhs) ||
+        !std::isfinite(oldLhs) || !std::isfinite(incumbentLhs))
+      return false;
+    if (sense == RowType::Lte)
+      return std::max(oldLhs, incumbentLhs) + maxStep <= rhs;
+    if (sense == RowType::Gte)
+      return std::min(oldLhs, incumbentLhs) - maxStep >= rhs;
+    return false;
+  }
 
   // Computes the constraint's contribution to the feasibility score:
   // If the constraint is satisfied by the given LHS value, returns 0.
@@ -276,7 +299,7 @@ class Problem {
         violatedConstraints.pop_back();
       }
 
-      const Constraint& row = constraints[cstrCoeff.idx];
+      Constraint& row = constraints[cstrCoeff.idx];
       dt += row.coeffs.size();
       f(row, oldLhs, newCost);
     }
@@ -442,6 +465,7 @@ class FeasibilityJumpSolver {
   double weightUpdateIncrement = 1.0;
 
   size_t nBumps = 0;
+  uint32_t objectiveGeneration = 0;
 
   bool need_logging_header = true;
 
@@ -633,6 +657,9 @@ class FeasibilityJumpSolver {
     size_t dt = 0;
 
     if (problem.violatedConstraints.empty()) {
+      // Objective updates do not refresh the good-variable list.
+      // Force a full visit to each row after each such update.
+      ++objectiveGeneration;
       objectiveWeight += weightUpdateIncrement;
       if (objectiveWeight > 1.0e20) rescaleAllWeights = true;
 
@@ -727,8 +754,12 @@ class FeasibilityJumpSolver {
 
     totalEffort += problem.setValue(
         varIdx, newValue,
-        [&](const Constraint& row, double oldLhs, double newCost) {
+        [&](Constraint& row, double oldLhs, double newCost) {
           if (row.coeffs.size() <= 1) return;
+          if (row.unchangedScore(oldLhs, objectiveGeneration)) {
+            return;
+          }
+          row.lastRefresh = objectiveGeneration;
           if (row.sense == RowType::Equal)
             updateNeighbours<RowType::Equal>(varIdx, row, oldLhs, newCost);
           else if (row.sense == RowType::Lte)
@@ -777,9 +808,10 @@ class FeasibilityJumpSolver {
 
       for (auto& cell : problem.vars[varIdx].coeffs) {
         auto& constraint = problem.constraints[cell.idx];
-        auto candidateLhs =
-            constraint.incumbentLhs +
+        const double step =
             cell.coeff * (move.value - problem.incumbentAssignment[varIdx]);
+        constraint.noteStep(step);
+        auto candidateLhs = constraint.incumbentLhs + step;
         move.score +=
             constraint.weight * (constraint.score(candidateLhs) -
                                  constraint.score(constraint.incumbentLhs));
