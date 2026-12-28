@@ -1175,6 +1175,9 @@ HighsInt HFactor::buildKernel() {
       colStoreN(iCol, iRowPivot, my_pivot);
 
       // 2.4.2. Elimination on the overlapping part
+      // Accumulate in the order retained by gap removal, then append
+      // the fill entries. Removed zeros cannot raise the absolute maximum.
+      double max_value = 0;
       HighsInt nFillin = mwz_column_count;
       HighsInt nCancel = 0;
       for (HighsInt my_k = my_start; my_k < my_end; my_k++) {
@@ -1190,6 +1193,7 @@ HighsInt HFactor::buildKernel() {
           }
           mc_value[my_k] = value;
         }
+        max_value = max(max_value, fabs(value));
       }
       fake_eliminate += mwz_column_count;
       fake_eliminate += nFillin * 2;
@@ -1231,8 +1235,11 @@ HighsInt HFactor::buildKernel() {
         // 2.4.4.2 Fill into column copy
         for (HighsInt i = 0; i < mwz_column_count; i++) {
           HighsInt iRow = mwz_column_index[i];
-          if (mwz_column_mark[iRow])
-            colInsert(iCol, iRow, -my_pivot * mwz_column_array[iRow]);
+          if (mwz_column_mark[iRow]) {
+            const double value = -my_pivot * mwz_column_array[iRow];
+            colInsert(iCol, iRow, value);
+            max_value = max(max_value, fabs(value));
+          }
         }
 
         // 2.4.4.3 Fill into the row copy
@@ -1258,7 +1265,7 @@ HighsInt HFactor::buildKernel() {
         mwz_column_mark[mwz_column_index[i]] = 1;
 
       // 2.4.6. Fix max value and link list
-      colFixMax(iCol);
+      mc_min_pivot[iCol] = max_value * pivot_threshold;
       if (my_count != mc_count_a[iCol]) {
         clinkDel(iCol);
         clinkAdd(iCol, mc_count_a[iCol]);
