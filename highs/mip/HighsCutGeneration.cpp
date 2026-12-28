@@ -503,7 +503,8 @@ static double fast_floor(double x) { return (int64_t)x - (x < (int64_t)x); }
 
 // The indices are collected by a single forward pass over the cut.
 // Lane arithmetic is independent. Keep both reductions strictly sequential.
-#if defined(__x86_64__) && defined(__GNUC__) && !defined(HIGHSINT64) && \
+#if !defined(EARLYMIP_DISABLE_SIMD) && !defined(_MSC_VER) && \
+    defined(__x86_64__) && defined(__GNUC__) && !defined(HIGHSINT64) && \
     !defined(CMIR_SCALAR) && !defined(__FAST_MATH__) && !defined(__FMA__)
 #include <immintrin.h>
 #define HIGHS_CMIR_PACKED
@@ -572,7 +573,8 @@ static inline void scoreCmir(const HighsInt* ids, HighsInt count,
                              double& sqrnorm) {
   HighsInt i = 0;
 #ifdef HIGHS_CMIR_PACKED
-  if (count >= 4 && __builtin_cpu_supports("avx2"))
+  if (count >= 4 && __builtin_cpu_supports("avx2") &&
+      __builtin_cpu_supports("popcnt"))
     i = scoreCmirBlocks(ids, count, vals, sol, upper, feastol, scale, f0, inv,
                         viol, sqrnorm);
 #endif
@@ -665,7 +667,8 @@ static inline void firstCmirScales(
     double continuouscontribution, double continuoussqrnorm,
     double f0min, double f0max, double maxCMirScale, Accept& accept) {
 #ifdef HIGHS_CMIR_PACKED
-  if (Batch && deltas.size() >= 4 && __builtin_cpu_supports("avx2")) {
+  if (Batch && deltas.size() >= 4 && __builtin_cpu_supports("avx2") &&
+      __builtin_cpu_supports("popcnt")) {
     batchCmirScales(deltas, rhs, integerinds, vals, sol, upper, feastol,
                     continuouscontribution, continuoussqrnorm, f0min, f0max,
                     maxCMirScale, accept);

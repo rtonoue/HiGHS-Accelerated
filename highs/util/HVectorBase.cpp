@@ -120,7 +120,8 @@ void HVectorBase<Real>::pack() {
   }
 }
 
-#if defined(__x86_64__) && defined(__GNUC__) && !defined(HIGHSINT64)
+#if !defined(EARLYMIP_DISABLE_SIMD) && !defined(_MSC_VER) && \
+    defined(__x86_64__) && defined(__GNUC__) && !defined(HIGHSINT64)
 #include <immintrin.h>
 #endif
 
@@ -133,7 +134,8 @@ HighsInt collectNonzeros(const Real* values, HighsInt* indices, HighsInt size) {
   return used;
 }
 
-#if defined(__x86_64__) && defined(__GNUC__) && !defined(HIGHSINT64)
+#if !defined(EARLYMIP_DISABLE_SIMD) && !defined(_MSC_VER) && \
+    defined(__x86_64__) && defined(__GNUC__) && !defined(HIGHSINT64)
 // Each row contains the set bit positions in ascending order, padded
 // with -1. Only the leading entries are written to the destination.
 struct NonzeroLanes {
