@@ -598,15 +598,15 @@ void HEkkDualRow::updateDual(double theta) {
   analysis->simplexTimerStart(UpdateDualClock);
   double* workDual = ekk_instance_.info_.workDual_.data();
   double dual_objective_value_change = 0;
+  const double scale = ekk_instance_.cost_scale_;
   for (HighsInt i = 0; i < packCount; i++) {
-    workDual[packIndex[i]] -= theta * packValue[i];
-    // Identify the change to the dual objective
-    HighsInt iCol = packIndex[i];
+    const HighsInt iCol = packIndex[i];
     const double delta_dual = theta * packValue[i];
+    workDual[iCol] -= delta_dual;
     const double local_value = ekk_instance_.info_.workValue_[iCol];
     double local_dual_objective_change =
         ekk_instance_.basis_.nonbasicFlag_[iCol] * (-local_value * delta_dual);
-    local_dual_objective_change *= ekk_instance_.cost_scale_;
+    local_dual_objective_change *= scale;
     dual_objective_value_change += local_dual_objective_change;
   }
   ekk_instance_.info_.updated_dual_objective_value +=
