@@ -1962,6 +1962,73 @@ static inline void compactForUpdate(HVector& rhs) {
 }
 }  // namespace
 
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(HIGHSINT64) && \
+    !defined(__FAST_MATH__) && !defined(__FMA__)
+#include <immintrin.h>
+#define EARLYMIP_UPPER_DIAGONAL_512
+
+__attribute__((target("avx512f,avx512vl,avx2,popcnt")))
+static HighsInt upperDiagonal512(HighsInt end, const HighsInt* row,
+                                 const double* pivot, HighsInt* index,
+                                 double* rhs, HighsInt& count) {
+  const __m256i reverse = _mm256_set_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+  const __m512i wide = _mm512_cvtepi32_epi64(reverse);
+  const __m512i magnitude = _mm512_set1_epi64(0x7fffffffffffffffLL);
+  const __m512i one = _mm512_castpd_si512(_mm512_set1_pd(1.0));
+  const __m512d tiny = _mm512_set1_pd(kHighsTiny);
+  while (end >= 8) {
+    end -= 8;
+    // Lane zero is the last pivot. Deleted slots must never read rhs.
+    const __m256i rows = _mm256_permutevar8x32_epi32(
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + end)), reverse);
+    const __mmask8 live = _mm256_cmpge_epi32_mask(rows, _mm256_setzero_si256());
+    const __m512d x = _mm512_mask_i32gather_pd(_mm512_setzero_pd(), live,
+                                               rows, rhs, 8);
+    const __m512i bits = _mm512_castpd_si512(x);
+    const __mmask8 nonzero = _mm512_test_epi64_mask(bits, bits);
+    if (!nonzero) continue;
+
+    // The original loop records the index before dividing by the pivot.
+    const __m512d absx = _mm512_castsi512_pd(_mm512_and_si512(bits, magnitude));
+    const __mmask8 keep = _mm512_cmp_pd_mask(absx, tiny, _CMP_GT_OQ);
+    const __m256i packed = _mm256_maskz_compress_epi32(keep, rows);
+    const unsigned used = __builtin_popcount(keep);
+    _mm256_mask_storeu_epi32(index + count, (1u << used) - 1u, packed);
+    count += used;
+
+    // Retained entries with pivot +1 and rejected positive zeros are final.
+    const __m512i d =
+        _mm512_permutexvar_epi64(wide, _mm512_loadu_si512(pivot + end));
+    unsigned fix = (nonzero & ~keep) |
+                   _mm512_mask_cmpneq_epi64_mask(keep, d, one);
+    while (fix) {
+      const unsigned lane = __builtin_ctz(fix);
+      const HighsInt k = end + 7 - HighsInt(lane);
+      const HighsInt r = row[k];
+      if (keep & (1u << lane))
+        rhs[r] /= pivot[k];
+      else if (rhs[r] != 0.0 || std::signbit(rhs[r]))
+        rhs[r] = 0.0;
+      fix &= fix - 1;
+    }
+  }
+  return end;
+}
+#endif
+
+static HighsInt upperDiagonal(HighsInt end, const HighsInt* row,
+                              const double* pivot, HighsInt* index,
+                              double* rhs, HighsInt& count) {
+#ifdef EARLYMIP_UPPER_DIAGONAL_512
+  if (end >= 8 && __builtin_cpu_supports("avx512f") &&
+      __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx2") &&
+      __builtin_cpu_supports("popcnt"))
+    return upperDiagonal512(end, row, pivot, index, rhs, count);
+#endif
+  return end;
+}
+
 void HFactor::ftranU(HVector& rhs, const double expected_density,
                      HighsTimerClock* factor_timer_clock_pointer) const {
   assert(rhs.count >= 0);
@@ -2021,9 +2088,10 @@ void HFactor::ftranU(HVector& rhs, const double expected_density,
     const HighsInt diagonal = n >= 256 && u_end[n / 2 - 1] == 0
         ? HighsInt(std::upper_bound(u_end + n / 2, u_end + n, HighsInt(0)) - u_end)
         : 0;
-    for (HighsInt i_logic = u_pivot_count - 1; i_logic >= diagonal; i_logic--) {
+    // Only the appended columns contribute to the FT work counter.
+    const auto solveColumn = [&](HighsInt i_logic, bool appended) {
       // Skip void
-      if (u_pivot_index[i_logic] == -1) continue;
+      if (u_pivot_index[i_logic] == -1) return;
       // Normal part
       const HighsInt pivotRow = u_pivot_index[i_logic];
       double pivot_multiplier = rhs_array[pivotRow];
@@ -2033,14 +2101,16 @@ void HFactor::ftranU(HVector& rhs, const double expected_density,
         rhs_array[pivotRow] = pivot_multiplier;
         const HighsInt start = u_start[i_logic];
         const HighsInt end = u_end[i_logic];
-        if (i_logic >= num_row) {
+        if (appended) {
           rhs_synthetic_tick += (end - start);
         }
         for (HighsInt k = start; k < end; k++)
           rhs_array[u_index[k]] -= pivot_multiplier * u_value[k];
       } else
         rhs_array[pivotRow] = 0;
-    }
+    };
+    for (HighsInt i = u_pivot_count - 1; i >= n; --i) solveColumn(i, true);
+    for (HighsInt i = n - 1; i >= diagonal; --i) solveColumn(i, false);
     // No off-diagonal updates remain. A positive zero already has
     // the required bit pattern, and division by +1 leaves x unchanged.
     const auto finishPivot = [&](HighsInt k) {
@@ -2055,7 +2125,9 @@ void HFactor::ftranU(HVector& rhs, const double expected_density,
         rhs_array[row] = 0.0;
       }
     };
-    HighsInt remaining = diagonal;
+    HighsInt remaining = upperDiagonal(diagonal, u_pivot_index.data(),
+                                       u_pivot_value.data(), rhs_index,
+                                       rhs_array, rhs_count);
     while (remaining >= 2) {
       finishPivot(remaining - 1);
       finishPivot(remaining - 2);
