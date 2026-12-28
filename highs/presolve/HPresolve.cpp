@@ -1364,6 +1364,9 @@ HPresolve::Result HPresolve::dominatedColumns(
   bool allowPredBndAnalysis = true;
   DominanceRows snapshots(model->num_row_);
 
+  // A fixing can remove another row via removeDoubletonEquations.
+  // removeRow reuses rowpositions, so do not iterate over that buffer.
+  std::vector<HighsInt> scanPositions;
   for (HighsInt j = 0; j < model->num_col_; ++j) {
     // skip deleted columns
     if (colDeleted[j]) continue;
@@ -1564,10 +1567,10 @@ HPresolve::Result HPresolve::dominatedColumns(
     // lambda for finding a domination relationship in the given row
     auto checkRow = [&](HighsInt row, HighsInt col, HighsInt direction,
                         double bestVal, bool boundImplied, bool hasCliques) {
-      const bool reused = snapshots.load(row, rowsize[row], rowpositions);
+      const bool reused = snapshots.load(row, rowsize[row], scanPositions);
       if (!reused) {
-        storeRow(row);
-        snapshots.remember(row, rowpositions);
+        getRowPositions(row, scanPositions);
+        snapshots.remember(row, scanPositions);
       }
       bool onlyPredBndAnalysis = !boundImplied && !hasCliques;
       const DominanceScreen screen(signatures[col], direction);
@@ -1592,15 +1595,15 @@ HPresolve::Result HPresolve::dominatedColumns(
       const uint64_t mask = DominanceItem::pack(screen.missing, screen.forbidden);
       int filter = -1;
       if (reused && anchor > tol && std::isfinite(anchor)) {
-        filter = snapshots.prepare(row, rowpositions.size(), [&](size_t i) {
-          const HighsInt pos = rowpositions[i];
+        filter = snapshots.prepare(row, scanPositions.size(), [&](size_t i) {
+          const HighsInt pos = scanPositions[i];
           const HighsInt k = Acol[pos];
           return DominanceItem::make(k, model->integrality_[k], Avalue[pos],
                                      negate, colDeleted[k], model->col_lower_[k],
                                      model->col_upper_[k], signatures[k]);
         });
       }
-      for (const HighsSliceNonzero& nonz : getStoredRow()) {
+      for (HighsInt pos : scanPositions) {
         // A previous detailed check might have changed the model. No
         // filters can be rebuilt until the next call to checkRow.
         if (filter >= 0 && !snapshots.filters.empty() &&
@@ -1610,13 +1613,15 @@ HPresolve::Result HPresolve::dominatedColumns(
                                              numDomChecksPredBndAnalysis))
           continue;
         // get column index
-        HighsInt k = nonz.index();
+        // A fixing may have removed the entry or reused its slot.
+        if (Arow[pos] != row || Avalue[pos] == 0) continue;
+        HighsInt k = Acol[pos];
 
         // skip column 'col' and deleted columns
         if (k == col || colDeleted[k]) continue;
 
         // get coefficient
-        double ak = nonz.value();
+        double ak = Avalue[pos];
 
         // check if variables have the same type
         bool sameVarType = varsHaveSameType(col, k);
@@ -1632,7 +1637,7 @@ HPresolve::Result HPresolve::dominatedColumns(
           HPRESOLVE_CHECKED_CALL(checkCols(row, col, k, direction, HighsInt{1},
                                            boundImplied, hasCliques,
                                            sameVarType));
-          if (colDeleted[col]) break;
+          if (colDeleted[col] || rowDeleted[row]) break;
         }
 
         if (!colDeleted[k] &&
@@ -1641,7 +1646,7 @@ HPresolve::Result HPresolve::dominatedColumns(
           HPRESOLVE_CHECKED_CALL(checkCols(row, col, k, direction, HighsInt{-1},
                                            boundImplied, hasCliques,
                                            sameVarType));
-          if (colDeleted[col]) break;
+          if (colDeleted[col] || rowDeleted[row]) break;
         }
       }
       return Result::kOk;
