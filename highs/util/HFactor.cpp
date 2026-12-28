@@ -493,15 +493,34 @@ void HFactor::ftranCall(std::vector<double>& vector,
   factor_timer.stop(FactorFtran, factor_timer_clock_pointer);
 }
 
+// The prefix has no off-diagonal entries, so it cannot affect later
+// pivots. Solve the rest in reverse pivot order first.
+static bool lowerIndexed(HighsInt n, const HighsInt* row, const HighsInt* start,
+                         const HighsInt* target, const double* value,
+                         HighsInt* index, double* rhs, HighsInt& count);
+
 void HFactor::btranCall(HVector& vector, const double expected_density,
                         HighsTimerClock* factor_timer_clock_pointer) const {
   const bool use_indices = vector.count >= 0;
   FactorTimer factor_timer;
   factor_timer.start(FactorBtran, factor_timer_clock_pointer);
   btranU(vector, expected_density, factor_timer_clock_pointer);
-  btranL(vector, expected_density, factor_timer_clock_pointer);
-  // Possibly find the indices in order
-  if (use_indices) vector.reIndex();
+  bool indexed = false;
+  if (use_indices && update_method == kUpdateMethodFt && num_row >= 32 &&
+      vector.size == num_row && lr_start[num_row / 4] == 0 &&
+      (expected_density > kHyperBtranL || vector.count < 0 ||
+       1.0 * vector.count * inv_num_row > kHyperCancel)) {
+    factor_timer.start(FactorBtranLower, factor_timer_clock_pointer);
+    factor_timer.start(FactorBtranLowerSps, factor_timer_clock_pointer);
+    indexed = lowerIndexed(num_row, l_pivot_index.data(), lr_start.data(),
+                 lr_index.data(), lr_value.data(), vector.index.data(),
+                 vector.array.data(), vector.count);
+    factor_timer.stop(FactorBtranLowerSps, factor_timer_clock_pointer);
+    factor_timer.stop(FactorBtranLower, factor_timer_clock_pointer);
+  } else {
+    btranL(vector, expected_density, factor_timer_clock_pointer);
+  }
+  if (use_indices && !indexed) vector.reIndex();
   factor_timer.stop(FactorBtran, factor_timer_clock_pointer);
 }
 
@@ -1662,6 +1681,97 @@ static void lowerFast(HighsInt num_row, const HighsInt* l_pivot_index,
 }
 }  // namespace
 
+
+// Keep exactly the entries that the scalar lower solve keeps, including
+// its strict threshold. Unordered comparisons must produce +0.
+#ifdef EARLYMIP_LOWER_AVX2
+static bool canPackLower() {
+  return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl") &&
+         __builtin_cpu_supports("avx2") && __builtin_cpu_supports("popcnt");
+}
+
+__attribute__((target("avx512f,avx512vl,avx2,popcnt")))
+static HighsInt packLower512(HighsInt n, double* a, HighsInt* out) {
+  HighsInt count = 0, i = 0;
+  const __m512d tiny = _mm512_set1_pd(kHighsTiny);
+  const __m512i magnitude = _mm512_set1_epi64(0x7fffffffffffffffLL);
+  const __m512i lanes = _mm512_setr_epi32(
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+  for (; i <= n - 16; i += 16) {
+    const __m512d x0 = _mm512_loadu_pd(a + i);
+    const __m512d abs0 = _mm512_castsi512_pd(
+        _mm512_and_si512(_mm512_castpd_si512(x0), magnitude));
+    const __mmask8 keep0 = _mm512_cmp_pd_mask(abs0, tiny, _CMP_GT_OQ);
+    _mm512_storeu_pd(a + i, _mm512_maskz_mov_pd(keep0, x0));
+    const __m512d x1 = _mm512_loadu_pd(a + i + 8);
+    const __m512d abs1 = _mm512_castsi512_pd(
+        _mm512_and_si512(_mm512_castpd_si512(x1), magnitude));
+    const __mmask8 keep1 = _mm512_cmp_pd_mask(abs1, tiny, _CMP_GT_OQ);
+    _mm512_storeu_pd(a + i + 8, _mm512_maskz_mov_pd(keep1, x1));
+
+    const unsigned mask = keep0 | (unsigned(keep1) << 8);
+    const __m512i ids = _mm512_add_epi32(lanes, _mm512_set1_epi32(i));
+    const __m512i packed = _mm512_maskz_compress_epi32(mask, ids);
+    const unsigned active = __builtin_popcount(mask);
+    const __mmask16 write = (1u << active) - 1u;
+    _mm512_mask_storeu_epi32(out + count, write, packed);
+    count += active;
+  }
+  const __m256i lanes8 = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+  for (; i <= n - 8; i += 8) {
+    const __m512d x = _mm512_loadu_pd(a + i);
+    const __m512d abs = _mm512_castsi512_pd(
+        _mm512_and_si512(_mm512_castpd_si512(x), magnitude));
+    const __mmask8 keep = _mm512_cmp_pd_mask(abs, tiny, _CMP_GT_OQ);
+    _mm512_storeu_pd(a + i, _mm512_maskz_mov_pd(keep, x));
+    const __m256i ids = _mm256_add_epi32(lanes8, _mm256_set1_epi32(i));
+    const __m256i packed = _mm256_maskz_compress_epi32(keep, ids);
+    const unsigned active = __builtin_popcount(keep);
+    const __mmask8 write = (1u << active) - 1u;
+    _mm256_mask_storeu_epi32(out + count, write, packed);
+    count += active;
+  }
+  for (; i < n; ++i) {
+    if (!(std::fabs(a[i]) > kHighsTiny))
+      a[i] = 0;
+    else
+      out[count++] = i;
+  }
+  return count;
+}
+#endif
+
+// The prefix has no off-diagonal entries, so it cannot affect later
+// pivots. Solve the rest in reverse pivot order first.
+static bool lowerIndexed(HighsInt n, const HighsInt* row, const HighsInt* start,
+                         const HighsInt* target, const double* value,
+                         HighsInt* index, double* rhs, HighsInt& count) {
+  const HighsInt split = HighsInt(
+      std::upper_bound(start + n / 4, start + n + 1, HighsInt(0)) - start - 1);
+  count = 0;
+  lowerFast<true>(n - split, row + split, start + split, target, value,
+                  index, rhs, count);
+  if (count <= n * 0.1) {
+    // The final vector may need its original pivot ordering.
+    lowerFast<true>(split, row, start, target, value, index, rhs, count);
+    return false;
+  }
+  // Already dense enough for reIndex(). The remaining pivots do not
+  // propagate. Normalize in storage order and let reIndex build the
+  // final indices once. Processed entries are already normalized.
+#ifdef EARLYMIP_LOWER_AVX2
+  if (canPackLower()) {
+    count = packLower512(n, rhs, index);
+    return true;
+  }
+#endif
+  for (HighsInt i = 0; i < n; ++i) {
+    const double x = rhs[i];
+    rhs[i] = fabs(x) > kHighsTiny ? x : 0.0;
+  }
+  count = -1;
+  return false;
+}
 
 void HFactor::ftranL(HVector& rhs, const double expected_density,
                      HighsTimerClock* factor_timer_clock_pointer) const {
