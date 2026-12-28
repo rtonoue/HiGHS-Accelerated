@@ -33,24 +33,28 @@ void HighsLpAggregator::getCurrentAggregation(std::vector<HighsInt>& inds,
   const double droptol =
       lprelaxation.getMipSolver().options_mip_->small_matrix_value;
   const HighsInt numCol = lprelaxation.numCols();
-  vectorsum.cleanup([droptol, numCol](HighsInt col, double val) {
-    // only drop values for columns and not for slack variables of rows as the
-    // former are the only ones which might be subject to numerical error. The
-    // values for row slack variables are exact copies of the weights used
-    // (assuming that separators only add each row once). Also all the
-    // separators will only allow rows that do have meaningful coefficient
-    // contributions with the used weight
-    return col < numCol && std::fabs(val) <= droptol;
-  });
-
-  inds = vectorsum.getNonzeros();
-  HighsInt len = inds.size();
-  vals.resize(len);
-
-  if (negate)
-    for (HighsInt i = 0; i != len; ++i) vals[i] = -vectorsum.getValue(inds[i]);
-  else
-    for (HighsInt i = 0; i != len; ++i) vals[i] = vectorsum.getValue(inds[i]);
+  // The reverse cleanup has already processed the tail. Whenever a
+  // retained column moves into a hole, move its converted value as well.
+  auto& columns = vectorsum.nonzeroinds;
+  HighsInt end = static_cast<HighsInt>(columns.size());
+  vals.resize(end);
+  for (HighsInt i = end; i-- > 0;) {
+    const HighsInt col = columns[i];
+    const double value = vectorsum.getValue(col);
+    if (col < numCol && std::fabs(value) <= droptol) {
+      vectorsum.values[col] = 0.0;
+      --end;
+      if (i != end) {
+        std::swap(columns[i], columns[end]);
+        vals[i] = vals[end];
+      }
+    } else {
+      vals[i] = negate ? -value : value;
+    }
+  }
+  columns.resize(end);
+  vals.resize(end);
+  inds = columns;
 }
 
 void HighsLpAggregator::clear() { vectorsum.clear(); }
