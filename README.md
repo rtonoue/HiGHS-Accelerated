@@ -1,3 +1,35 @@
+# HiGHS-Accelerated
+
+An unofficial performance experiment based on [HiGHS 1.15.1](https://github.com/ERGO-Code/HiGHS/releases/tag/v1.15.1). The changes in this fork were generated with AI and have not undergone human code review. Validate solutions independently before relying on them.
+
+## Which version should I use?
+
+| Revision | What it represents |
+| --- | --- |
+| `04024d701` | Upstream HiGHS 1.15.1, the common baseline |
+| `accelerated-r412` | Single-thread study covering presolve, simplex, cut generation and heuristics |
+| `accelerated-r604` | Later study including parallel search, conflict search and worker scheduling |
+
+The numbers identify development rounds. The commits reconstruct the accepted changes in order. For example, `git show :/R285:` shows the change that reuses dual steepest-edge weights. To inspect the differences between studies, run `git diff --stat accelerated-r412 accelerated-r604`.
+
+## Build the experimental CLI
+
+Use CMake and a C++17-capable GCC toolchain on x86-64. The following commands build the CLI from the current checkout. On Windows with MinGW, add `-G "MinGW Makefiles"` to the first command.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF -DBUILD_EXAMPLES=OFF -DZLIB=OFF -DHIPO=OFF -DCMAKE_CXX_FLAGS="-march=x86-64 -mno-popcnt -mno-avx -mno-avx2 -ffp-contract=off -fno-fast-math" -DCMAKE_C_FLAGS="-march=x86-64 -mno-popcnt -mno-avx -mno-avx2 -ffp-contract=off -fno-fast-math"
+cmake --build build --target highs-bin --parallel 4
+build/bin/highs --version
+```
+
+The CLI still reports version 1.15.1. Record the Git revision alongside solver logs. The benchmark binaries were built separately from the original experiment sources. Compiler settings, CPU features and parallel timing can affect results.
+
+For a single-thread run, use `--threads 1 --parallel off` with `EARLYMIP_CDS` unset. On R604, eligible parallel pure-integer solves can launch an additional conflict-search thread. Set `EARLYMIP_CDS=0` to disable it. The helper adapts parts of POPSO 0.19.0. See [third-party notices](THIRD_PARTY_NOTICES.md#popso).
+
+The documentation and build badges below describe upstream HiGHS. Upstream packages do not include these changes.
+
+---
+
 # HiGHS - Linear optimization software
 
 <!-- ![Build Status](https://github.com/ERGO-Code/HiGHS/actions/workflows/build.yml/badge.svg) -->

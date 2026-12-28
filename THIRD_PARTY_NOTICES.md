@@ -5,6 +5,17 @@ The majority of the HiGHS source code is available under the [MIT license](https
 Code in the `/extern` directory was originally developed by third-parties and is
 licensed under additional licenses.
 
+## POPSO
+
+The conflict-search helper in [highs/cds](highs/cds) uses portions of POPSO
+0.19.0, copyright 2026 Marcin Polkowski, distributed under the
+[Apache License, Version 2.0](highs/cds/LICENSE). See [NOTICE](highs/cds/NOTICE).
+
+The adaptation isolates the conflict search, propagation and linear feasibility
+checks, uses a private namespace, fixes experimental settings to their defaults
+and adds cancellation and work limits. Modified upstream files carry a notice.
+HiGHS checks candidate solutions before accepting them.
+
 ## amd
 
 The source code in `/extern/amd` is distributed under the [BSD-3 license](https://opensource.org/license/bsd-3-clause)
