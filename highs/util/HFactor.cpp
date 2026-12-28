@@ -9,6 +9,8 @@
  * @brief Types of solution classes
  */
 #include "util/HFactor.h"
+#include <cstdint>
+#include <cstring>
 
 #include <algorithm>
 #include <cmath>
@@ -2014,6 +2016,35 @@ void HFactor::btranU(HVector& rhs, const double expected_density,
                             expected_density > kHyperBtranU;
   if (sparse_solve) {
     factor_timer.start(FactorBtranUpperSps, factor_timer_clock_pointer);
+    // For one listed entry a transposed solve can start at its pivot.
+    // If the row has no targets, that pivot alone completes this stage.
+    // Bound discovery is separate from the general numeric loop.
+    const HighsInt slots = u_pivot_index.size();
+    HighsInt first = 0, stop = slots;
+    if (rhs.count == 1 && update_method == kUpdateMethodFt) {
+      const HighsInt row = rhs.index[0];
+      const HighsInt pivot = u_pivot_lookup[row];
+      const bool isolated = ur_start[pivot] == ur_lastp[pivot];
+      // A short prefix cannot pay for a sequential verification pass.
+      if (isolated || pivot >= num_row / 4) {
+        const auto positiveZeros = [](const double* a, HighsInt n) {
+          std::uint64_t mask = 0;
+          for (HighsInt k = 0; k < n; ++k) {
+            std::uint64_t word;
+            static_assert(sizeof(word) == sizeof(*a), "double width");
+            std::memcpy(&word, a + k, sizeof(word));
+            mask |= word;
+          }
+          return mask == 0;
+        };
+        // Include signed zero and unlisted tiny values in the fallback.
+        const double* a = rhs.array.data();
+        if (positiveZeros(a, row) && positiveZeros(a + row + 1, num_row - row - 1)) {
+          first = pivot;
+          if (isolated) stop = pivot + 1;
+        }
+      }
+    }
     // Alias to non constant
     double rhs_synthetic_tick = 0;
     // Alias to RHS
@@ -2027,8 +2058,7 @@ void HFactor::btranU(HVector& rhs, const double expected_density,
     // Local accumulation of RHS count
     HighsInt rhs_count = 0;
     // Transform
-    HighsInt u_pivot_count = u_pivot_index.size();
-    for (HighsInt i_logic = 0; i_logic < u_pivot_count; i_logic++) {
+    for (HighsInt i_logic = first; i_logic < stop; i_logic++) {
       // Skip void
       if (u_pivot_index[i_logic] == -1) continue;
       // Normal part
@@ -2051,7 +2081,7 @@ void HFactor::btranU(HVector& rhs, const double expected_density,
     // Save the count
     rhs.count = rhs_count;
     rhs.synthetic_tick +=
-        rhs_synthetic_tick * 15 + (u_pivot_count - num_row) * 10;
+        rhs_synthetic_tick * 15 + (slots - num_row) * 10;
     factor_timer.stop(FactorBtranUpperSps, factor_timer_clock_pointer);
   } else {
     factor_timer.start(FactorBtranUpperHyper, factor_timer_clock_pointer);
