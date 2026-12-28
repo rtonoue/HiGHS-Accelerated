@@ -62,6 +62,7 @@ struct IdxCoeff {
 
 struct Var {
   VarType vartype;
+  bool uniqueRows = true;
   double lb;
   double ub;
   double objectiveCoeff;
@@ -222,7 +223,10 @@ class Problem {
 
     int newConstraintIdx = constraints.size();
     for (auto& c : coeffs) {
-      vars[c.idx].coeffs.emplace_back(newConstraintIdx, c.coeff);
+      auto& var = vars[c.idx];
+      if (!var.coeffs.empty() && var.coeffs.back().idx == uint32_t(newConstraintIdx))
+        var.uniqueRows = false;
+      var.coeffs.emplace_back(newConstraintIdx, c.coeff);
     }
 
     nNonzeros += coeffs.size();
@@ -273,6 +277,13 @@ class Problem {
   // Report each affected row with its previous activity and new score.
   template <typename F>
   size_t setValue(uint32_t varIdx, double newValue, F f) {
+    return setValueWithCoeff(varIdx, newValue,
+                             [&](Constraint& row, double oldLhs, double cost,
+                                 double) { f(row, oldLhs, cost); });
+  }
+
+  template <typename F>
+  size_t setValueWithCoeff(uint32_t varIdx, double newValue, F f) {
     size_t dt = 0;
     double oldValue = incumbentAssignment[varIdx];
     double delta = (newValue - oldValue);
@@ -310,7 +321,7 @@ class Problem {
 
       Constraint& row = constraints[cstrCoeff.idx];
       dt += row.coeffs.size();
-      f(row, oldLhs, newCost);
+      f(row, oldLhs, newCost, cstrCoeff.coeff);
     }
 
     return dt;
@@ -333,21 +344,31 @@ class JumpMove {
     f(moves[varIdx]);
   }
 
-  void updateValue(Problem& problem, uint32_t varIdx) {
-    bestShiftBuffer.clear();
-    auto varIncumbentValue = problem.incumbentAssignment[varIdx];
-    double lower = problem.vars[varIdx].lb;
-    double upper = problem.vars[varIdx].ub;
-    // Rounded breakpoints must lie strictly between the bounds. With two
-    // consecutive integers the only move from an endpoint is to the other.
+  bool endpoint(const Problem& problem, uint32_t varIdx,
+                double varIncumbentValue, double& target) {
+    const double lower = problem.vars[varIdx].lb;
+    const double upper = problem.vars[varIdx].ub;
+    // With consecutive integers the only move from an endpoint is
+    // to the opposite endpoint. No interior breakpoint can qualify.
     if (problem.vars[varIdx].vartype == VarType::Integer &&
         equalityTolerance > 0.0 && equalityTolerance <= 1.0 &&
         (varIncumbentValue == lower || varIncumbentValue == upper) &&
         std::isfinite(lower) && std::isfinite(upper) && upper - lower == 1.0 &&
         std::trunc(lower) == lower && std::trunc(upper) == upper) {
-      moves[varIdx].value = varIncumbentValue == lower ? upper : lower;
-      return;
+      bestShiftBuffer.clear();
+      target = varIncumbentValue == lower ? upper : lower;
+      return true;
     }
+    return false;
+  }
+
+  void updateValue(Problem& problem, uint32_t varIdx) {
+    auto varIncumbentValue = problem.incumbentAssignment[varIdx];
+    if (endpoint(problem, varIdx, varIncumbentValue, moves[varIdx].value))
+      return;
+    bestShiftBuffer.clear();
+    double lower = problem.vars[varIdx].lb;
+    double upper = problem.vars[varIdx].ub;
 
     double currentValue = lower;  // can be -inf!
 
@@ -804,22 +825,45 @@ class FeasibilityJumpSolver {
     // printf("Setting var %d from %g to %g for a score of %g\n", varIdx,
     // oldValue, newValue, m.score);
 
-    totalEffort += problem.setValue(
-        varIdx, newValue,
-        [&](Constraint& row, double oldLhs, double newCost) {
-          if (row.coeffs.size() <= 1) return;
-          if (row.unchangedScore(oldLhs, objectiveGeneration)) {
-            return;
-          }
-          row.lastRefresh = objectiveGeneration;
-          if (row.sense == RowType::Equal)
-            updateNeighbours<RowType::Equal>(varIdx, row, oldLhs, newCost);
-          else if (row.sense == RowType::Lte)
-            updateNeighbours<RowType::Lte>(varIdx, row, oldLhs, newCost);
-          else
-            updateNeighbours<RowType::Gte>(varIdx, row, oldLhs, newCost);
-        });
+    auto refresh = [&](Constraint& row, double oldLhs, double newCost) {
+      if (row.coeffs.size() <= 1) return;
+      if (row.unchangedScore(oldLhs, objectiveGeneration)) {
+        return;
+      }
+      row.lastRefresh = objectiveGeneration;
+      if (row.sense == RowType::Equal)
+        updateNeighbours<RowType::Equal>(varIdx, row, oldLhs, newCost);
+      else if (row.sense == RowType::Lte)
+        updateNeighbours<RowType::Lte>(varIdx, row, oldLhs, newCost);
+      else
+        updateNeighbours<RowType::Gte>(varIdx, row, oldLhs, newCost);
+    };
 
+    // Each affected row reaches its final activity on its first visit
+    // only when this column contains no repeated row indices.
+    const auto& var = problem.vars[varIdx];
+    Move next;
+    if (var.uniqueRows && jumpMove.endpoint(problem, varIdx, newValue, next.value)) {
+      next.shift = next.value - newValue;
+      next.score = 0.0;
+      next.score += objectiveWeight * var.objectiveCoeff * next.shift;
+      totalEffort += problem.setValueWithCoeff(
+          varIdx, newValue,
+          [&](Constraint& row, double oldLhs, double newCost, double coeff) {
+            refresh(row, oldLhs, newCost);
+            // Use the old step bound for the neighbours before replacing it.
+            const double step = coeff * next.shift;
+            row.noteStep(step);
+            const double lhs = row.incumbentLhs + step;
+            next.score += row.weight * (row.score(lhs) - newCost);
+          });
+      totalEffort += var.coeffs.size();
+      jumpMove.forEachVarMove(varIdx, [&](Move& move) { move = next; });
+      updateGoodMoves(varIdx);
+      return;
+    }
+
+    totalEffort += problem.setValue(varIdx, newValue, refresh);
     resetMoves(varIdx);
   }
 
