@@ -32,6 +32,7 @@
 #include "cds_stage.h"
 #include "live507.h"
 #include "tree_rins.h"
+#include "lower_bound_order.h"
 
 using std::fabs;
 
@@ -864,6 +865,7 @@ restart:
     return nodeLim != kHighsIInf && worker.search_ptr_->nnodes >= diveNodeLim;
   };
 
+  earlymip::LowerBoundOrder<HighsInt> bound_order;
   auto processNodes = [&](const std::vector<HighsInt>& indices,
                           std::vector<RestartVote>& restarts,
                           const bool skip_separation, const HighsInt nodeLim,
@@ -924,7 +926,18 @@ restart:
         restarts[i] = checkRestart(worker, 1);
       }
     };
-    runTask(processNode, tg, true, false, indices);
+    // Only change the order in which real parallel search tasks claim
+    // already installed nodes. Keep worker roles and merge order unchanged.
+    if (!submip && !skip_separation && indices.size() > 1 &&
+        !options_mip_->mip_search_simulate_concurrency &&
+        bound_order.prepare(indices, [&](HighsInt id) {
+          return mipdata_->workers[id].search_ptr_->getCurrentLowerBound();
+        })) {
+      auto dispatch = [&](HighsInt) { processNode(bound_order.take()); };
+      runTask(dispatch, tg, true, false, indices);
+    } else {
+      runTask(processNode, tg, true, false, indices);
+    }
   };
 
   auto syncSepaStats = [&](HighsMipWorker& worker) {
