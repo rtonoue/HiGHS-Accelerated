@@ -36,6 +36,11 @@ HighsModelStatus HighsMipSolverData::feasibilityJump() {
       /* equalityTolerance = */ epsilon,
       /* violationTolerance = */ feastol);
 
+  solver.reserveVariables(model->num_col_);
+  // One entry per finite row bound, already counted in the locks.
+  // These are only capacity hints. Append in the original order.
+  const bool have_locks = uplocks.size() == size_t(model->num_col_) &&
+                          downlocks.size() == uplocks.size();
   for (HighsInt col = 0; col < model->num_col_; ++col) {
     double lower = model->col_lower_[col];
     double upper = model->col_upper_[col];
@@ -66,6 +71,9 @@ HighsModelStatus HighsMipSolverData::feasibilityJump() {
     }
     solver.addVar(fjVarType, lower, upper,
                   sense_multiplier * model->col_cost_[col]);
+
+    if (have_locks && uplocks[col] >= 0 && downlocks[col] >= 0)
+      solver.reserveColumn(col, size_t(uplocks[col]) + size_t(downlocks[col]));
 
     double initial_assignment = 0.0;
     if (use_incumbent && std::isfinite(incumbent[col])) {

@@ -69,14 +69,16 @@ struct Var {
 };
 
 struct Constraint {
+  // Jump selection and scoring visit these fields by column. Keep
+  // the coefficient vector for row traversal after the hot scalars.
   RowType sense;
-  double rhs;
-  std::vector<IdxCoeff> coeffs;
-  double weight;
-  double incumbentLhs;
-  int32_t violatedIdx;
   uint32_t lastRefresh = 0;
+  double rhs;
+  double incumbentLhs;
+  double weight;
   double maxStep = 0;
+  int32_t violatedIdx;
+  std::vector<IdxCoeff> coeffs;
 
   // Bound the change in activity from any currently stored single move.
   // Only resetMoves changes a move's destination. A historical maximum
@@ -510,6 +512,16 @@ class FeasibilityJumpSolver {
         logOptions(_logOptions) {
     weightUpdateDecay = _weightUpdateDecay;
     rng = std::mt19937(seed);
+  }
+
+  void reserveVariables(size_t n) {
+    problem.vars.reserve(n);
+    problem.incumbentAssignment.reserve(n);
+    goodVarsSetIdx.reserve(n);
+  }
+
+  void reserveColumn(size_t col, size_t count) {
+    problem.vars[col].coeffs.reserve(count);
   }
 
   int addVar(VarType vartype, double lb, double ub, double objCoeff) {
