@@ -2870,11 +2870,15 @@ bool HPresolve::okFromCSC(const std::vector<double>& Aval,
   if (!okReserve(Acol, nnz)) return false;
   if (!okReserve(Arow, nnz)) return false;
 
-  for (HighsInt i = 0; i != ncol; ++i) {
-    HighsInt collen = Astart[i + 1] - Astart[i];
-    Acol.insert(Acol.end(), collen, i);
-    Arow.insert(Arow.end(), Aindex.begin() + Astart[i],
-                Aindex.begin() + Astart[i + 1]);
+  // Consecutive slices cover one contiguous range of indices.
+  const HighsInt first = Astart.front();
+  const HighsInt last = Astart.back();
+  if (last > first) {
+    Arow.insert(Arow.end(), Aindex.begin() + first, Aindex.begin() + last);
+    Acol.resize(last - first);
+    HighsInt* out = Acol.data();
+    for (HighsInt i = 0; i != ncol; ++i)
+      out = std::fill_n(out, Astart[i + 1] - Astart[i], i);
   }
 
   if (!okResize(Anext, nnz)) return false;
@@ -2934,10 +2938,15 @@ bool HPresolve::okFromCSR(const std::vector<double>& ARval,
   if (!okReserve(Arow, nnz)) return false;
   //  entries.reserve(nnz);
 
-  for (HighsInt i = 0; i != nrow; ++i) {
-    Arow.insert(Arow.end(), ARstart[i + 1] - ARstart[i], i);
-    Acol.insert(Acol.end(), ARindex.begin() + ARstart[i],
-                ARindex.begin() + ARstart[i + 1]);
+  // Consecutive slices cover one contiguous range of indices.
+  const HighsInt first = ARstart.front();
+  const HighsInt last = ARstart.back();
+  if (last > first) {
+    Acol.insert(Acol.end(), ARindex.begin() + first, ARindex.begin() + last);
+    Arow.resize(last - first);
+    HighsInt* out = Arow.data();
+    for (HighsInt i = 0; i != nrow; ++i)
+      out = std::fill_n(out, ARstart[i + 1] - ARstart[i], i);
   }
 
   if (!okResize(Anext, nnz)) return false;
