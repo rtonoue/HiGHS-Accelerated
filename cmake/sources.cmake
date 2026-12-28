@@ -410,6 +410,7 @@ set(highs_sources
     presolve/HighsPostsolveStack.cpp
     presolve/HighsSymmetry.cpp
     presolve/HPresolve.cpp
+    presolve/HPresolveIndexed.cpp
     presolve/HPresolveAnalysis.cpp
     presolve/HPresolveTest.cpp
     presolve/ICrash.cpp
