@@ -1,3 +1,4 @@
+#include "HighsSoftMemory.h"
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 /*                                                                       */
 /*    This file is part of the HiGHS linear optimization suite           */
@@ -6,6 +7,8 @@
 /*                                                                       */
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 #include "mip/HighsMipSolver.h"
+
+#include <atomic>
 
 #include "lp_data/HighsLpUtils.h"
 #include "lp_data/HighsModelUtils.h"
@@ -25,6 +28,20 @@
 #include "presolve/PresolveComponent.h"
 #include "util/HighsCDouble.h"
 #include "util/HighsIntegers.h"
+
+#include "cds_stage.h"
+#include "live507.h"
+#include "tree_rins.h"
+#include "lower_bound_order.h"
+#include "stop572.h"
+int64_t tableau572::Epoch::nodes() const {
+  auto& d=*lp->getMipSolver().mipdata_;
+  auto& w=d.workers[0];
+  return d.num_nodes+(w.search_ptr_?w.search_ptr_->nnodes:0);
+}
+const HighsDomain& tableau572::Epoch::domain() const {
+  return lp->getMipSolver().mipdata_->workers[0].search_ptr_->getLocalDomain();
+}
 
 using std::fabs;
 
@@ -99,6 +116,8 @@ void HighsMipSolver::runTask(F&& f, highs::parallel::TaskGroup& tg,
 }
 
 void HighsMipSolver::run() {
+  tableau572::Epoch solveScope572;
+  cds_async::Guard cdsGuard;
   modelstatus_ = HighsModelStatus::kNotset;
   max_submip_level = std::max(submip_level, max_submip_level);
   // Start the timer local to HighsMipSolver - independent of the
@@ -127,7 +146,18 @@ void HighsMipSolver::run() {
 #endif
   profiling_->stop(kMipClockInit);
   profiling_->start(kMipClockRunPresolve);
-  mipdata_->runMipPresolve(options_mip_->presolve_reduction_limit);
+  // First solve only: restart presolve has special bound transformations.
+  if (highs_memory::stopping()) {
+    modelstatus_ = HighsModelStatus::kHighsInterrupt;
+    if (solution_objective_ != kHighsInf &&
+        bound_violation_ <= options_mip_->mip_feasibility_tolerance &&
+        integrality_violation_ <= options_mip_->mip_feasibility_tolerance &&
+        row_violation_ <= options_mip_->mip_feasibility_tolerance)
+      mipdata_->upper_bound = solution_objective_ * int(orig_model_->sense_) -
+                              model_->offset_;
+  } else {
+    mipdata_->runMipPresolve(options_mip_->presolve_reduction_limit);
+  }
   profiling_->stop(kMipClockRunPresolve);
   profiling_->stop(kPresolveTime);
   if (profiling_->mip_ && !submip)
@@ -206,7 +236,9 @@ void HighsMipSolver::run() {
   if (profiling_->mip_ && !submip)
     highsLogUser(options_mip_->log_options, HighsLogType::kInfo,
                  "MIP-Timing: %11.2g - completed setup\n", timer_.read());
-  if (mipdata_->getDomain().infeasible()) {
+
+  if (modelstatus_ == HighsModelStatus::kHighsInterrupt ||
+      mipdata_->getDomain().infeasible()) {
     cleanupSolve();
     return;
   }
@@ -217,6 +249,9 @@ void HighsMipSolver::run() {
       &mipdata_->getPseudoCost());
 
   HighsMipWorker& master_worker = mipdata_->workers[0];
+  // One decision per solve, shared read-only by all workers and restarts.
+  const bool skip_binary_tree_rins = earlymip::skipBinaryTreeRins(
+      *this, std::getenv("EARLYMIP_TREE_RINS"));
 
 restart:
   if (modelstatus_ == HighsModelStatus::kNotset) {
@@ -241,10 +276,11 @@ restart:
       cleanupSolve();
       return;
     }
+    bool cdsRan = false;
     // Apply the feasibility jump heuristic (if enabled)
     if (options_mip_->mip_heuristic_run_feasibility_jump) {
       profiling_->start(kMipClockFeasibilityJump);
-      HighsModelStatus returned_model_status = mipdata_->feasibilityJump();
+      HighsModelStatus returned_model_status = runWithConflictSearch(*this, cdsRan, cdsGuard);
       profiling_->stop(kMipClockFeasibilityJump);
       if (modelstatus_ == HighsModelStatus::kNotset &&
           returned_model_status == HighsModelStatus::kInfeasible) {
@@ -254,13 +290,24 @@ restart:
         return;
       }
     }
+    // Honor an interrupt or limit observed during the auxiliary stage.
+    if (cdsRan && modelstatus_ != HighsModelStatus::kNotset) {
+      cleanupSolve();
+      return;
+    }
     // End of pre-root-node heuristics
+    if (highs_memory::stopping()) {
+      modelstatus_ = HighsModelStatus::kHighsInterrupt;
+      cleanupSolve();
+      return;
+    }
     if (profiling_->mip_ && !submip)
       highsLogUser(options_mip_->log_options, HighsLogType::kInfo,
                    "MIP-Timing: %11.2g - starting evaluate root node\n",
                    timer_.read());
     profiling_->start(kMipClockEvaluateRootNode);
     mipdata_->evaluateRootNode(master_worker);
+    cds_async::poll(*this, "root_end");
     profiling_->stop(kMipClockEvaluateRootNode);
     if (this->terminate()) {
       modelstatus_ = this->terminationStatus();
@@ -290,6 +337,7 @@ restart:
   mipdata_->printDisplayLine();
 
   const HighsInt max_num_workers = getMaxNumWorkers();
+  tableau572::Epoch epoch572;
   HighsInt num_workers = 1;
   highs::parallel::TaskGroup tg;
 
@@ -588,6 +636,7 @@ restart:
   };
 
   auto performRestart = [&] {
+    epoch572.disable();
     highsLogUser(options_mip_->log_options, HighsLogType::kInfo,
                  "\nRestarting search from the root node\n");
     mipdata_->performRestart();
@@ -830,7 +879,7 @@ restart:
           profiling_->stop(kMipClockDiveRens);
       }
     } else {
-      if (options_mip_->mip_heuristic_run_rins) {
+      if (options_mip_->mip_heuristic_run_rins && !skip_binary_tree_rins) {
         if (!mipdata_->parallelLockActive())
           profiling_->start(kMipClockDiveRins);
         mipdata_->heuristics.RINS(
@@ -848,7 +897,10 @@ restart:
     return false;
   };
 
-  auto dive = [&](HighsInt i, HighsInt nodeLim) -> bool {
+  // One flag per run (including a fresh search after restart). Only the
+  // owner reads it after the worker tasks have joined.
+  std::atomic<bool> open_dive{false};
+  auto dive = [&](HighsInt i, HighsInt nodeLim, bool& stop) -> bool {
     HighsMipWorker& worker = mipdata_->workers[i];
     const int64_t diveNodeLim = nodeLim == kHighsIInf
                                     ? std::numeric_limits<int64_t>::max()
@@ -858,6 +910,14 @@ restart:
       const HighsSearch::NodeResult search_dive_result =
           worker.search_ptr_->dive(diveNodeLim);
       if (!mipdata_->parallelLockActive()) profiling_->stop(kMipClockTheDive);
+      if (search_dive_result == HighsSearch::NodeResult::kOpen) {
+        // A limit interrupted this dive or all fixed-node retries failed.
+        // Neither proves the node is a leaf. Do not backtrack over it.
+        // Requeue any unprocessed nodes without starting a second dive.
+        stop = true;
+        open_dive.store(true, std::memory_order_relaxed);
+        return true;
+      }
       if (search_dive_result == HighsSearch::NodeResult::kSubOptimal) {
         return true;
       }
@@ -866,12 +926,18 @@ restart:
     return nodeLim != kHighsIInf && worker.search_ptr_->nnodes >= diveNodeLim;
   };
 
+  earlymip::LowerBoundOrder<HighsInt> bound_order;
   auto processNodes = [&](const std::vector<HighsInt>& indices,
                           std::vector<RestartVote>& restarts,
                           std::vector<HighsInt>& stallNodes,
                           const bool skip_separation, const HighsInt nodeLim,
                           const HighsInt plungeLimit, double avgiter) {
     auto processWorkerNodes = [&](const HighsInt i) {
+      if (!submip && indices.size() > 1 &&
+          !options_mip_->mip_search_simulate_concurrency) {
+        auto* deque = HighsTaskExecutor::getThisWorkerDeque();
+        if (deque) deque->preferBlockingWait();
+      }
       HighsMipWorker& worker = mipdata_->workers[i];
       worker.prepNodeIdx = 0;
       int64_t total_nodes_explored = 0;
@@ -901,7 +967,7 @@ restart:
           };
           if (!mipdata_->parallelLockActive()) mipdata_->printDisplayLine();
           separateAndStoreBasis(i, stop);
-          if (stop) break;
+          if (stop || highs_memory::stopping(false)) break;
         }
         worker.getConflictPool().performAging();
         HighsInt iterlimit = 10 * std::max(avgiter, mipdata_->avgrootlpiters);
@@ -915,6 +981,7 @@ restart:
               worker.getAllowHeuristics() &&
               mipdata_->moreHeuristicsAllowed()) {
             if (runHeuristics(i, stop)) break;
+            if (highs_memory::stopping(false)) stop = true;
             if (stop) break;
           }
           considerHeuristics = false;
@@ -922,7 +989,7 @@ restart:
             stop = true;
             break;
           }
-          if (dive(i, nodeLim)) break;
+          if (dive(i, nodeLim, stop)) break;
           if (worker.search_ptr_->checkLimits(
                   worker.search_ptr_->getLocalNodes())) {
             stop = true;
@@ -975,7 +1042,20 @@ restart:
         restarts[i] = checkRestart(worker, 1, currTreeWeight);
       }
     };
-    runTask(processWorkerNodes, tg, true, false, indices);
+    // 1.16 prepares up to two nodes per worker. Schedule each batch by
+    // its first node, leaving node assignment and merge order unchanged.
+    if (!submip && !skip_separation && indices.size() > 1 &&
+        !options_mip_->mip_search_simulate_concurrency &&
+        bound_order.prepare(indices, [&](HighsInt id) {
+          const auto& nodes = mipdata_->workers[id].preparedNodes;
+          assert(!nodes.empty());
+          return nodes.front().lower_bound;
+        })) {
+      auto dispatch = [&](HighsInt) { processWorkerNodes(bound_order.take()); };
+      runTask(dispatch, tg, true, false, indices);
+    } else {
+      runTask(processWorkerNodes, tg, true, false, indices);
+    }
   };
 
   auto syncSepaStats = [&](HighsMipWorker& worker) {
@@ -993,6 +1073,8 @@ restart:
                                               RestartVote::kNoCheck);
   std::vector<HighsInt> stallNodesPerWorker(getMaxNumWorkers());
   bool root_node = true;  // Don't separate the root node again
+  if (!submip && max_num_workers == 1 && options_mip_->threads == 1)
+    epoch572.start(master_worker.getLpRelaxation(),mipdata_->getCutPool());
   HighsInt nodeLim = max_num_workers > 1 ? 1 : maxNodesPerWorkerLim;  // ramp-up
   while (!mipdata_->nodequeue.empty()) {
     // Possibly query existence of an external solution
@@ -1096,6 +1178,21 @@ restart:
       mipdata_->heuristics.flushStatistics(*this, worker);
     }
 
+    // An early winner can interrupt a different worker in dive(). Its
+    // discarded work must not turn the winner's certificate into kUnknown.
+    if ((early_terminated_worker == -1 &&
+         open_dive.load(std::memory_order_relaxed)) ||
+        highs_memory::stopping(false)) {
+      // Worker statistics and outstanding nodes have been collected.
+      // Preserve the previous global dual bound, even if the queue is
+      // empty. Do not turn an unresolved stop into a proof in cleanup.
+      syncSolutions();
+      mipdata_->checkLimits();
+      if (modelstatus_ == HighsModelStatus::kNotset)
+        modelstatus_ = HighsModelStatus::kUnknown;
+      break;
+    }
+
     if (infeasible) {
       mipdata_->nodequeue.clear();
       mipdata_->pruned_treeweight = 1.0;
@@ -1104,6 +1201,7 @@ restart:
     }
 
     syncSolutions();
+    cds_async::poll(*this, "tree");
 
     if (early_terminated_worker == -1) {
       mipdata_->updateLowerBound(std::min(
@@ -1223,6 +1321,7 @@ void HighsMipSolver::cleanupSolve() {
     }
   }
 
+  cds_async::finish(*this, "exit");
   // Force a final logging line
   mipdata_->printDisplayLine(kSolutionSourceCleanup);
   // Stop the solve clock - which won't be running if presolve
@@ -1257,6 +1356,14 @@ void HighsMipSolver::cleanupSolve() {
     feasible = false;
   }
 
+  // An infeasible MIP start is not an incumbent on a soft stop.
+  if (highs_memory::active() && modelstatus_ == HighsModelStatus::kHighsInterrupt &&
+      havesolution && !feasible) {
+    solution_objective_ = kHighsInf;
+    solution_.clear();
+    havesolution = false;
+    mipdata_->upper_bound = kHighsInf;
+  }
   dual_bound_ = mipdata_->lower_bound;
   if (mipdata_->objectiveFunction.isIntegral()) {
     double rounded_lower_bound =
@@ -1293,7 +1400,7 @@ void HighsMipSolver::cleanupSolve() {
   gap_ = fabs(primal_bound_ - dual_bound_);
   if (primal_bound_ == 0.0)
     gap_ = dual_bound_ == 0.0 ? 0.0 : kHighsInf;
-  else if (primal_bound_ != kHighsInf)
+  else if (std::isfinite(primal_bound_))
     gap_ = fabs(primal_bound_ - dual_bound_) / fabs(primal_bound_);
   else
     gap_ = kHighsInf;

@@ -60,6 +60,51 @@ void HEkkDualRow::clear() {
   workCount = 0;
 }
 
+#include <cmath>
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(HIGHSINT64) && \
+    !defined(__FAST_MATH__) && !defined(__FMA__)
+#include <immintrin.h>
+#define EARLYMIP_PACK_AVX2
+#endif
+static void packOld(HighsInt n, const HighsInt* ids, const double* x,
+                    HighsInt offset, HighsInt* out, double* values) {
+  for (HighsInt i = 0; i < n; ++i) {
+    const HighsInt index = ids[i];
+    const double value = x[index];
+    out[i] = index + offset;
+    values[i] = value;
+  }
+}
+
+#ifdef EARLYMIP_PACK_AVX2
+__attribute__((target("avx2")))
+static void packAvx2(HighsInt n, const HighsInt* ids, const double* x,
+                     HighsInt offset, HighsInt* out, double* values) {
+  const __m256i base = _mm256_set1_epi32(offset);
+  HighsInt i = 0;
+  for (; i <= n - 8; i += 8) {
+    const __m256i idx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ids+i));
+    const __m256d lo = _mm256_i32gather_pd(x, _mm256_castsi256_si128(idx), 8);
+    const __m256d hi = _mm256_i32gather_pd(x, _mm256_extracti128_si256(idx,1), 8);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out+i), _mm256_add_epi32(idx,base));
+    _mm256_storeu_pd(values+i,lo);
+    _mm256_storeu_pd(values+i+4,hi);
+  }
+  packOld(n-i, ids+i, x, offset, out+i, values+i);
+}
+#endif
+
+static void packFast(HighsInt n, const HighsInt* ids, const double* x,
+                     HighsInt offset, HighsInt* out, double* values) {
+#ifdef EARLYMIP_PACK_AVX2
+  if (n >= 8 && __builtin_cpu_supports("avx2"))
+    return packAvx2(n, ids, x, offset, out, values);
+#endif
+  packOld(n, ids, x, offset, out, values);
+}
+
+
 void HEkkDualRow::chooseMakepack(const HVector* row, const HighsInt offset) {
   /**
    * Pack the indices and values for the row
@@ -69,13 +114,122 @@ void HEkkDualRow::chooseMakepack(const HVector* row, const HighsInt offset) {
   const HighsInt rowCount = row->count;
   const HighsInt* rowIndex = row->index.data();
   const double* rowArray = row->array.data();
-  for (HighsInt i = 0; i < rowCount; i++) {
-    const HighsInt index = rowIndex[i];
-    const double value = rowArray[index];
-    packIndex[packCount] = index + offset;
-    packValue[packCount++] = value;
-  }
+  if (rowCount <= 0) return;
+  packFast(rowCount, rowIndex, rowArray, offset,
+             packIndex.data() + packCount, packValue.data() + packCount);
+  packCount += rowCount;
 }
+
+#ifdef EARLYMIP_PACK_AVX2
+// Four candidates at a time. Keep both 32-bit words of each double
+// together. Only the accepted prefix of workData is used by CHUZC.
+__attribute__((target("avx2,popcnt")))
+static HighsInt filterPossibleAvx2(
+    HighsInt n, const HighsInt* ids, const double* values, const int8_t* move,
+    HighsInt move_out, double threshold, std::pair<HighsInt, double>* dst) {
+  static const unsigned char order[16][8] = {
+      {0, 1, 0, 1, 0, 1, 0, 1},
+      {0, 1, 0, 1, 0, 1, 0, 1},
+      {2, 3, 0, 1, 0, 1, 0, 1},
+      {0, 1, 2, 3, 0, 1, 0, 1},
+      {4, 5, 0, 1, 0, 1, 0, 1},
+      {0, 1, 4, 5, 0, 1, 0, 1},
+      {2, 3, 4, 5, 0, 1, 0, 1},
+      {0, 1, 2, 3, 4, 5, 0, 1},
+      {6, 7, 0, 1, 0, 1, 0, 1},
+      {0, 1, 6, 7, 0, 1, 0, 1},
+      {2, 3, 6, 7, 0, 1, 0, 1},
+      {0, 1, 2, 3, 6, 7, 0, 1},
+      {4, 5, 6, 7, 0, 1, 0, 1},
+      {0, 1, 4, 5, 6, 7, 0, 1},
+      {2, 3, 4, 5, 6, 7, 0, 1},
+      {0, 1, 2, 3, 4, 5, 6, 7}};
+  const __m256d direction = _mm256_set1_pd(move_out);
+  const __m256d limit = _mm256_set1_pd(threshold);
+  HighsInt count = 0;
+  for (HighsInt i = 0; i < n; i += 4) {
+    const __m128i side = _mm_setr_epi32(move[ids[i]], move[ids[i+1]],
+                                        move[ids[i+2]], move[ids[i+3]]);
+    const __m256d signed_value = _mm256_mul_pd(_mm256_loadu_pd(values+i), direction);
+    const __m256d alpha = _mm256_mul_pd(signed_value, _mm256_cvtepi32_pd(side));
+    const int mask = _mm256_movemask_pd(_mm256_cmp_pd(alpha, limit, _CMP_GT_OQ));
+    const __m128i lanes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(order[mask]));
+    const __m256i perm = _mm256_cvtepu8_epi32(lanes);
+    const __m128i id = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ids+i));
+    const __m256i col = _mm256_permutevar8x32_epi32(_mm256_cvtepi32_epi64(id), perm);
+    const __m256i val = _mm256_permutevar8x32_epi32(_mm256_castpd_si256(alpha), perm);
+    // count <= i and i+4 <= n, so all four slots are in bounds.
+    alignas(32) long long columns[4];
+    alignas(32) double a[4];
+    _mm256_store_si256(reinterpret_cast<__m256i*>(columns), col);
+    _mm256_store_pd(a, _mm256_castsi256_pd(val));
+    for (int k = 0; k < 4; ++k)
+      dst[count+k] = std::make_pair(HighsInt(columns[k]), a[k]);
+    count += __builtin_popcount(unsigned(mask));
+  }
+  return count;
+}
+
+#include <cstddef>
+#include <type_traits>
+namespace {
+using Candidate264 = std::pair<HighsInt, double>;
+// The packed stores below require the x86-64 ABI: 32-bit column at byte
+// zero, four bytes of padding, then the double at byte eight.
+constexpr bool packedLayout264 =
+    std::is_standard_layout<Candidate264>::value &&
+    sizeof(Candidate264) == 16 && sizeof(HighsInt) == 4 &&
+    sizeof(double) == 8 && offsetof(Candidate264, first) == 0 &&
+    offsetof(Candidate264, second) == 8;
+
+// Unpack-low writes lanes 0 and 2, unpack-high writes 1 and 3.
+// Arrange the stable prefix in this order before interleaving the fields.
+__attribute__((target("avx2,popcnt")))
+static HighsInt filterPossibleAvx2Pairs264(
+    HighsInt n, const HighsInt* ids, const double* values, const int8_t* move,
+    HighsInt move_out, double threshold, std::pair<HighsInt, double>* dst) {
+  static const unsigned char order[16][8] = {
+      {0, 1, 0, 1, 0, 1, 0, 1},
+      {0, 1, 0, 1, 0, 1, 0, 1},
+      {2, 3, 0, 1, 0, 1, 0, 1},
+      {0, 1, 0, 1, 2, 3, 0, 1},
+      {4, 5, 0, 1, 0, 1, 0, 1},
+      {0, 1, 0, 1, 4, 5, 0, 1},
+      {2, 3, 0, 1, 4, 5, 0, 1},
+      {0, 1, 4, 5, 2, 3, 0, 1},
+      {6, 7, 0, 1, 0, 1, 0, 1},
+      {0, 1, 0, 1, 6, 7, 0, 1},
+      {2, 3, 0, 1, 6, 7, 0, 1},
+      {0, 1, 6, 7, 2, 3, 0, 1},
+      {4, 5, 0, 1, 6, 7, 0, 1},
+      {0, 1, 6, 7, 4, 5, 0, 1},
+      {2, 3, 6, 7, 4, 5, 0, 1},
+      {0, 1, 4, 5, 2, 3, 6, 7}};
+  const __m256d direction = _mm256_set1_pd(move_out);
+  const __m256d limit = _mm256_set1_pd(threshold);
+  HighsInt count = 0;
+  for (HighsInt i = 0; i < n; i += 4) {
+    const __m128i side = _mm_setr_epi32(move[ids[i]], move[ids[i+1]],
+                                        move[ids[i+2]], move[ids[i+3]]);
+    const __m256d signed_value = _mm256_mul_pd(_mm256_loadu_pd(values+i), direction);
+    const __m256d alpha = _mm256_mul_pd(signed_value, _mm256_cvtepi32_pd(side));
+    const int mask = _mm256_movemask_pd(_mm256_cmp_pd(alpha, limit, _CMP_GT_OQ));
+    const __m128i lanes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(order[mask]));
+    const __m256i perm = _mm256_cvtepu8_epi32(lanes);
+    const __m128i id = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ids+i));
+    const __m256i col = _mm256_permutevar8x32_epi32(_mm256_cvtepi32_epi64(id), perm);
+    const __m256i val = _mm256_permutevar8x32_epi32(_mm256_castpd_si256(alpha), perm);
+    // count <= i and i+4 <= n, so all four slots are in bounds.
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst+count),
+                        _mm256_unpacklo_epi64(col, val));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst+count+2),
+                        _mm256_unpackhi_epi64(col, val));
+    count += __builtin_popcount(unsigned(mask));
+  }
+  return count;
+}
+}  // namespace
+#endif
 
 void HEkkDualRow::choosePossible() {
   /**
@@ -87,19 +241,38 @@ void HEkkDualRow::choosePossible() {
                                                             : 1e-6;
   const double Td = ekk_instance_.options_->dual_feasibility_tolerance;
   const HighsInt move_out = workDelta < 0 ? -1 : 1;
-  workTheta = kHighsInf;
-  workCount = 0;
-
-  for (HighsInt i = 0; i < packCount; i++) {
-    const HighsInt iCol = packIndex[i];
-    const HighsInt move = workMove[iCol];
-    const double alpha = packValue[i] * move_out * move;
-    if (alpha > Ta) {
-      workData[workCount++] = make_pair(iCol, alpha);
-      const double relax = workDual[iCol] * move + Td;
-      if (workTheta * alpha > relax) workTheta = relax / alpha;
-    }
+  // Stable compaction. The next slot is at most i, and workData has
+  // room for all packed entries. Only the accepted prefix is consumed.
+  HighsInt accepted = 0;
+  HighsInt first = 0;
+#ifdef EARLYMIP_PACK_AVX2
+  if (packCount >= 32 && __builtin_cpu_supports("avx2") &&
+      __builtin_cpu_supports("popcnt")) {
+    first = packCount - packCount % 4;
+    if (packedLayout264)
+      accepted = filterPossibleAvx2Pairs264(first, packIndex.data(), packValue.data(),
+                                           workMove, move_out, Ta, workData.data());
+    else
+      accepted = filterPossibleAvx2(first, packIndex.data(), packValue.data(),
+                                    workMove, move_out, Ta, workData.data());
   }
+#endif
+  for (HighsInt i = first; i < packCount; i++) {
+    const HighsInt iCol = packIndex[i];
+    const double alpha = packValue[i] * move_out * workMove[iCol];
+    workData[accepted] = make_pair(iCol, alpha);
+    accepted += alpha > Ta;
+  }
+  // Keep the original order and arithmetic of the relaxed ratio test.
+  double theta = kHighsInf;
+  for (HighsInt i = 0; i < accepted; i++) {
+    const HighsInt iCol = workData[i].first;
+    const double alpha = workData[i].second;
+    const double relax = workDual[iCol] * workMove[iCol] + Td;
+    if (theta * alpha > relax) theta = relax / alpha;
+  }
+  workCount = accepted;
+  workTheta = theta;
 }
 
 void HEkkDualRow::chooseJoinpack(const HEkkDualRow* otherRow) {
@@ -549,15 +722,15 @@ void HEkkDualRow::updateDual(double theta) {
   analysis->simplexTimerStart(UpdateDualClock);
   double* workDual = ekk_instance_.info_.workDual_.data();
   double dual_objective_value_change = 0;
+  const double scale = ekk_instance_.cost_scale_;
   for (HighsInt i = 0; i < packCount; i++) {
-    workDual[packIndex[i]] -= theta * packValue[i];
-    // Identify the change to the dual objective
-    HighsInt iCol = packIndex[i];
+    const HighsInt iCol = packIndex[i];
     const double delta_dual = theta * packValue[i];
+    workDual[iCol] -= delta_dual;
     const double local_value = ekk_instance_.info_.workValue_[iCol];
     double local_dual_objective_change =
         ekk_instance_.basis_.nonbasicFlag_[iCol] * (-local_value * delta_dual);
-    local_dual_objective_change *= ekk_instance_.cost_scale_;
+    local_dual_objective_change *= scale;
     dual_objective_value_change += local_dual_objective_change;
   }
   ekk_instance_.info_.updated_dual_objective_value +=

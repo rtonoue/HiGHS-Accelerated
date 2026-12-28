@@ -15,8 +15,72 @@
 #include "mip/HighsDomain.h"
 #include "mip/HighsLpRelaxation.h"
 #include "mip/HighsMipSolverData.h"
+#include "stop572.h"
 #include "util/HighsCDouble.h"
 #include "util/HighsHash.h"
+
+#include <algorithm>
+#include <memory>
+#include <new>
+
+// Rank unique column indices without changing the original order on fallback.
+static bool scatterCut189(
+    const std::vector<std::pair<HighsInt, double>>& input, HighsInt numCol,
+    HighsInt* indices, double* values) {
+  if (input.size() < 64 || numCol <= 0) return false;
+
+  struct Word {
+    uint64_t mask;
+    size_t base;
+  };
+  const uint64_t count = (uint64_t(numCol) - 1) / 64 + 1;
+  // Bound scratch space by the size of the next cut-hash temporary.
+  if (count > input.size() / (sizeof(Word) / sizeof(uint32_t))) return false;
+  const size_t n = static_cast<size_t>(count);
+  Word local[16];
+  std::unique_ptr<Word[]> heap;
+  Word* words = local;
+  if (n > sizeof(local) / sizeof(local[0])) {
+    heap.reset(new (std::nothrow) Word[n]);
+    if (!heap) return false;
+    words = heap.get();
+  }
+  std::fill_n(words, n, Word{0, 0});
+
+  for (const auto& term : input) {
+    const uint64_t col = static_cast<uint64_t>(term.first);
+    if (col >= uint64_t(numCol)) return false;
+    const uint64_t bit = uint64_t{1} << (col & 63);
+    uint64_t& mask = words[col >> 6].mask;
+    if (mask & bit) return false;  // Preserve pdqsort's tie order.
+    mask |= bit;
+  }
+
+  // The baseline build disables POPCNT. Avoid an out-of-line library call
+  // for each coefficient by counting the set bits in parallel within a word.
+  auto countBits = [](uint64_t x) -> size_t {
+    x -= (x >> 1) & 0x5555555555555555ULL;
+    x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);
+    x = (x + (x >> 4)) & 0x0f0f0f0f0f0f0f0fULL;
+    return static_cast<size_t>((x * 0x0101010101010101ULL) >> 56);
+  };
+  size_t base = 0;
+  for (size_t i = 0; i < n; ++i) {
+    words[i].base = base;
+    base += countBits(words[i].mask);
+  }
+
+  // Exactly one term occupies each rank from 0 through input.size() - 1.
+  for (const auto& term : input) {
+    const uint64_t col = static_cast<uint64_t>(term.first);
+    const Word& word = words[col >> 6];
+    const uint64_t below = (uint64_t{1} << (col & 63)) - 1;
+    const size_t rank = word.base + countBits(word.mask & below);
+    indices[rank] = term.first;
+    values[rank] = term.second;
+  }
+  return true;
+}
 
 static uint64_t compute_cut_hash(const HighsInt* Rindex, const double* Rvalue,
                                  double maxabscoef, const HighsInt Rlen) {
@@ -245,6 +309,15 @@ void HighsCutPool::separate(const std::vector<double>& sol,
     --agelim;
   }
 
+  // Accumulate four independent rows in parallel on this thread. Addition
+  // order within a row is unchanged. Deleting a cut only invalidates its
+  // own slot; no other row, RHS or LP value changes during this scan.
+  // Keep scoring, age updates and expiry in the original slot order.
+#ifndef NDEBUG
+  HighsInt slots[4];
+#endif
+  HighsInt starts[4], ends[4], next = 0, batch = 0;
+  double sums[4];
   for (HighsInt i = 0; i < nrows; ++i) {
     // cuts with an age of -1 are already in the LP and are therefore skipped
     // Warning: Parallel case tries to add cuts already in current LP.
@@ -255,14 +328,36 @@ void HighsCutPool::separate(const std::vector<double>& sol,
     HighsInt start = matrix_.getRowStart(i);
     HighsInt end = matrix_.getRowEnd(i);
 
-    double viol(-rhs_[i]);
-
-    for (HighsInt j = start; j != end; ++j) {
-      HighsInt col = ARindex[j];
-      double solval = sol[col];
-
-      viol += ARvalue[j] * solval;
+    if (next == batch) {
+      next = batch = 0;
+      HighsInt len = end - start;
+      for (HighsInt r = i; r < nrows && batch < 4; ++r) {
+        if (ages_[r] < 0) continue;
+#ifndef NDEBUG
+        slots[batch] = r;
+#endif
+        starts[batch] = matrix_.getRowStart(r);
+        ends[batch] = matrix_.getRowEnd(r);
+        len = std::min(len, ends[batch] - starts[batch]);
+        sums[batch++] = -rhs_[r];
+      }
+      // Interleave the shared prefix and finish each tail separately.
+      if (batch == 4) {
+        for (HighsInt t = 0; t < len; ++t) {
+          for (int b = 0; b < 4; ++b) {
+            const HighsInt j = starts[b] + t;
+            sums[b] += ARvalue[j] * sol[ARindex[j]];
+          }
+        }
+      } else {
+        len = 0;
+      }
+      for (HighsInt b = 0; b < batch; ++b)
+        for (HighsInt j = starts[b] + len; j != ends[b]; ++j)
+          sums[b] += ARvalue[j] * sol[ARindex[j]];
     }
+    assert(slots[next] == i);
+    const double viol = sums[next++];
 
     // if the cut is not violated more than feasibility tolerance
     // we skip it and increase its age, otherwise we reset its age
@@ -277,8 +372,9 @@ void HighsCutPool::separate(const std::vector<double>& sol,
       if (thread_safe) continue;
       ++ages_[i];
       if (ages_[i] >= agelim) {
-        uint64_t h = compute_cut_hash(&ARindex[start], &ARvalue[start],
-                                      maxabscoef_[i], end - start);
+        const uint64_t h = cutHash_[i];
+        assert(h == compute_cut_hash(ARindex + start, ARvalue + start,
+                                     maxabscoef_[i], end - start));
 
         for (HighsDomain::CutpoolPropagation* propagationdomain :
              propagationDomains)
@@ -518,13 +614,16 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
     sortBuffer[i].first = Rindex[i];
     sortBuffer[i].second = Rvalue[i];
   }
-  pdqsort_branchless(
-      sortBuffer.begin(), sortBuffer.end(),
-      [](const std::pair<HighsInt, double>& a,
-         const std::pair<HighsInt, double>& b) { return a.first < b.first; });
-  for (HighsInt i = 0; i != Rlen; ++i) {
-    Rindex[i] = sortBuffer[i].first;
-    Rvalue[i] = sortBuffer[i].second;
+  if (Rlen < 64 ||
+      !scatterCut189(sortBuffer, mipsolver.numCol(), Rindex, Rvalue)) {
+    pdqsort_branchless(
+        sortBuffer.begin(), sortBuffer.end(),
+        [](const std::pair<HighsInt, double>& a,
+           const std::pair<HighsInt, double>& b) { return a.first < b.first; });
+    for (HighsInt i = 0; i != Rlen; ++i) {
+      Rindex[i] = sortBuffer[i].first;
+      Rvalue[i] = sortBuffer[i].second;
+    }
   }
   uint64_t h = compute_cut_hash(Rindex, Rvalue, maxabscoef, Rlen);
   double normalization = 1.0 / double(sqrt(norm));
@@ -553,20 +652,23 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
       // for conflicts we allow an increased average propagation density
       if (newAvgPropNzs > std::max(alpha * avgModelNzs, minDensityLim)) {
         propagate = false;
-      } else {
-        ++numPropRows;
-        numPropNzs = newPropNzs;
       }
     } else {
       // for cuts we do not want to accept any dense cuts and don't use the
       // average but its actual length
       if (Rlen >= std::max(alpha * avgModelNzs, minDensityLim)) {
         propagate = false;
-      } else {
-        ++numPropRows;
-        numPropNzs = newPropNzs;
       }
     }
+  }
+
+  // addRow can decline a growth before touching the matrix. Use the
+  // duplicate-cut return convention and leave all bookkeeping untouched.
+  HighsInt rowindex = matrix_.addRow(Rindex, Rvalue, Rlen, propagate);
+  if (rowindex < 0) return -1;
+  if (propagate) {
+    ++numPropRows;
+    numPropNzs += Rlen;
   }
 
   // if we have more than twice the number of nonzeros of the model in use for
@@ -594,8 +696,6 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
     propRows.erase(it.base(), propRows.end());
   }
 
-  // if no such cut exists we append the new cut
-  HighsInt rowindex = matrix_.addRow(Rindex, Rvalue, Rlen, propagate);
   hashToCutMap.emplace(h, rowindex);
 
   if (rowindex == int(rhs_.size())) {
@@ -606,6 +706,7 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
     hasSynced_.resize(rowindex + 1);
     rownormalization_.resize(rowindex + 1);
     maxabscoef_.resize(rowindex + 1);
+    cutHash_.resize(rowindex + 1);
     rowintegral.resize(rowindex + 1);
   }
 
@@ -622,6 +723,51 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
 
   rownormalization_[rowindex] = normalization;
   maxabscoef_[rowindex] = maxabscoef;
+  // Also overwrite the key when the matrix recycles a deleted slot.
+  cutHash_[rowindex] = h;
+
+  // Check just the current row, without updating pool selection history.
+  if (auto* epoch572=tableau572::current()) {
+    if (epoch572->pool==this && epoch572->inserted(rowindex,propagate,isConflict)) {
+      epoch572->passed=[&]() {
+        const auto& solution=epoch572->lp->getLpSolver().getSolution();
+        if (!solution.value_valid) return false;
+        const auto& sol=solution.col_value;
+        const HighsDomain& domain=epoch572->domain();
+        const double feastol=mipsolver.mipdata_->feastol;
+        const HighsInt start=matrix_.getRowStart(rowindex);
+        const HighsInt end=matrix_.getRowEnd(rowindex);
+        const HighsInt* ARindex=matrix_.getARindex();
+        const double* ARvalue=matrix_.getARvalue();
+        double viol=-rhs_[rowindex];
+        for (HighsInt j=start; j!=end; ++j)
+          viol+=ARvalue[j]*sol[ARindex[j]];
+        if (!(viol>feastol)) return false;
+        HighsCDouble rownorm = 0.0;
+        HighsInt numActiveNzs = 0;
+        for (HighsInt j = start; j != end; ++j) {
+          HighsInt col = ARindex[j];
+          double solval = sol[col];
+          if (ARvalue[j] > 0) {
+            if (solval > domain.col_lower_[col] + feastol) {
+              rownorm += ARvalue[j] * ARvalue[j];
+              numActiveNzs += 1;
+            }
+          } else {
+            if (solval < domain.col_upper_[col] - feastol) {
+              rownorm += ARvalue[j] * ARvalue[j];
+              numActiveNzs += 1;
+            }
+          }
+        }
+
+        if (!numActiveNzs || !(double(rownorm)>0.0)) return false;
+        double score = viol / (numActiveNzs * sqrt(double(rownorm)));
+        const double threshold=minScoreFactor*std::max(score,bestObservedScore);
+        return std::isfinite(score) && score>=threshold;
+      }();
+    }
+  }
 
   // printf("density: %.2f%%\n", 100.0 * Rlen / (double)matrix_.numCols());
   for (HighsDomain::CutpoolPropagation* propagationdomain : propagationDomains)

@@ -94,12 +94,12 @@ class HighsTaskExecutor {
 
       HighsTask* currentTask = ptr->workerBunk->waitForNewTask(localDeque);
       while (currentTask != nullptr) {
-        localDeque->runStolenTask(currentTask);
+        const bool park = localDeque->runStolenTask(currentTask, true);
 
         currentTask = ptr->random_steal_loop(localDeque);
         if (currentTask != nullptr) continue;
 
-        currentTask = ptr->workerBunk->waitForNewTask(localDeque);
+        currentTask = ptr->workerBunk->waitForNewTask(localDeque, park);
       }
     }
 

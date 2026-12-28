@@ -8,12 +8,50 @@
 #include "util/HighsLinearSumBounds.h"
 
 #include <algorithm>
+#include <cstring>
 
 void HighsLinearSumBounds::add(HighsInt sum, HighsInt var, double coefficient) {
-  handleVarUpper(sum, coefficient, varUpper[var], HighsInt{1});
-  handleVarLower(sum, coefficient, varLower[var], HighsInt{1});
-  handleImplVarUpper(sum, coefficient, getImplVarUpper(sum, var), HighsInt{1});
-  handleImplVarLower(sum, coefficient, getImplVarLower(sum, var), HighsInt{1});
+  const double upper = varUpper[var];
+  const double lower = varLower[var];
+  const double implUpper = getImplVarUpper(sum, var);
+  const double implLower = getImplVarLower(sum, var);
+  // The getters account for bounds inferred from this sum. Keep signed zeros
+  // distinct. If either effective bound differs, use the four usual updates.
+  if (std::memcmp(&upper, &implUpper, sizeof(double)) ||
+      std::memcmp(&lower, &implLower, sizeof(double))) {
+    handleVarUpper(sum, coefficient, upper, HighsInt{1});
+    handleVarLower(sum, coefficient, lower, HighsInt{1});
+    handleImplVarUpper(sum, coefficient, implUpper, HighsInt{1});
+    handleImplVarLower(sum, coefficient, implLower, HighsInt{1});
+    return;
+  }
+
+  // Share only the compensated products. Original and implied sums may
+  // already differ, so accumulate each term separately in the usual order.
+  const bool positive = coefficient > 0;
+  const bool finiteUpper = std::abs(upper) != kHighsInf;
+  const bool finiteLower = std::abs(lower) != kHighsInf;
+  HighsCDouble upperTerm, lowerTerm;
+  if (finiteUpper) {
+    upperTerm = HighsInt{1} * static_cast<HighsCDouble>(upper) * coefficient;
+    (positive ? sumUpperOrig : sumLowerOrig)[sum] += upperTerm;
+  } else {
+    ++(positive ? numInfSumUpperOrig : numInfSumLowerOrig)[sum];
+  }
+  if (finiteLower) {
+    lowerTerm = HighsInt{1} * static_cast<HighsCDouble>(lower) * coefficient;
+    (positive ? sumLowerOrig : sumUpperOrig)[sum] += lowerTerm;
+  } else {
+    ++(positive ? numInfSumLowerOrig : numInfSumUpperOrig)[sum];
+  }
+  if (finiteUpper)
+    (positive ? sumUpper : sumLower)[sum] += upperTerm;
+  else
+    ++(positive ? numInfSumUpper : numInfSumLower)[sum];
+  if (finiteLower)
+    (positive ? sumLower : sumUpper)[sum] += lowerTerm;
+  else
+    ++(positive ? numInfSumLower : numInfSumUpper)[sum];
 }
 
 void HighsLinearSumBounds::remove(HighsInt sum, HighsInt var,

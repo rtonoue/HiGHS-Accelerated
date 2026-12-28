@@ -5,11 +5,49 @@
 /*    Available as open-source under the MIT License                     */
 /*                                                                       */
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+#include <limits>
+
 #include "../extern/pdqsort/pdqsort.h"
 #include "presolve/HPresolve.h"
 #include "presolve/HPresolveUtils.h"
 
 namespace presolve {
+
+static void reorderStrengtheningIndices(
+    std::vector<HighsInt>& indices, const std::vector<HighsCDouble>& reducedcost,
+    size_t dirty) {
+  auto precedes = [&](HighsInt i1, HighsInt i2) {
+    return std::make_pair(reducedcost[i1], i1) >
+           std::make_pair(reducedcost[i2], i2);
+  };
+
+  // A dirty prefix and one new slack are outside the sorted range. Limit
+  // insertions to floor(log2(n)), even if most keys were removed.
+  if (dirty >= std::numeric_limits<size_t>::digits - 1 ||
+      (size_t{2} << dirty) > indices.size()) {
+    pdqsort(indices.begin(), indices.end(), precedes);
+    return;
+  }
+
+  auto first = indices.begin();
+  auto slack = indices.end() - 1;
+  auto sorted = first + dirty;
+  while (sorted != first) {
+    const HighsInt id = *(sorted - 1);
+    if (sorted != slack && precedes(*sorted, id)) {
+      auto pos = std::lower_bound(sorted, slack, id, precedes);
+      std::move(sorted, pos, sorted - 1);
+      *(pos - 1) = id;
+    }
+    --sorted;
+  }
+  const HighsInt id = *slack;
+  auto pos = std::lower_bound(first, slack, id, precedes);
+  if (pos != slack) {
+    std::move_backward(pos, slack, indices.end());
+    *pos = id;
+  }
+}
 
 HPresolve::Result HPresolve::strengthenInequalities(
     HighsPostsolveStack& postsolve_stack, HighsInt& num_strengthened) {
@@ -146,16 +184,14 @@ HPresolve::Result HPresolve::strengthenInequalities(
     const double smallVal =
         std::max(100 * primal_feastol,
                  primal_feastol * static_cast<double>(maxviolation));
+    size_t dirty = indices.size();
     while (true) {
       if (maxviolation - continuouscontribution - smallcontribution <=
               smallVal ||
           indices.empty())
         break;
 
-      pdqsort(indices.begin(), indices.end(), [&](HighsInt i1, HighsInt i2) {
-        return std::make_pair(reducedcost[i1], i1) >
-               std::make_pair(reducedcost[i2], i2);
-      });
+      reorderStrengtheningIndices(indices, reducedcost, dirty);
 
       HighsCDouble lambda =
           maxviolation - continuouscontribution - smallcontribution;
@@ -168,9 +204,12 @@ HPresolve::Result HPresolve::strengthenInequalities(
         HighsCDouble delta = upper[index] * reducedcost[index];
 
         if (upper[index] <= 1000.0 && reducedcost[index] > smallVal &&
-            lambda - delta <= smallVal)
+            lambda - delta <= smallVal) {
+          // Only the prefix up to the first hit in the reverse scan can
+          // change. Erasing indices preserves the order of the suffix.
+          if (cover.empty()) dirty = i;
           cover.push_back(index);
-        else
+        } else
           lambda -= delta;
       }
 

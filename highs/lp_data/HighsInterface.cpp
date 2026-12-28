@@ -967,12 +967,8 @@ HighsStatus Highs::changeColBoundsInterface(
   // Take a copy of the cost that can be normalised
   std::vector<double> local_colLower{col_lower, col_lower + num_col_bounds};
   std::vector<double> local_colUpper{col_upper, col_upper + num_col_bounds};
-  // If changing the bounds for a set of columns, ensure that the
-  // set and data are in ascending order
-  if (index_collection.is_set_)
-    sortSetData(index_collection.set_num_entries_, index_collection.set_,
-                col_lower, col_upper, nullptr, local_colLower.data(),
-                local_colUpper.data(), nullptr);
+  // changeColsBounds sorts the set and both bounds together. create() then
+  // rejects duplicate or unordered indices before calling this method.
   HighsStatus return_status = HighsStatus::kOk;
   return_status = interpretCallStatus(
       options_.log_options,

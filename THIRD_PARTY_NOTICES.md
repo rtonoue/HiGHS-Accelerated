@@ -5,6 +5,22 @@ The majority of the HiGHS source code is available under the [MIT license](https
 Third-party code is located in the `/extern` directory and parts of the `/highs`
 directory. The corresponding licenses and acknowledgements are listed below.
 
+## POPSO
+
+The sources in [highs/cds/src](highs/cds/src) are adapted from POPSO
+0.19.0, copyright 2026 Marcin Polkowski, distributed under the
+[Apache License, Version 2.0](highs/cds/LICENSE). See [NOTICE](highs/cds/NOTICE).
+
+The adaptation isolates the conflict search, propagation and linear feasibility
+checks, uses a private namespace, fixes experimental settings to their defaults
+and adds cancellation and work limits. Modified upstream files carry a notice.
+The [adapter](highs/cds/cds.cpp) passes candidates to HiGHS for validation.
+The POPSO code is linked into the solver even when the helper is disabled
+at runtime or HiPO is turned off.
+
+When redistributing builds with this component, include both the license and
+NOTICE linked above. Check the contents of the archive before distribution.
+
 ## amd
 
 The source code in `/extern/amd` is distributed under the [BSD-3 license](https://opensource.org/license/bsd-3-clause)

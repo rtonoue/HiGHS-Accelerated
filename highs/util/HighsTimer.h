@@ -366,13 +366,11 @@ class HighsTimer {
    * @brief Return the current wall-clock time
    */
   double getWallTime() const {
-    using namespace std::chrono;
-    const double wall_time = kNoClockCalls
-                                 ? 0
-                                 : duration_cast<duration<double> >(
-                                       wall_clock::now().time_since_epoch())
-                                       .count();
-    return wall_time;
+    // The clock state is encoded in its sign. Keep even the first tick positive.
+    if (kNoClockCalls) return initial_clock_start;
+    static const auto origin = wall_clock::now();
+    return initial_clock_start +
+           std::chrono::duration<double>(wall_clock::now() - origin).count();
   }
 
   virtual ~HighsTimer() = default;

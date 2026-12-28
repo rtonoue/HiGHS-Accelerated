@@ -1301,52 +1301,59 @@ void HighsSparseMatrix::createRowwisePartitioned(
   vector<HighsInt>& ar_index = this->index_;
   vector<double>& ar_value = this->value_;
 
-  // Use ar_p_end and ar_end to compute lengths, which are then transformed into
-  // the p_ends and ends of the inserted entries
-  std::vector<HighsInt> ar_end;
-  ar_start.resize(num_row + 1);
+  // Keep row starts fixed during insertion. Only a supplied partition
+  // needs a second set of counts and write cursors.
+  ar_start.resize(static_cast<std::size_t>(num_row) + 1);
   ar_p_end.assign(num_row, 0);
-  ar_end.assign(num_row, 0);
-  // Count the nonzeros of nonbasic and basic columns in each row
-  for (HighsInt iCol = 0; iCol < num_col; iCol++) {
-    if (all_in_partition || in_partition[iCol]) {
-      for (HighsInt iEl = a_start[iCol]; iEl < a_start[iCol + 1]; iEl++) {
-        HighsInt iRow = a_index[iEl];
-        ar_p_end[iRow]++;
-      }
-    } else {
-      for (HighsInt iEl = a_start[iCol]; iEl < a_start[iCol + 1]; iEl++) {
-        HighsInt iRow = a_index[iEl];
-        ar_end[iRow]++;
-      }
+  std::vector<HighsInt> ar_end;
+  if (!all_in_partition) ar_end.resize(num_row, 0);
+  HighsInt* const inside = ar_p_end.data();
+  HighsInt* const outside = ar_end.data();
+  const HighsInt* const starts = a_start.data();
+  const HighsInt* const rows = a_index.data();
+
+  if (all_in_partition) {
+    // Column boundaries do not affect a single histogram.
+    for (HighsInt el = 0; el < num_nz; ++el) ++inside[rows[el]];
+  } else {
+    for (HighsInt col = 0; col < num_col; ++col) {
+      HighsInt* const count = in_partition[col] ? inside : outside;
+      const HighsInt end = starts[col + 1];
+      for (HighsInt el = starts[col]; el < end; ++el) ++count[rows[el]];
     }
   }
-  // Compute the starts and turn the lengths into ends
+
+  // Turn counts into cursors while computing the prefix sum. Empty
+  // rows have identical starts, partition boundaries and ends.
+  HighsInt offset = 0;
   ar_start[0] = 0;
-  for (HighsInt iRow = 0; iRow < num_row; iRow++)
-    ar_start[iRow + 1] = ar_start[iRow] + ar_p_end[iRow] + ar_end[iRow];
-  for (HighsInt iRow = 0; iRow < num_row; iRow++) {
-    ar_end[iRow] = ar_start[iRow] + ar_p_end[iRow];
-    ar_p_end[iRow] = ar_start[iRow];
+  for (HighsInt row = 0; row < num_row; ++row) {
+    const HighsInt split = offset + inside[row];
+    inside[row] = offset;
+    offset = split;
+    if (!all_in_partition) {
+      offset += outside[row];
+      outside[row] = split;
+    }
+    ar_start[row + 1] = offset;
   }
-  // Insert the entries
+  assert(offset == num_nz);
+
+  // Preserve input order within each part. The inside cursor finishes
+  // at the partition boundary, or at the row end without a partition.
   ar_index.resize(num_nz);
   ar_value.resize(num_nz);
-  for (HighsInt iCol = 0; iCol < num_col; iCol++) {
-    if (all_in_partition || in_partition[iCol]) {
-      for (HighsInt iEl = a_start[iCol]; iEl < a_start[iCol + 1]; iEl++) {
-        HighsInt iRow = a_index[iEl];
-        HighsInt iToEl = ar_p_end[iRow]++;
-        ar_index[iToEl] = iCol;
-        ar_value[iToEl] = a_value[iEl];
-      }
-    } else {
-      for (HighsInt iEl = a_start[iCol]; iEl < a_start[iCol + 1]; iEl++) {
-        HighsInt iRow = a_index[iEl];
-        HighsInt iToEl = ar_end[iRow]++;
-        ar_index[iToEl] = iCol;
-        ar_value[iToEl] = a_value[iEl];
-      }
+  HighsInt* const columns = ar_index.data();
+  double* const values = ar_value.data();
+  const double* const coefficients = a_value.data();
+  for (HighsInt col = 0; col < num_col; ++col) {
+    HighsInt* const next =
+        (all_in_partition || in_partition[col]) ? inside : outside;
+    const HighsInt end = starts[col + 1];
+    for (HighsInt el = starts[col]; el < end; ++el) {
+      const HighsInt dest = next[rows[el]]++;
+      columns[dest] = col;
+      values[dest] = coefficients[el];
     }
   }
   this->format_ = MatrixFormat::kRowwisePartitioned;
@@ -1377,12 +1384,169 @@ bool HighsSparseMatrix::debugPartitionOk(const int8_t* in_partition) const {
   return ok;
 }
 
+#include <cmath>
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(HIGHSINT64) && \
+    !defined(__FAST_MATH__) && !defined(__FMA__)
+#include <immintrin.h>
+#define EARLYMIP_SCAN_AVX2
+#endif
+static HighsInt scanOld(HighsInt n, double* a, HighsInt* out) {
+  HighsInt count = 0;
+  for (HighsInt i = 0; i < n; ++i) {
+    if (std::fabs(a[i]) < kHighsTiny)
+      a[i] = 0;
+    else
+      out[count++] = i;
+  }
+  return count;
+}
+
+#ifdef EARLYMIP_SCAN_AVX2
+// Stable offsets for each possible set of eight retained entries.
+struct PriceOffsets {
+  signed char lane[256][8];
+  PriceOffsets() {
+    for (unsigned m = 0; m < 256; ++m) {
+      int j = 0;
+      for (int i = 0; i < 8; ++i)
+        if ((m >> i) & 1) lane[m][j++] = i;
+      while (j < 8) lane[m][j++] = -1;
+    }
+  }
+};
+__attribute__((target("avx2,popcnt")))
+static HighsInt scanAvx2(HighsInt n, double* a, HighsInt* out) {
+  static const PriceOffsets offsets;
+  const __m256d tiny = _mm256_set1_pd(kHighsTiny);
+  const __m256d sign = _mm256_set1_pd(-0.);
+  HighsInt count = 0, i = 0;
+  for (; i <= n - 8; i += 8) {
+    const __m256d x = _mm256_loadu_pd(a + i);
+    const __m256d y = _mm256_loadu_pd(a + i + 4);
+    // A failed ordered '<' keeps the original value, including NaNs.
+    const __m256d dx = _mm256_cmp_pd(_mm256_andnot_pd(sign,x),tiny,_CMP_LT_OQ);
+    const __m256d dy = _mm256_cmp_pd(_mm256_andnot_pd(sign,y),tiny,_CMP_LT_OQ);
+    _mm256_storeu_pd(a+i, _mm256_andnot_pd(dx,x));
+    _mm256_storeu_pd(a+i+4, _mm256_andnot_pd(dy,y));
+    const unsigned mask = 255 ^ (_mm256_movemask_pd(dx) |
+                                 (_mm256_movemask_pd(dy) << 4));
+    if (!mask) continue;
+    const __m128i row = _mm_loadl_epi64(
+        reinterpret_cast<const __m128i*>(offsets.lane[mask]));
+    const __m256i pos = _mm256_cvtepi8_epi32(row);
+    _mm256_maskstore_epi32(out + count,
+                           _mm256_cmpgt_epi32(pos, _mm256_set1_epi32(-1)),
+                           _mm256_add_epi32(_mm256_set1_epi32(i), pos));
+    count += __builtin_popcount(mask);
+  }
+  for (; i < n; ++i) {
+    if (std::fabs(a[i]) < kHighsTiny)
+      a[i] = 0;
+    else
+      out[count++] = i;
+  }
+  return count;
+}
+#endif
+
+#ifdef EARLYMIP_SCAN_AVX2
+static bool canScan512() {
+  return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl") &&
+         __builtin_cpu_supports("avx2") && __builtin_cpu_supports("popcnt");
+}
+#endif
+#ifdef EARLYMIP_SCAN_AVX2
+__attribute__((target("avx512f,avx512vl,avx2,popcnt")))
+static HighsInt scan512BW(HighsInt n, double* a, HighsInt* out) {
+  HighsInt count = 0, i = 0;
+  const __m512d tiny = _mm512_set1_pd(kHighsTiny);
+  const __m512i magnitude = _mm512_set1_epi64(0x7fffffffffffffffLL);
+  const __m512i lanes = _mm512_setr_epi32(
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+  for (; i <= n - 16; i += 16) {
+    const __m512d x0 = _mm512_loadu_pd(a + i);
+    const __m512d abs0 = _mm512_castsi512_pd(
+        _mm512_and_si512(_mm512_castpd_si512(x0), magnitude));
+    const __mmask8 keep0 = _mm512_cmp_pd_mask(abs0, tiny, _CMP_NLT_UQ);
+    _mm512_storeu_pd(a + i, _mm512_maskz_mov_pd(keep0, x0));
+    const __m512d x1 = _mm512_loadu_pd(a + i + 8);
+    const __m512d abs1 = _mm512_castsi512_pd(
+        _mm512_and_si512(_mm512_castpd_si512(x1), magnitude));
+    const __mmask8 keep1 = _mm512_cmp_pd_mask(abs1, tiny, _CMP_NLT_UQ);
+    _mm512_storeu_pd(a + i + 8, _mm512_maskz_mov_pd(keep1, x1));
+
+    const unsigned mask = keep0 | (unsigned(keep1) << 8);
+    const __m512i ids = _mm512_add_epi32(lanes, _mm512_set1_epi32(i));
+    const __m512i packed = _mm512_maskz_compress_epi32(mask, ids);
+    const unsigned active = __builtin_popcount(mask);
+    const __mmask16 write = (1u << active) - 1u;
+    _mm512_mask_storeu_epi32(out + count, write, packed);
+    count += active;
+  }
+  const __m256i lanes8 = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+  for (; i <= n - 8; i += 8) {
+    const __m512d x = _mm512_loadu_pd(a + i);
+    const __m512d abs = _mm512_castsi512_pd(
+        _mm512_and_si512(_mm512_castpd_si512(x), magnitude));
+    const __mmask8 keep = _mm512_cmp_pd_mask(abs, tiny, _CMP_NLT_UQ);
+    _mm512_storeu_pd(a + i, _mm512_maskz_mov_pd(keep, x));
+    const __m256i ids = _mm256_add_epi32(lanes8, _mm256_set1_epi32(i));
+    const __m256i packed = _mm256_maskz_compress_epi32(keep, ids);
+    const unsigned active = __builtin_popcount(keep);
+    const __mmask8 write = (1u << active) - 1u;
+    _mm256_mask_storeu_epi32(out + count, write, packed);
+    count += active;
+  }
+  for (; i < n; ++i) {
+    if (std::fabs(a[i]) < kHighsTiny)
+      a[i] = 0;
+    else
+      out[count++] = i;
+  }
+  return count;
+}
+#endif
+static HighsInt scanFast(HighsInt n, double* a, HighsInt* out) {
+#ifdef EARLYMIP_SCAN_AVX2
+  if (n >= 8 && canScan512()) return scan512BW(n, a, out);
+  if (n >= 8 && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("popcnt"))
+    return scanAvx2(n, a, out);
+#endif
+  return scanOld(n, a, out);
+}
+
+
 void HighsSparseMatrix::priceByColumn(const bool quad_precision,
                                       HVector& result, const HVector& column,
                                       const HighsInt debug_report) const {
   assert(this->isColwise());
   if (debug_report >= kDebugReportAll)
     printf("\nHighsSparseMatrix::priceByColumn:\n");
+  if (!quad_precision && &column != &result) {
+    // Keep the column bounds, arrays and output count local across columns.
+    const HighsInt n = this->num_col_;
+    const HighsInt* starts = this->start_.data();
+    const HighsInt* rows = this->index_.data();
+    const double* coeff = this->value_.data();
+    const double* x = column.array.data();
+    double* values = result.array.data();
+    HighsInt* indices = result.index.data();
+    HighsInt count = 0;
+    HighsInt col = 0;
+    for (; col < n; ++col) {
+      double value = 0.0;
+      HighsInt i = starts[col];
+      const HighsInt end = starts[col + 1];
+      for (; i < end; ++i) value += x[rows[i]] * coeff[i];
+      if (fabs(value) > kHighsTiny) {
+        values[col] = value;
+        indices[count++] = col;
+      }
+    }
+    result.count = count;
+    return;
+  }
   result.count = 0;
   for (HighsInt iCol = 0; iCol < this->num_col_; iCol++) {
     double value = 0;
@@ -1439,6 +1603,8 @@ void HighsSparseMatrix::priceByRowWithSwitch(
   // standard row-wise PRICE either immediately based on historical
   // density or during hyper-sparse PRICE if there is too much fill-in
   HighsInt next_index = from_index;
+  // A pre-existing prefix might already contain entries to be removed.
+  bool needs_tight = result.count != 0;
   // Possibly don't perform hyper-sparse PRICE based on historical density
   //
   // Ensure that result was set up for this number of columns, and
@@ -1476,8 +1642,14 @@ void HighsSparseMatrix::priceByRowWithSwitch(
             double value0 = result.array[iCol];
             double value1 = value0 + multiplier * this->value_[iEl];
             if (value0 == 0) result.index[result.count++] = iCol;
-            result.array[iCol] =
-                (fabs(value1) < kHighsTiny) ? kHighsZero : value1;
+            if (fabs(value1) >= kHighsTiny) {
+              result.array[iCol] = value1;
+            } else {
+              // Keep the existing sentinel and unordered-value behaviour.
+              needs_tight = true;
+              result.array[iCol] =
+                  (fabs(value1) < kHighsTiny) ? kHighsZero : value1;
+            }
           }
         }
       }
@@ -1505,15 +1677,7 @@ void HighsSparseMatrix::priceByRowWithSwitch(
     } else {
       this->priceByRowDenseResult(result.array, column, next_index);
       // Determine indices of nonzeros in result
-      result.count = 0;
-      for (HighsInt iCol = 0; iCol < this->num_col_; iCol++) {
-        double value1 = result.array[iCol];
-        if (fabs(value1) < kHighsTiny) {
-          result.array[iCol] = 0;
-        } else {
-          result.index[result.count++] = iCol;
-        }
-      }
+      result.count = scanFast(num_col_, result.array.data(), result.index.data());
     }
   } else {
     if (quad_precision) {
@@ -1532,10 +1696,49 @@ void HighsSparseMatrix::priceByRowWithSwitch(
     } else {
       // PRICE is complete maintaining nonzeros of result
       // Remove small values
-      result.tight();
+      if (needs_tight) result.tight();
     }
   }
 }
+
+#include <cstdlib>
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
+    !defined(HIGHSINT64) && !defined(EARLYMIP_DISABLE_SIMD)
+#include <immintrin.h>
+#define EARLYMIP_LOCATE_AVX2
+#endif
+
+namespace {
+#ifdef EARLYMIP_LOCATE_AVX2
+// No load past the end of the search interval, even in the final group.
+__attribute__((target("avx2,no-popcnt")))
+static HighsInt locateAvx2(const HighsInt* columns, HighsInt pos,
+                           const HighsInt end, const HighsInt wanted) {
+  const __m256i key = _mm256_set1_epi32(wanted);
+  for (; end - pos >= 8; pos += 8) {
+    const __m256i block = _mm256_loadu_si256(
+        reinterpret_cast<const __m256i*>(columns + pos));
+    const __m256i match = _mm256_cmpeq_epi32(block, key);
+    const unsigned mask = _mm256_movemask_ps(_mm256_castsi256_ps(match));
+    if (mask) return pos + __builtin_ctz(mask);
+  }
+  while (pos < end && columns[pos] != wanted) ++pos;
+  return pos;
+}
+#endif
+
+// A successful search must return the first matching storage slot. The
+// row is partitioned by basis status, not sorted by column number.
+static inline HighsInt locateInRow(const HighsInt* columns, HighsInt pos,
+                                   const HighsInt end, const HighsInt wanted) {
+#ifdef EARLYMIP_LOCATE_AVX2
+  if (end - pos >= 8 && __builtin_cpu_supports("avx2"))
+    return locateAvx2(columns, pos, end, wanted);
+#endif
+  while (pos < end && columns[pos] != wanted) ++pos;
+  return pos;
+}
+}  // namespace
 
 void HighsSparseMatrix::update(const HighsInt var_in, const HighsInt var_out,
                                const HighsSparseMatrix& matrix) {
@@ -1546,9 +1749,18 @@ void HighsSparseMatrix::update(const HighsInt var_in, const HighsInt var_out,
          iEl++) {
       HighsInt iRow = matrix.index_[iEl];
       HighsInt iFind = this->start_[iRow];
+      const HighsInt end = this->p_end_[iRow];
+      assert(iFind < end);
+      if (iFind >= end) std::abort();
+      iFind = locateInRow(this->index_.data(), iFind, end, var_in);
+      if (iFind == end) {
+        // Preserve the original search order within a noncanonical row.
+        const HighsInt rowEnd = this->start_[iRow + 1];
+        iFind = locateInRow(this->index_.data(), end, rowEnd, var_in);
+        assert(iFind < rowEnd);
+        if (iFind >= rowEnd) std::abort();
+      }
       HighsInt iSwap = --this->p_end_[iRow];
-      while (this->index_[iFind] != var_in) iFind++;
-      // todo @ Julian : this assert can fail
       assert(iFind >= 0 && iFind < int(this->index_.size()));
       assert(iSwap >= 0 && iSwap < int(this->value_.size()));
       swap(this->index_[iFind], this->index_[iSwap]);
@@ -1561,8 +1773,11 @@ void HighsSparseMatrix::update(const HighsInt var_in, const HighsInt var_out,
          iEl < matrix.start_[var_out + 1]; iEl++) {
       HighsInt iRow = matrix.index_[iEl];
       HighsInt iFind = this->p_end_[iRow];
+      const HighsInt end = this->start_[iRow + 1];
+      iFind = locateInRow(this->index_.data(), iFind, end, var_out);
+      assert(iFind < end);
+      if (iFind >= end) std::abort();
       HighsInt iSwap = this->p_end_[iRow]++;
-      while (this->index_[iFind] != var_out) iFind++;
       swap(this->index_[iFind], this->index_[iSwap]);
       swap(this->value_[iFind], this->value_[iSwap]);
     }
@@ -1587,14 +1802,20 @@ void HighsSparseMatrix::collectAj(HVector& column, const HighsInt use_col,
                                   const double multiplier) const {
   assert(this->isColwise());
   if (use_col < this->num_col_) {
-    for (HighsInt iEl = this->start_[use_col]; iEl < this->start_[use_col + 1];
-         iEl++) {
-      HighsInt iRow = this->index_[iEl];
-      double value0 = column.array[iRow];
-      double value1 = value0 + multiplier * this->value_[iEl];
-      if (value0 == 0) column.index[column.count++] = iRow;
-      column.array[iRow] = (fabs(value1) < kHighsTiny) ? kHighsZero : value1;
+    const HighsInt end = this->start_[use_col + 1];
+    const HighsInt* rows = this->index_.data();
+    const double* coeff = this->value_.data();
+    HighsInt* indices = column.index.data();
+    double* values = column.array.data();
+    HighsInt count = column.count;
+    for (HighsInt i = this->start_[use_col]; i < end; ++i) {
+      const HighsInt row = rows[i];
+      const double before = values[row];
+      const double value = before + multiplier * coeff[i];
+      if (before == 0) indices[count++] = row;
+      values[row] = (fabs(value) < kHighsTiny) ? kHighsZero : value;
     }
+    column.count = count;
   } else {
     HighsInt iRow = use_col - this->num_col_;
     double value0 = column.array[iRow];
@@ -1655,6 +1876,35 @@ void HighsSparseMatrix::priceByRowDenseResult(
   // Assumes that result is zeroed beforehand - in case continuing
   // priceByRow after switch from sparse
   assert(this->isRowwise());
+  if (debug_report < kDebugReportAll && &result != &column.array &&
+      &result != &this->value_ && from_index < column.count) {
+    const HighsInt* starts = this->start_.data();
+    const HighsInt* ends = this->format_ == MatrixFormat::kRowwisePartitioned
+                               ? this->p_end_.data() : starts + 1;
+    const HighsInt* cols = this->index_.data();
+    const double* coeff = this->value_.data();
+    double* out = result.data();
+    for (HighsInt ix = from_index; ix < column.count; ++ix) {
+      const HighsInt row = column.index[ix];
+      const double multiplier = column.array[row];
+      HighsInt i = starts[row];
+      const HighsInt end = ends[row];
+      auto add = [&](HighsInt j) {
+        const HighsInt col = cols[j];
+        const double v = out[col] + multiplier * coeff[j];
+        out[col] = fabs(v) < kHighsTiny ? kHighsZero : v;
+      };
+      // Keep the original accumulation order even with repeated columns.
+      for (; end - i >= 4; i += 4) {
+        add(i);
+        add(i + 1);
+        add(i + 2);
+        add(i + 3);
+      }
+      for (; i < end; ++i) add(i);
+    }
+    return;
+  }
   for (HighsInt ix = from_index; ix < column.count; ix++) {
     HighsInt iRow = column.index[ix];
     double multiplier = column.array[iRow];

@@ -1,3 +1,5 @@
+#include "util/HFactorConst.h"
+#include "HighsSoftMemory.h"
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 /*                                                                       */
 /*    This file is part of the HiGHS linear optimization suite           */
@@ -19,6 +21,9 @@
 #include "parallel/HighsParallel.h"
 #include "presolve/HPresolve.h"
 #include "util/HighsIntegers.h"
+
+#include "activation507.h"
+#include "cds_async.h"
 
 HighsMipSolverData::HighsMipSolverData(HighsMipSolver& mipsolver)
     : mipsolver(mipsolver),
@@ -1043,6 +1048,15 @@ void HighsMipSolverData::checkAddSolution(const bool from_cleanup_solve) {
   }
 }
 
+// Only the owning thread changes status. A worker may request a stop
+// through the shared budget, but must leave merging solutions to the owner.
+static bool stopForMemory(HighsMipSolver& solver, bool force = true) {
+  if (!highs_memory::stopping(force)) return false;
+  if (solver.modelstatus_ == HighsModelStatus::kNotset)
+    solver.modelstatus_ = HighsModelStatus::kHighsInterrupt;
+  return true;
+}
+
 void HighsMipSolverData::runSetup() {
   const HighsLp& model = *mipsolver.model_;
 
@@ -1078,6 +1092,20 @@ void HighsMipSolverData::runSetup() {
   if (mipsolver.numCol() == 0)
     addIncumbent(std::vector<double>(), 0, kSolutionSourceEmptyMip);
 
+  // Warm starts and offsets have now been applied.
+  if (highs_memory::active() && numRestarts == 0) {
+    // First transpose and the up/down locks. Do not count these fresh
+    // arrays again on restarts, where they can reuse the old capacities.
+    using namespace highs_memory;
+    const Bytes storage = addBytes(
+        multiplyBytes(mipsolver.numNonzero(), sizeof(HighsInt) + sizeof(double)),
+        addBytes(multiplyBytes(Bytes(mipsolver.numRow()) + 1, sizeof(HighsInt)),
+                 multiplyBytes(mipsolver.numCol(), 2 * sizeof(HighsInt))));
+    if (wouldStop(storage) || (!storage && stopping())) {
+      mipsolver.modelstatus_ = HighsModelStatus::kHighsInterrupt;
+      return;
+    }
+  }
   redcostfixing = HighsRedcostFixing();
   getPseudoCost() = HighsPseudocost(mipsolver);
   nodequeue.setNumCol(mipsolver.numCol());
@@ -1526,6 +1554,8 @@ double HighsMipSolverData::percentageInactiveIntegers() const {
 }
 
 void HighsMipSolverData::performRestart() {
+  cds_async::finish(mipsolver, "restart");
+  if (stopForMemory(mipsolver)) return;
   HighsBasis root_basis;
   HighsPseudocostInitialization pscostinit(
       getPseudoCost(), mipsolver.options_mip_->mip_pscost_minreliable,
@@ -1775,44 +1805,8 @@ bool HighsMipSolverData::addIncumbent(const std::vector<double>& sol,
 
     if (!is_user_solution && !mipsolver.submip)
       saveReportMipSolution(new_upper_limit);
-    if (new_upper_limit < upper_limit) {
-      ++numImprovingSols;
-      upper_limit = new_upper_limit;
-      optimality_limit =
-          computeNewUpperLimit(solobj, mipsolver.options_mip_->mip_abs_gap,
-                               mipsolver.options_mip_->mip_rel_gap);
-      nodequeue.setOptimalityLimit(optimality_limit);
-      for (HighsMipWorker& worker : workers) {
-        worker.upper_limit = upper_limit;
-        worker.optimality_limit = optimality_limit;
-      }
-      debugSolution.newIncumbentFound();
-      getDomain().propagate();
-      if (!getDomain().infeasible())
-        redcostfixing.propagateRootRedcost(mipsolver);
-
-      // Two calls to printDisplayLine added for completeness,
-      // ensuring that when the root node has an integer solution, a
-      // logging line is issued
-
-      if (getDomain().infeasible()) {
-        pruned_treeweight = 1.0;
-        nodequeue.clear();
-        if (print_display_line)
-          printDisplayLine(solution_source);  // Added for completeness
-        return true;
-      }
-      cliquetable.extractObjCliques(mipsolver);
-      if (getDomain().infeasible()) {
-        pruned_treeweight = 1.0;
-        nodequeue.clear();
-        if (print_display_line)
-          printDisplayLine(solution_source);  // Added for completeness
-        return true;
-      }
-      pruned_treeweight += nodequeue.performBounding(upper_limit);
-      printDisplayLine(solution_source);
-    }
+    if (cds_async::tighten(*this, new_upper_limit))
+      cds_async::propagate(*this, solution_source, print_display_line);
   } else if (incumbent.empty())
     // Assigning new incumbent
     incumbent = sol;
@@ -2062,6 +2056,7 @@ bool HighsMipSolverData::rootSeparationRound(
   avgrootlpiters = getLp().getAvgSolveIters();
   total_lp_iterations += tmpLpIters;
   sepa_lp_iterations += tmpLpIters;
+  if (stopForMemory(mipsolver)) return true;
 
   status = evaluateRootLp(worker);
   if (status == HighsLpRelaxation::Status::kInfeasible) return true;
@@ -2084,6 +2079,7 @@ bool HighsMipSolverData::rootSeparationRound(
 HighsLpRelaxation::Status HighsMipSolverData::evaluateRootLp(
     HighsMipWorker& worker) {
   do {
+    cds_async::beforeLp(mipsolver);
     getDomain().propagate();
 
     if (globalOrbits && !getDomain().infeasible())
@@ -2109,7 +2105,7 @@ HighsLpRelaxation::Status HighsMipSolverData::evaluateRootLp(
     if (lpBoundsChanged ||
         getLp().getLpSolver().getModelStatus() == HighsModelStatus::kNotset) {
       int64_t lpIters = -getLp().getNumLpIterations();
-      status = getLp().resolveLp(&getDomain());
+      status = cds_async::resolve(mipsolver);
       lpIters += getLp().getNumLpIterations();
       total_lp_iterations += lpIters;
       avgrootlpiters = getLp().getAvgSolveIters();
@@ -2139,6 +2135,9 @@ HighsLpRelaxation::Status HighsMipSolverData::evaluateRootLp(
         return HighsLpRelaxation::Status::kInfeasible;
       }
 
+      if (status == HighsLpRelaxation::Status::kOptimal &&
+          !getLp().getFractionalIntegers().empty())
+        cds_async::poll(mipsolver, "lp_end");
       if (status == HighsLpRelaxation::Status::kOptimal &&
           mipsolver.options_mip_->mip_heuristic_run_zi_round)
         heuristics.ziRound(worker,
@@ -2244,6 +2243,26 @@ restart:
         mipsolver.solution_objective_,
         kExternalMipSolutionQueryOriginEvaluateRootNode0);
 
+  if (highs_memory::active() && mipsolver.submip && firstrootbasis.valid &&
+      numRestarts == 0) {
+    // First child basis import can allocate HFactor before the next LP
+    // check. Bound the entry count by nnz + rows, without scanning A.
+    using namespace highs_memory;
+    const Bytes pairs = 1 + kMCExtraEntriesMultiplier +
+        2 * kLFactorExtraEntriesMultiplier + 2 * kUFactorExtraEntriesMultiplier +
+        kPFEntriesMultiplier;
+    const Bytes per = pairs * (sizeof(HighsInt) + sizeof(double)) +
+                      kMRExtraEntriesMultiplier * sizeof(HighsInt);
+    const Bytes estimate = multiplyBytes(
+        addBytes(mipsolver.numNonzero(), mipsolver.numRow()), per);
+    if (wouldStop(estimate)) {
+      mipsolver.modelstatus_ = HighsModelStatus::kHighsInterrupt;
+      return clockOff(profiling);
+    }
+  } else if (stopForMemory(mipsolver)) {
+    return clockOff(profiling);
+  }
+
   // check if only root presolve is allowed
   if (firstrootbasis.valid)
     getLp().getLpSolver().setBasis(firstrootbasis,
@@ -2272,6 +2291,7 @@ restart:
       status == HighsLpRelaxation::Status::kUnbounded)
     return clockOff(profiling);
 
+  if (stopForMemory(mipsolver)) return clockOff(profiling);
   firstlpsol = getLp().getSolution().col_value;
   firstlpsolobj = getLp().getObjective();
   rootlpsolobj = firstlpsolobj;
@@ -2756,6 +2776,10 @@ bool HighsMipSolverData::checkLimits(int64_t nodeOffset) const {
   if (terminatorActive())
     if (this->terminatorTerminated()) return true;
 
+  if (highs_memory::active() && !parallelLockActive() &&
+      stopForMemory(mipsolver, false))
+    return true;
+
   // Possible user interrupt
   if (!mipsolver.submip && !parallelLockActive() &&
       mipsolver.callback_->user_callback) {
@@ -2972,6 +2996,8 @@ void HighsMipSolverData::queryExternalSolution(
     const double original_space_objective_value,
     const ExternalMipSolutionQueryOrigin external_solution_query_origin) {
   assert(!mipsolver.submip);
+  if (external_solution_query_origin != kExternalMipSolutionQueryOriginBeforeDive)
+    cds_async::poll(mipsolver, "query");
   HighsCallback* callback = mipsolver.callback_;
   const bool use_callback =
       callback->user_callback && callback->active[kCallbackMipUserSolution];

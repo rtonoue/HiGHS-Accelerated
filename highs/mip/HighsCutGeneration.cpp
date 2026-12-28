@@ -6,6 +6,47 @@
 /*                                                                       */
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 #include "mip/HighsCutGeneration.h"
+#include <cstdint>
+#include <cstring>
+#include <limits>
+
+namespace {
+// This fast path only handles normal-to-normal binary64 exponent shifts.
+// The probe has eight distinct bytes. Both little- and big-endian targets
+// work when the integer and floating-point byte layouts agree.
+struct CutScaleRange {
+  unsigned first;
+  unsigned span;
+
+  static bool supported(int shift) {
+    if (shift < -1022 || shift > 10 || sizeof(double) != sizeof(uint64_t) ||
+        !std::numeric_limits<double>::is_iec559 ||
+        std::numeric_limits<double>::digits != 53 ||
+        std::numeric_limits<double>::max_exponent != 1024)
+      return false;
+    return bits(5023992867734651.0) == UINT64_C(0x4331d94b7e3c447b);
+  }
+
+  static uint64_t bits(const double& x) {
+    uint64_t word = 0;
+    if (sizeof(x) == sizeof(word)) std::memcpy(&word, &x, sizeof(word));
+    return word;
+  }
+
+  explicit CutScaleRange(int shift) {
+    // The caller checked the shift before either subtraction.
+    first = static_cast<unsigned>(1 - std::min(0, shift));
+    span = static_cast<unsigned>(2046 - std::max(0, shift)) - first;
+  }
+
+  bool contains(uint64_t word) const {
+    const unsigned exponent = static_cast<unsigned>((word >> 52) & 2047);
+    return exponent - first <= span;
+  }
+};
+}  // namespace
+
+
 
 #include "../extern/pdqsort/pdqsort.h"
 #include "mip/HighsDomain.h"
@@ -286,37 +327,16 @@ bool HighsCutGeneration::separateLiftedMixedIntegerCover() {
 
   HighsInt l = -1;
 
-  std::vector<HighsBool> coverflag;
-  coverflag.resize(rowlen);
-  for (HighsInt i : cover) coverflag[i] = true;
-
   auto comp = [&](HighsInt a, HighsInt b) { return vals[a] > vals[b]; };
   pdqsort_branchless(cover.begin(), cover.end(), comp);
 
-  std::vector<HighsCDouble> a;
-  std::vector<HighsCDouble> u;
+  // Only the contribution prefix is needed to score a candidate.
+  // Extend it in the original sorted order, once per requested term.
   std::vector<HighsCDouble> m;
-
-  a.resize(coversize);
-  u.resize(coversize + 1);
-  m.resize(coversize + 1);
-
-  HighsCDouble usum = 0.0;
+  m.reserve(coversize + 1);
+  m.emplace_back(0.0);
+  HighsInt computed = 0;
   HighsCDouble msum = 0.0;
-  // set up the partial sums of the upper bounds, and the contributions
-  for (HighsInt c = 0; c != coversize; ++c) {
-    HighsInt i = cover[c];
-
-    u[c] = usum;
-    m[c] = msum;
-    a[c] = vals[i];
-    double ub = upper[i];
-    usum += ub;
-    msum += ub * a[c];
-  }
-
-  u[coversize] = usum;
-  m[coversize] = msum;
 
   // determine which variable in the cover we want to create the MIR inequality
   // from which we lift we try to select a variable to have the highest chance
@@ -347,13 +367,30 @@ bool HighsCutGeneration::separateLiftedMixedIntegerCover() {
     HighsCDouble ulminusetaplusone = HighsCDouble(ub) - eta + 1.0;
     HighsCDouble cplusthreshold = ulminusetaplusone * vals[j];
 
-    HighsInt cplusend =
-        std::upper_bound(cover.begin(), cover.end(), double(cplusthreshold),
-                         [&](double cplusthreshold, HighsInt i) {
-                           return cplusthreshold > vals[i];
-                         }) -
-        cover.begin();
+    // The cover is sorted by decreasing value. Use the candidate's
+    // position to bracket the first value strictly below the threshold.
+    const double threshold = double(cplusthreshold);
+    auto less = [&](double limit, HighsInt idx) { return limit > vals[idx]; };
+    HighsInt cplusend;
+    if (threshold > vals[cover.front()]) {
+      cplusend = 0;
+    } else if (threshold > vals[j]) {
+      cplusend = std::upper_bound(cover.begin() + 1, cover.begin() + i,
+                                  threshold, less) -
+                 cover.begin();
+    } else if (i + 1 == coversize || threshold > vals[cover[i + 1]]) {
+      cplusend = i + 1;
+    } else {
+      cplusend = std::upper_bound(cover.begin() + i + 2, cover.end(),
+                                  threshold, less) -
+                 cover.begin();
+    }
 
+    while (computed < cplusend) {
+      HighsInt idx = cover[computed++];
+      msum += upper[idx] * HighsCDouble(vals[idx]);
+      m.push_back(msum);
+    }
     HighsCDouble mcplus = m[cplusend];
     if (i < cplusend) mcplus -= mju;
 
@@ -375,9 +412,22 @@ bool HighsCutGeneration::separateLiftedMixedIntegerCover() {
   HighsCDouble mlu = upperl * al;
   HighsCDouble mu = mlu - lambda;
 
-  a.resize(bestlCplusend);
+  // Mark the complete cover before trimming it for lifting.
+  std::vector<HighsBool> coverflag;
+  coverflag.resize(rowlen);
+  for (HighsInt i : cover) coverflag[i] = true;
+
+  std::vector<HighsCDouble> a(bestlCplusend);
+  std::vector<HighsCDouble> u(bestlCplusend + 1);
+  HighsCDouble usum = 0.0;
+  for (HighsInt c = 0; c < bestlCplusend; ++c) {
+    HighsInt idx = cover[c];
+    a[c] = vals[idx];
+    u[c] = usum;
+    usum += upper[idx];
+  }
+  u[bestlCplusend] = usum;
   cover.resize(bestlCplusend);
-  u.resize(bestlCplusend + 1);
   m.resize(bestlCplusend + 1);
 
   if (lpos < bestlCplusend) {
@@ -407,8 +457,20 @@ bool HighsCutGeneration::separateLiftedMixedIntegerCover() {
 
   HighsInt kmin = floor(eta - upperl - 0.5);
 
+  // For -al <= a < 0 the first interval examined has k = -1.
+  // If kmin is -1 too, all smaller inputs give the same lower value.
+  // Keep the original compensated expressions for both constants.
+  const double firstBoundary = double(-1 * al + r);
+  const double firstLift = double(-1 * (al - r));
+  const bool firstInterval = kmin <= -1 && al > 0.0 &&
+                             firstBoundary >= -double(al) &&
+                             std::isfinite(firstBoundary) &&
+                             std::isfinite(firstLift);
+
   auto phi_l = [&](double a) {
     assert(a < 0);
+    if (firstInterval && (kmin == -1 || a >= -double(al)))
+      return a >= firstBoundary ? a : firstLift;
 
     int64_t k = std::min(int64_t(a / double(al)), int64_t(-1));
 
@@ -430,8 +492,29 @@ bool HighsCutGeneration::separateLiftedMixedIntegerCover() {
 
   int64_t kmax = floor(upperl - eta + 0.5);
 
+  // Reuse the first (i,h) = (0,0) interval for every non-cover term.
+  const bool hasFirst = cplussize > 0 && upper[cover[0]] >= 0.0;
+  HighsCDouble firstLimit = 0.0;
+  double firstValue = 0.0;
+  if (hasFirst) {
+    firstLimit = (m[0] + 0 * a[0]) + a[0] - cplusthreshold;
+    firstValue = double((u[0] + 0) * ulminusetaplusone * (al - r));
+  }
+
+  // For an empty prefix m[0] is zero and al comes from a double.
+  // In this bounded range z/al is in [eps^2,1]. The compensated
+  // quotient truncates to 0 or 1. A trial at p = -1 cannot succeed
+  // when both its original thresholds are nonpositive.
+  const double eps = std::numeric_limits<double>::epsilon();
+  const bool skipNegative =
+      cplussize == 0 && std::numeric_limits<double>::is_iec559 &&
+      std::numeric_limits<double>::digits == 53 &&
+      double(al) >= eps && double(al) <= 1.0 / eps &&
+      m[0] + (-1) * al + r <= 0.0 && m[0] + 0 * al <= 0.0;
+
   auto gamma_l = [&](double z) {
     assert(z > 0);
+    if (hasFirst && z <= firstLimit) return firstValue;
     for (HighsInt i = 0; i < cplussize; ++i) {
       HighsInt upperi = static_cast<HighsInt>(upper[cover[i]]);
 
@@ -460,7 +543,9 @@ bool HighsCutGeneration::separateLiftedMixedIntegerCover() {
       }
     }
 
-    int64_t p = ((int64_t)(double)((z - m[cplussize]) / al)) - 1;
+    int64_t p = 0;
+    if (!(skipNegative && z >= eps && z <= double(al)))
+      p = ((int64_t)(double)((z - m[cplussize]) / al)) - 1;
     for (;; ++p) {
       if (z <= m[cplussize] + p * al + r) {
         assert(m[cplussize] + p * al <= z);
@@ -500,6 +585,203 @@ bool HighsCutGeneration::separateLiftedMixedIntegerCover() {
 }
 
 static double fast_floor(double x) { return (int64_t)x - (x < (int64_t)x); }
+
+// The indices are collected by a single forward pass over the cut.
+// Lane arithmetic is independent. Keep both reductions strictly sequential.
+#if !defined(EARLYMIP_DISABLE_SIMD) && !defined(_MSC_VER) && \
+    defined(__x86_64__) && defined(__GNUC__) && !defined(HIGHSINT64) && \
+    !defined(CMIR_SCALAR) && !defined(__FAST_MATH__) && !defined(__FMA__)
+#include <immintrin.h>
+#define HIGHS_CMIR_PACKED
+#endif
+namespace {
+#ifdef HIGHS_CMIR_PACKED
+__attribute__((target("avx2")))
+static HighsInt scoreCmirBlocks(const HighsInt* ids, HighsInt count,
+                               const double* vals, const double* sol,
+                               const double* upper, double feastol, double scale,
+                               double f0, double inv, double& viol,
+                               double& sqrnorm) {
+  // The caller passes two distinct local scalars, disjoint from the row.
+  double vSum = viol, nSum = sqrnorm;
+  const __m256d zero = _mm256_setzero_pd();
+  const __m256d tol = _mm256_set1_pd(feastol);
+  const __m256d tiny = _mm256_set1_pd(kHighsTiny);
+  const __m256d multiplier = _mm256_set1_pd(scale);
+  const __m256d fraction = _mm256_set1_pd(f0);
+  const __m256d factor = _mm256_set1_pd(inv);
+  HighsInt i = 0;
+  for (; i <= count - 4; i += 4) {
+    const HighsInt first = ids[i];
+    __m256d a, x, ub;
+    if (ids[i + 3] - first == 3) {
+      a = _mm256_loadu_pd(vals + first);
+      x = _mm256_loadu_pd(sol + first);
+      ub = _mm256_loadu_pd(upper + first);
+    } else {
+      const __m128i ix =
+          _mm_loadu_si128(reinterpret_cast<const __m128i*>(ids + i));
+      a = _mm256_i32gather_pd(vals, ix, 8);
+      x = _mm256_i32gather_pd(sol, ix, 8);
+      ub = _mm256_i32gather_pd(upper, ix, 8);
+    }
+    const __m256d scaled = _mm256_mul_pd(a, multiplier);
+    const __m256d down = _mm256_floor_pd(_mm256_add_pd(scaled, tiny));
+    const __m256d fj = _mm256_sub_pd(scaled, down);
+    const __m256d lift = _mm256_mul_pd(_mm256_sub_pd(fj, fraction), factor);
+    const __m256d aj = _mm256_add_pd(down, _mm256_max_pd(lift, zero));
+    const __m256d lowerSkip = _mm256_and_pd(
+        _mm256_cmp_pd(aj, zero, _CMP_GT_OQ), _mm256_cmp_pd(x, tol, _CMP_LE_OQ));
+    const __m256d upperSkip = _mm256_and_pd(
+        _mm256_cmp_pd(aj, zero, _CMP_LT_OQ),
+        _mm256_cmp_pd(x, _mm256_sub_pd(ub, tol), _CMP_GE_OQ));
+    const __m256d kept =
+        _mm256_andnot_pd(_mm256_or_pd(lowerSkip, upperSkip), aj);
+    double v[4], n[4];
+    _mm256_storeu_pd(v, _mm256_mul_pd(aj, x));
+    _mm256_storeu_pd(n, _mm256_mul_pd(kept, kept));
+    for (int lane = 0; lane < 4; ++lane) {
+      vSum += v[lane];
+      nSum += n[lane];
+    }
+  }
+  viol = vSum;
+  sqrnorm = nSum;
+  return i;
+}
+#endif
+
+static inline void scoreCmir(const HighsInt* ids, HighsInt count,
+                             const double* vals, const double* sol,
+                             const double* upper, double feastol, double scale,
+                             double f0, double inv, double& viol,
+                             double& sqrnorm) {
+  HighsInt i = 0;
+#ifdef HIGHS_CMIR_PACKED
+  if (count >= 4 && __builtin_cpu_supports("avx2") &&
+      __builtin_cpu_supports("popcnt"))
+    i = scoreCmirBlocks(ids, count, vals, sol, upper, feastol, scale, f0, inv,
+                        viol, sqrnorm);
+#endif
+  for (; i < count; ++i) {
+    const HighsInt j = ids[i];
+    const double scaled = vals[j] * scale;
+    const double down = fast_floor(scaled + kHighsTiny);
+    const double fj = scaled - down;
+    const double aj = down + std::max(0.0, (fj - f0) * inv);
+    viol += aj * sol[j];
+    if (aj > 0 && sol[j] <= feastol) continue;
+    if (aj < 0 && sol[j] >= upper[j] - feastol) continue;
+    sqrnorm += aj * aj;
+  }
+}
+}  // namespace
+
+// Only the first pass is independent across deltas. Each lane accumulates
+// one candidate in the original index order, including the initial terms.
+namespace {
+#ifdef HIGHS_CMIR_PACKED
+template <class Accept>
+__attribute__((target("avx2")))
+static void batchCmirScales(
+    const std::vector<double>& deltas, double rhs,
+    const std::vector<HighsInt>& ids, const double* vals, const double* sol,
+    const double* upper, double tol, double cont, double norm,
+    double fmin, double fmax, double maxScale, Accept& accept) {
+  double ds[4], scales[4], fractions[4], factors[4], v[4], n[4];
+  int filled = 0;
+  for (double delta : deltas) {
+    const double scale = 1.0 / delta;
+    const double scaledRhs = rhs * scale;
+    const double downRhs = fast_floor(scaledRhs);
+    const double f = scaledRhs - downRhs;
+    if (f < fmin || f > fmax) continue;
+    const double inv = 1.0 / (1.0 - f);
+    if (inv > maxScale) continue;
+    const double c = scale * inv;
+    ds[filled] = delta;
+    scales[filled] = scale;
+    fractions[filled] = f;
+    factors[filled] = inv;
+    v[filled] = c * cont - downRhs;
+    n[filled] = c * c * norm;
+    if (++filled != 4) continue;
+    const __m256d zero = _mm256_setzero_pd();
+    const __m256d tiny = _mm256_set1_pd(kHighsTiny);
+    const __m256d t = _mm256_set1_pd(tol);
+    const __m256d mul = _mm256_loadu_pd(scales);
+    const __m256d frac = _mm256_loadu_pd(fractions);
+    const __m256d factor = _mm256_loadu_pd(factors);
+    __m256d viol = _mm256_loadu_pd(v);
+    __m256d sqr = _mm256_loadu_pd(n);
+    for (HighsInt j : ids) {
+      const __m256d a = _mm256_mul_pd(_mm256_set1_pd(vals[j]), mul);
+      const __m256d down = _mm256_floor_pd(_mm256_add_pd(a, tiny));
+      const __m256d fj = _mm256_sub_pd(a, down);
+      const __m256d lift = _mm256_mul_pd(_mm256_sub_pd(fj, frac), factor);
+      const __m256d aj = _mm256_add_pd(down, _mm256_max_pd(lift, zero));
+      const __m256d x = _mm256_set1_pd(sol[j]);
+      const __m256d ub = _mm256_set1_pd(upper[j]);
+      const __m256d lowerSkip = _mm256_and_pd(
+          _mm256_cmp_pd(aj, zero, _CMP_GT_OQ), _mm256_cmp_pd(x, t, _CMP_LE_OQ));
+      const __m256d upperSkip = _mm256_and_pd(
+          _mm256_cmp_pd(aj, zero, _CMP_LT_OQ),
+          _mm256_cmp_pd(x, _mm256_sub_pd(ub, t), _CMP_GE_OQ));
+      const __m256d kept = _mm256_andnot_pd(_mm256_or_pd(lowerSkip, upperSkip), aj);
+      viol = _mm256_add_pd(viol, _mm256_mul_pd(aj, x));
+      sqr = _mm256_add_pd(sqr, _mm256_mul_pd(kept, kept));
+    }
+    _mm256_storeu_pd(v, viol);
+    _mm256_storeu_pd(n, sqr);
+    for (int k = 0; k < 4; ++k) accept(ds[k], v[k], n[k]);
+    filled = 0;
+  }
+  for (int k = 0; k < filled; ++k) {
+    scoreCmir(ids.data(), (HighsInt)ids.size(), vals, sol, upper, tol, scales[k],
+              fractions[k], factors[k], v[k], n[k]);
+    accept(ds[k], v[k], n[k]);
+  }
+}
+#endif
+
+template <bool Batch, class Accept>
+static inline void firstCmirScales(
+    const std::vector<double>& deltas, double rhs,
+    const std::vector<HighsInt>& integerinds, const double* vals,
+    const double* sol, const double* upper, double feastol,
+    double continuouscontribution, double continuoussqrnorm,
+    double f0min, double f0max, double maxCMirScale, Accept& accept) {
+#ifdef HIGHS_CMIR_PACKED
+  if (Batch && deltas.size() >= 4 && __builtin_cpu_supports("avx2") &&
+      __builtin_cpu_supports("popcnt")) {
+    batchCmirScales(deltas, rhs, integerinds, vals, sol, upper, feastol,
+                    continuouscontribution, continuoussqrnorm, f0min, f0max,
+                    maxCMirScale, accept);
+    return;
+  }
+#endif
+  // R65 fallback and diagnostic reference.
+  for (double delta : deltas) {
+    double scale = 1.0 / delta;
+    double scalrhs = double(rhs) * scale;
+    double downrhs = fast_floor(scalrhs);
+
+    double f0 = scalrhs - downrhs;
+    if (f0 < f0min || f0 > f0max) continue;
+    double oneoveroneminusf0 = 1.0 / (1.0 - f0);
+    if (oneoveroneminusf0 > maxCMirScale) continue;
+
+    double contscale = scale * oneoveroneminusf0;
+    double sqrnorm = contscale * contscale * continuoussqrnorm;
+    double viol = contscale * continuouscontribution - downrhs;
+
+    scoreCmir(integerinds.data(), (HighsInt)integerinds.size(), vals,
+              sol, upper, feastol, scale, f0,
+              oneoveroneminusf0, viol, sqrnorm);
+    accept(delta, viol, sqrnorm);
+  }
+}
+}  // namespace
 
 bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
                                                     bool onlyInitialCMIRScale) {
@@ -578,35 +860,16 @@ bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
   double bestdelta = -1;
   double bestefficacy = minEfficacy;
 
-  for (double delta : deltas) {
-    double scale = 1.0 / delta;
-    double scalrhs = double(rhs) * scale;
-    double downrhs = fast_floor(scalrhs);
-
-    double f0 = scalrhs - downrhs;
-    if (f0 < f0min || f0 > f0max) continue;
-    double oneoveroneminusf0 = 1.0 / (1.0 - f0);
-    if (oneoveroneminusf0 > maxCMirScale) continue;
-
-    double contscale = scale * oneoveroneminusf0;
-    double sqrnorm = contscale * contscale * continuoussqrnorm;
-    double viol = contscale * continuouscontribution - downrhs;
-
-    for (HighsInt j : integerinds) {
-      double scalaj = vals[j] * scale;
-      double downaj = fast_floor(scalaj + kHighsTiny);
-      double fj = scalaj - downaj;
-      double aj = downaj + std::max(0.0, (fj - f0) * oneoveroneminusf0);
-      updateViolationAndNorm(j, aj, viol, sqrnorm);
-    }
-
-    // TODO: Add some minimum violation check, e.g., 0.001 * feastol?
+  auto take = [&](double delta, double viol, double sqrnorm) {
     double efficacy = viol / sqrt(sqrnorm);
     if (efficacy > bestefficacy) {
       bestdelta = delta;
       bestefficacy = efficacy;
     }
-  }
+  };
+  firstCmirScales<true>(deltas, double(rhs), integerinds, vals, solval.data(),
+      upper.data(), feastol, continuouscontribution, continuoussqrnorm,
+      f0min, f0max, maxCMirScale, take);
 
   if (bestdelta == -1) return false;
 
@@ -626,13 +889,9 @@ bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
     double sqrnorm = contscale * contscale * continuoussqrnorm;
     double viol = contscale * continuouscontribution - downrhs;
 
-    for (HighsInt j : integerinds) {
-      double scalaj = vals[j] * scale;
-      double downaj = fast_floor(scalaj + kHighsTiny);
-      double fj = scalaj - downaj;
-      double aj = downaj + std::max(0.0, (fj - f0) * oneoveroneminusf0);
-      updateViolationAndNorm(j, aj, viol, sqrnorm);
-    }
+    scoreCmir(integerinds.data(), (HighsInt)integerinds.size(), vals,
+              solval.data(), upper.data(), feastol, scale, f0,
+              oneoveroneminusf0, viol, sqrnorm);
 
     double efficacy = viol / sqrt(sqrnorm);
     if (efficacy > bestefficacy) {
@@ -671,13 +930,9 @@ bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
     double sqrnorm = contscale * contscale * continuoussqrnorm;
     double viol = contscale * continuouscontribution - downrhs;
 
-    for (HighsInt j : integerinds) {
-      double scalaj = vals[j] * scale;
-      double downaj = fast_floor(scalaj + kHighsTiny);
-      double fj = scalaj - downaj;
-      double aj = downaj + std::max(0.0, (fj - f0) * oneoveroneminusf0);
-      updateViolationAndNorm(j, aj, viol, sqrnorm);
-    }
+    scoreCmir(integerinds.data(), (HighsInt)integerinds.size(), vals,
+              solval.data(), upper.data(), feastol, scale, f0,
+              oneoveroneminusf0, viol, sqrnorm);
 
     double efficacy = viol / sqrt(sqrnorm);
     if (efficacy > bestefficacy) {
@@ -749,6 +1004,20 @@ double HighsCutGeneration::scale(double val) {
   // Scale rhs
   rhs = ldexp(rhs, expshift);
 
+  if (CutScaleRange::supported(expshift)) {
+    const double factor = std::ldexp(1.0, expshift);
+    const CutScaleRange range(expshift);
+    for (HighsInt i = 0; i != rowlen; ++i) {
+      const uint64_t word = CutScaleRange::bits(vals[i]);
+      if (range.contains(word))
+        vals[i] *= factor;
+      else if ((word << 1) != 0)
+        vals[i] = std::ldexp(vals[i], expshift);
+      // Both signed zeros already have the required representation.
+    }
+    return factor;
+  }
+
   // Scale row
   for (HighsInt i = 0; i != rowlen; ++i)
     vals[i] = std::ldexp(vals[i], expshift);
@@ -786,8 +1055,16 @@ bool HighsCutGeneration::postprocessCut(const HighsDomain& globaldom) {
   // remove small coefficients and check whether the remaining support is
   // integral
   integralSupport = true;
+  HighsInt firstZero = rowlen, lastZero = -1;
+  auto recordZero = [&](HighsInt i) {
+    if (lastZero < 0) lastZero = i;
+    firstZero = i;
+  };
   for (HighsInt i = rowlen - 1; i >= 0; --i) {
-    if (vals[i] == 0) continue;
+    if (vals[i] == 0) {
+      recordZero(i);
+      continue;
+    }
     if (std::abs(vals[i]) <= minCoefficientValue) {
       if (vals[i] < 0) {
         double ub = globaldom.col_upper_[inds[i]];
@@ -804,6 +1081,7 @@ bool HighsCutGeneration::postprocessCut(const HighsDomain& globaldom) {
       }
 
       vals[i] = 0.0;
+      recordZero(i);
       continue;
     }
 
@@ -811,8 +1089,8 @@ bool HighsCutGeneration::postprocessCut(const HighsDomain& globaldom) {
       integralSupport = false;
   }
 
-  // remove zeros in place
-  for (HighsInt i = rowlen - 1; i >= 0; --i) {
+  // Keep the order of swaps. Outside this range every entry is nonzero.
+  for (HighsInt i = lastZero; i >= firstZero; --i) {
     if (vals[i] == 0.0) {
       --rowlen;
       inds[i] = inds[rowlen];
@@ -1393,11 +1671,8 @@ bool HighsCutGeneration::tryGenerateCut(std::vector<HighsInt>& inds_,
   if (hasUnboundedInts)
     return cmirCutGenerationHeuristic(minEfficacy, onlyInitialCMIRScale);
 
-  // 0. Save data before determining cover and applying lifting functions
+  // Lifting changes coefficients, but preserves row length and indices.
   tmpVals.assign(vals, vals + rowlen);
-  tmpInds.assign(inds, inds + rowlen);
-  tmpComplementation = complementation;
-  tmpSolval = solval;
   HighsCDouble tmpRhs = rhs;
 
   // 1. Determine a cover, cover does not need to be minimal as neither of
@@ -1449,17 +1724,18 @@ bool HighsCutGeneration::tryGenerateCut(std::vector<HighsInt>& inds_,
       // accept cut and increase minimum efficiency requirement for cmir cut
       minMirEfficacy += efficacy;
       std::swap(tmpRhs, rhs);
+      // Only a retained lifted cut can need restoration after c-MIR.
+      tmpComplementation = complementation;
+      tmpSolval = solval;
     }
   }
 
-  // restore indices and values; lifting methods do not modify complementation
-  // and, thus, complementation-related data does not have to be restored here.
-  inds = tmpInds.data();
+  // c-MIR also preserves the column order. Reuse the caller's indices.
   vals = tmpVals.data();
 
   if (cmirCutGenerationHeuristic(minMirEfficacy, onlyInitialCMIRScale)) {
     // take the cmir cut as it is better
-    inds_.swap(tmpInds);
+    inds_.resize(rowlen);
     vals_.swap(tmpVals);
     inds = inds_.data();
     vals = vals_.data();

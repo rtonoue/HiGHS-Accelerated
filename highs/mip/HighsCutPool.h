@@ -64,6 +64,8 @@ class HighsCutPool {
   std::vector<double> maxabscoef_;
   std::vector<HighsBool> rowintegral;
   std::unordered_multimap<uint64_t, HighsInt> hashToCutMap;
+  // Cache the insertion key for as long as the row occupies this slot.
+  std::vector<uint64_t> cutHash_;
   std::vector<HighsDomain::CutpoolPropagation*> propagationDomains;
   std::set<std::pair<HighsInt, HighsInt>> propRows;
 

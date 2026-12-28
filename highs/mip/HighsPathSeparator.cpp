@@ -171,6 +171,12 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
   HighsInt currentPath[maxPathLen];
   std::vector<std::pair<std::vector<HighsInt>, std::vector<double>>>
       aggregatedPath;
+  // Reuse the mixing buffers across paths in this separation round.
+  // Reserve lazily, since most rounds may not reach a mixing cut.
+  std::vector<HighsInt> inds;
+  std::vector<double> solval;
+  std::vector<double> upper;
+  std::vector<HighsBool> isIntegral;
   std::array<double, 2> scales;
   for (HighsInt i = 0; i != lp.num_row_; ++i) {
     switch (rowtype[i]) {
@@ -348,14 +354,37 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
 
         if (addedSubstitutionRows) continue;
 
-        // generate cut
+        // Both cuts start from the same cleaned aggregation. Substitutions
+        // restart the loop above. generateCut may overwrite both arrays.
+        const bool keepRow = !aggregatedPath.empty() || bestOutArcCol != -1 ||
+                             bestInArcCol != -1;
+        if (keepRow) aggregatedPath.emplace_back(baseRowInds, baseRowVals);
+
+        // In 1.16, cleaning a sum also depends on the variable bounds.
+        // Extracting cliques from the forward cut can tighten those bounds.
+        const HighsDomain& domain = mip.mipdata_->getDomain();
+        const HighsInt numChanges = domain.getNumDomainChanges();
         double rhs = 0;
         success = cutGen.generateCut(transLp, baseRowInds, baseRowVals, rhs);
 
-        lpAggregator.getCurrentAggregation(baseRowInds, baseRowVals, true);
-        if (!aggregatedPath.empty() || bestOutArcCol != -1 ||
-            bestInArcCol != -1)
-          aggregatedPath.emplace_back(baseRowInds, baseRowVals);
+        if (keepRow && domain.getNumDomainChanges() == numChanges) {
+          // Restore the row and negate both copies. Path mixing still needs
+          // the reverse row after the second generateCut changes its input.
+          auto& saved = aggregatedPath.back();
+          baseRowInds = saved.first;
+          baseRowVals.resize(saved.second.size());
+          for (size_t k = 0; k < saved.second.size(); ++k) {
+            const double reversed = -saved.second[k];
+            saved.second[k] = reversed;
+            baseRowVals[k] = reversed;
+          }
+        } else {
+          lpAggregator.getCurrentAggregation(baseRowInds, baseRowVals, true);
+          if (keepRow) {
+            aggregatedPath.back().first = baseRowInds;
+            aggregatedPath.back().second = baseRowVals;
+          }
+        }
 
         // generate reverse cut
         rhs = 0;
@@ -397,10 +426,10 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
         // generate path mixing cut
         HighsHashTable<HighsInt, HighsInt> indexPos;
 
-        std::vector<HighsInt> inds;
-        std::vector<double> solval;
-        std::vector<double> upper;
-        std::vector<HighsBool> isIntegral;
+        inds.clear();
+        solval.clear();
+        upper.clear();
+        isIntegral.clear();
         inds.reserve(lp.num_col_ + lp.num_row_);
         solval.reserve(lp.num_col_ + lp.num_row_);
         upper.reserve(lp.num_col_ + lp.num_row_);

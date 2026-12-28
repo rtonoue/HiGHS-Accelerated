@@ -1246,15 +1246,19 @@ void HPresolve::shrinkProblem(HighsPostsolveStack& postsolve_stack) {
 
   numDeletedRows = 0;
   postsolve_stack.compressIndexMaps(newRowIndex, newColIndex);
-  impliedRowBounds.shrink(newRowIndex, model->num_row_);
-  impliedDualRowBounds.shrink(newColIndex, model->num_col_);
+  // Surviving indices are assigned in order, so equal dimensions make
+  // both maps identities. Other compression work can still be necessary.
+  if (model->num_row_ != oldNumRow || model->num_col_ != oldNumCol) {
+    impliedRowBounds.shrink(newRowIndex, model->num_row_);
+    impliedDualRowBounds.shrink(newColIndex, model->num_col_);
 
-  for (size_t i = 0; i != Avalue.size(); ++i) {
-    if (Avalue[i] == 0) continue;
-    assert(newColIndex[Acol[i]] != -1);
-    assert(newRowIndex[Arow[i]] != -1);
-    Acol[i] = newColIndex[Acol[i]];
-    Arow[i] = newRowIndex[Arow[i]];
+    for (size_t i = 0; i != Avalue.size(); ++i) {
+      if (Avalue[i] == 0) continue;
+      assert(newColIndex[Acol[i]] != -1);
+      assert(newRowIndex[Arow[i]] != -1);
+      Acol[i] = newColIndex[Acol[i]];
+      Arow[i] = newRowIndex[Arow[i]];
+    }
   }
 
   // update index sets
@@ -1929,8 +1933,36 @@ HPresolve::Result HPresolve::scaleMIP(HighsPostsolveStack& postsolve_stack) {
   return Result::kOk;
 }
 
+// Materialize an in-order snapshot without allocating a second vector.
+// The visited prefix and the stack of unvisited ancestors are disjoint.
+static bool collectPositions(HighsInt root, HighsInt size,
+                             const std::vector<HighsInt>& left,
+                             const std::vector<HighsInt>& right,
+                             std::vector<HighsInt>& result) {
+  if (size < 0) return false;
+  const size_t n = static_cast<size_t>(size);
+  result.resize(n);
+  size_t top = n, written = 0;
+  HighsInt node = root;
+  while (node != -1 || top != n) {
+    while (node != -1) {
+      if (top == written) return false;
+      result[--top] = node;
+      node = left[node];
+    }
+    node = result[top++];
+    result[written++] = node;
+    node = right[node];
+  }
+  return written == n;
+}
+
 void HPresolve::getRowPositions(HighsInt row,
                                 std::vector<HighsInt>& myrowpositions) const {
+  if (collectPositions(rowroot[row], rowsize[row], ARleft, ARright,
+                       myrowpositions))
+    return;
+  // Fall back to the original traversal if the stored size is stale.
   myrowpositions.clear();
 
   auto rowvector = getSortedRowVector(row);
@@ -1981,11 +2013,15 @@ bool HPresolve::okFromCSC(const std::vector<double>& Aval,
   if (!okReserve(Acol, nnz)) return false;
   if (!okReserve(Arow, nnz)) return false;
 
-  for (HighsInt i = 0; i != ncol; ++i) {
-    HighsInt collen = Astart[i + 1] - Astart[i];
-    Acol.insert(Acol.end(), collen, i);
-    Arow.insert(Arow.end(), Aindex.begin() + Astart[i],
-                Aindex.begin() + Astart[i + 1]);
+  // Consecutive slices cover one contiguous range of indices.
+  const HighsInt first = Astart.front();
+  const HighsInt last = Astart[ncol];
+  if (last > first) {
+    Arow.insert(Arow.end(), Aindex.begin() + first, Aindex.begin() + last);
+    Acol.resize(last - first);
+    HighsInt* out = Acol.data();
+    for (HighsInt i = 0; i != ncol; ++i)
+      out = std::fill_n(out, Astart[i + 1] - Astart[i], i);
   }
 
   if (!okResize(Anext, nnz)) return false;
@@ -2053,10 +2089,15 @@ bool HPresolve::okFromCSR(const std::vector<double>& ARval,
   if (!okReserve(Arow, nnz)) return false;
   //  entries.reserve(nnz);
 
-  for (HighsInt i = 0; i != nrow; ++i) {
-    Arow.insert(Arow.end(), ARstart[i + 1] - ARstart[i], i);
-    Acol.insert(Acol.end(), ARindex.begin() + ARstart[i],
-                ARindex.begin() + ARstart[i + 1]);
+  // Consecutive slices cover one contiguous range of indices.
+  const HighsInt first = ARstart.front();
+  const HighsInt last = ARstart[nrow];
+  if (last > first) {
+    Acol.insert(Acol.end(), ARindex.begin() + first, ARindex.begin() + last);
+    Arow.resize(last - first);
+    HighsInt* out = Arow.data();
+    for (HighsInt i = 0; i != nrow; ++i)
+      out = std::fill_n(out, ARstart[i + 1] - ARstart[i], i);
   }
 
   if (!okResize(Anext, nnz)) return false;

@@ -516,3 +516,21 @@ if(FAST_BUILD)
 else()
   target_link_libraries(libhighs Threads::Threads)
 endif()
+
+# The POPSO subset and its adapter require C++17. Keep their compile
+# definitions private so the rest of HiGHS retains its own language mode.
+add_library(earlycds OBJECT
+  cds/cds.cpp
+  cds/src/milp/core/sparse.cpp
+  cds/src/milp/search/conflict.cpp
+  cds/src/milp/search/mip_problem.cpp
+  cds/src/milp/heuristics/cdsearch.cpp)
+set_target_properties(earlycds PROPERTIES CXX_STANDARD 17
+  CXX_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
+target_include_directories(earlycds PRIVATE cds/src)
+target_compile_definitions(earlycds PRIVATE milp=earlycds_popso019)
+if(FAST_BUILD)
+  target_sources(highs PRIVATE $<TARGET_OBJECTS:earlycds>)
+else()
+  target_sources(libhighs PRIVATE $<TARGET_OBJECTS:earlycds>)
+endif()

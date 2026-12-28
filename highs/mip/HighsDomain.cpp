@@ -9,13 +9,210 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
 #include <numeric>
 #include <queue>
+#include <type_traits>
 
 #include "../extern/pdqsort/pdqsort.h"
 #include "mip/HighsConflictPool.h"
 #include "mip/HighsCutPool.h"
 #include "mip/HighsMipSolverData.h"
+
+// Four independent (side - (activity - contribution)) / coefficient
+// evaluations. The sequence of rounded operations matches HighsCDouble.
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(__FAST_MATH__) && \
+    !defined(__FMA__) && !defined(__AVX512F__)
+#include <immintrin.h>
+#define EARLYMIP_ROW_AVX
+namespace {
+static_assert(sizeof(HighsCDouble) == 2 * sizeof(double) &&
+              std::is_standard_layout<HighsCDouble>::value &&
+              std::is_trivially_copyable<HighsCDouble>::value,
+              "Expected the HighsCDouble hi,lo representation");
+
+struct RowPair4 { __m256d hi, lo; };
+
+__attribute__((target("avx")))
+static inline RowPair4 rowSum4(__m256d a, __m256d b) {
+  const __m256d x = _mm256_add_pd(a,b);
+  const __m256d z = _mm256_sub_pd(x,a);
+  const __m256d e = _mm256_sub_pd(a,_mm256_sub_pd(x,z));
+  return {x,_mm256_add_pd(e,_mm256_sub_pd(b,z))};
+}
+
+__attribute__((target("avx")))
+static inline RowPair4 rowSplit4(__m256d a) {
+  const __m256d c = _mm256_mul_pd(_mm256_set1_pd(134217729.),a);
+  const __m256d x = _mm256_sub_pd(c,_mm256_sub_pd(c,a));
+  return {x,_mm256_sub_pd(a,x)};
+}
+
+__attribute__((target("avx")))
+static inline RowPair4 rowDiff4(RowPair4 a, RowPair4 b) {
+  RowPair4 r = rowSum4(a.hi,_mm256_xor_pd(b.hi,_mm256_set1_pd(-0.)));
+  r.lo = _mm256_sub_pd(_mm256_add_pd(r.lo,a.lo),b.lo);
+  return r;
+}
+
+__attribute__((target("avx")))
+static inline bool fourBoundsAvx(const HighsCDouble& activity, double side,
+                          const HighsCDouble* contribution, const double* coeff,
+                          HighsCDouble* out) {
+  double parts[2];
+  std::memcpy(parts,&activity,sizeof(parts));
+  const __m256d sign = _mm256_set1_pd(-0.);
+  const __m256d v = _mm256_loadu_pd(coeff);
+  const __m256d mag = _mm256_andnot_pd(sign,v);
+  const __m256d nonzero = _mm256_cmp_pd(mag,_mm256_setzero_pd(),_CMP_GT_OQ);
+  const double splitLimit = std::numeric_limits<double>::max() / 134217729.;
+  const __m256d valid = _mm256_cmp_pd(mag,_mm256_set1_pd(splitLimit),_CMP_LE_OQ);
+  if (_mm256_movemask_pd(_mm256_and_pd(nonzero,valid)) != 15) return false;
+
+  // 1.16 computes each coefficient times its bound in HighsCDouble.
+  // Keep both components when forming the residual activity.
+  __m256d first, second;
+  std::memcpy(&first, contribution, sizeof(first));
+  std::memcpy(&second, contribution + 2, sizeof(second));
+  const __m256d evenTerms = _mm256_permute2f128_pd(first, second, 0x20);
+  const __m256d oddTerms = _mm256_permute2f128_pd(first, second, 0x31);
+  const RowPair4 terms = {_mm256_unpacklo_pd(evenTerms, oddTerms),
+                          _mm256_unpackhi_pd(evenTerms, oddTerms)};
+  const RowPair4 act = {_mm256_set1_pd(parts[0]), _mm256_set1_pd(parts[1])};
+  const RowPair4 rem = rowDiff4(act, terms);
+  RowPair4 num = rowSum4(_mm256_xor_pd(rem.hi,sign),_mm256_set1_pd(side));
+  num.lo = _mm256_add_pd(num.lo,_mm256_xor_pd(rem.lo,sign));
+  // Match HighsCDouble::operator/=(double) after the 1.16.1 accuracy fix.
+  num = rowSum4(num.hi, num.lo);
+
+  const __m256d unit = _mm256_cmp_pd(mag,_mm256_set1_pd(1.),_CMP_EQ_OQ);
+  const __m256d safe = _mm256_cmp_pd(_mm256_andnot_pd(sign,num.hi),
+      _mm256_set1_pd(std::numeric_limits<double>::max()/268435456.),_CMP_LE_OQ);
+  const __m256d zero = _mm256_setzero_pd();
+  const __m256d lowZero = _mm256_cmp_pd(num.lo,zero,_CMP_EQ_OQ);
+  const __m256d signedZero = _mm256_and_pd(sign,v);
+  RowPair4 answer;
+  if (_mm256_movemask_pd(_mm256_and_pd(unit,safe)) == 15) {
+    const __m256d q = _mm256_mul_pd(num.hi,v);
+    if (_mm256_movemask_pd(lowZero) == 15) {
+      // Here the rounded product is num.hi and its error is +0.
+      // Retain the old subtraction even when q itself is signed zero.
+      answer = {_mm256_sub_pd(q,signedZero),zero};
+    } else {
+      const RowPair4 d = {q,_mm256_mul_pd(num.lo,v)};
+      RowPair4 prod = rowSum4(_mm256_mul_pd(d.lo,v),_mm256_mul_pd(d.hi,v));
+      prod.lo = _mm256_add_pd(zero,prod.lo);
+      RowPair4 err = rowDiff4(prod,num);
+      err.hi = _mm256_mul_pd(err.hi,v);
+      err.lo = _mm256_mul_pd(err.lo,v);
+      answer = rowDiff4(d,err);
+    }
+  } else {
+    const __m256d q = _mm256_div_pd(num.hi,v);
+    const RowPair4 a = rowSplit4(q);
+    const RowPair4 b = rowSplit4(v);
+    const __m256d p = _mm256_mul_pd(q,v);
+    const __m256d e1 = _mm256_sub_pd(p,_mm256_mul_pd(a.hi,b.hi));
+    const __m256d e2 = _mm256_sub_pd(e1,_mm256_mul_pd(a.lo,b.hi));
+    const __m256d e3 = _mm256_sub_pd(e2,_mm256_mul_pd(a.hi,b.lo));
+    const __m256d e = _mm256_sub_pd(_mm256_mul_pd(a.lo,b.lo),e3);
+    const __m256d matches = _mm256_cmp_pd(p,num.hi,_CMP_EQ_OQ);
+    if (_mm256_movemask_pd(_mm256_and_pd(_mm256_and_pd(lowZero,safe),matches)) == 15) {
+      // The product minus the numerator has components (+0,e + 0).
+      // Equality of the rounded product does not imply e == 0.
+      answer = {_mm256_sub_pd(q,signedZero),_mm256_sub_pd(zero,_mm256_div_pd(e,v))};
+    } else {
+      const RowPair4 d = {q,_mm256_div_pd(num.lo,v)};
+      RowPair4 prod = rowSum4(_mm256_mul_pd(d.lo,v),p);
+      prod.lo = _mm256_add_pd(e,prod.lo);
+      RowPair4 err = rowDiff4(prod,num);
+      err.hi = _mm256_div_pd(err.hi,v);
+      err.lo = _mm256_div_pd(err.lo,v);
+      answer = rowDiff4(d,err);
+    }
+  }
+
+  const __m256d finite = _mm256_set1_pd(std::numeric_limits<double>::max());
+  const __m256d ok1 = _mm256_cmp_pd(_mm256_andnot_pd(sign,answer.hi),finite,_CMP_LE_OQ);
+  const __m256d ok2 = _mm256_cmp_pd(_mm256_andnot_pd(sign,answer.lo),finite,_CMP_LE_OQ);
+  if (_mm256_movemask_pd(_mm256_and_pd(ok1,ok2)) != 15) return false;
+  // Interleave the two components without pointer aliasing.
+  const __m256d even = _mm256_unpacklo_pd(answer.hi,answer.lo);
+  const __m256d odd = _mm256_unpackhi_pd(answer.hi,answer.lo);
+  const __m256d x = _mm256_permute2f128_pd(even,odd,0x20);
+  const __m256d y = _mm256_permute2f128_pd(even,odd,0x31);
+  std::memcpy(static_cast<void*>(out),&x,sizeof(x));
+  std::memcpy(static_cast<void*>(out+2),&y,sizeof(y));
+  return true;
+}
+// Amortize the AVX call and let independent batches overlap. A failed
+// group and its suffix are left to the original per-column evaluator.
+__attribute__((target("avx")))
+static HighsInt rowBoundsAvx(const HighsCDouble& activity, double side,
+                             const HighsCDouble* terms, const double* coeff,
+                             HighsInt n, HighsCDouble* out) {
+  HighsInt k = 0;
+  for (; k < n; k += 4)
+    if (!fourBoundsAvx(activity,side,terms+k,coeff+k,out+k)) break;
+  return k;
+}
+}  // namespace
+#endif
+
+// Match double(floor(x)) or double(ceil(x)) for a compensated bound.
+// A rounded double that looks integral still needs the low-part correction.
+template <bool Down>
+static inline double rowRound115(const HighsCDouble& x) {
+#if !defined(__FAST_MATH__) && !defined(_M_FP_FAST)
+  if (std::numeric_limits<double>::is_iec559 &&
+      std::numeric_limits<double>::digits == 53 &&
+      std::numeric_limits<double>::round_style == std::round_to_nearest) {
+    const double value = double(x);
+    if (std::fabs(value) < 1.0)
+      return Down ? (value < 0 ? -1.0 : 0.0) : (value > 0 ? 1.0 : 0.0);
+    if (std::fabs(value) < 1073741824.0) {
+      const double trunc = static_cast<std::int32_t>(value);
+      const double whole = Down ? trunc - (value < trunc)
+                                : trunc + (value > trunc);
+      const double remainder = double(x - whole);
+      // The sum of these two bounded integers is exactly representable.
+      if (std::fabs(remainder) < 1.0)
+        return Down ? whole - (remainder < 0) : whole + (remainder > 0);
+    }
+  }
+#endif
+  return Down ? double(floor(x)) : double(ceil(x));
+}
+
+// Only the row kernels may discard an unused return value. Keep the public
+// adjustedUb/Lb behaviour, including the value for a rejected bound.
+template <bool Upper>
+static inline bool rowScreen117(const HighsCDouble& value, double current,
+                                double tol) {
+#if !defined(__FAST_MATH__) && !defined(_M_FP_FAST)
+  static_assert(std::is_standard_layout<HighsCDouble>::value &&
+                    std::is_trivially_copyable<HighsCDouble>::value &&
+                    sizeof(HighsCDouble) == 2 * sizeof(double),
+                "Expected HighsCDouble hi,lo components");
+  if (std::numeric_limits<double>::is_iec559 &&
+      std::numeric_limits<double>::digits == 53 &&
+      std::numeric_limits<double>::round_style == std::round_to_nearest) {
+    double part[2];
+    std::memcpy(part, &value, sizeof(part));
+    // The low component and tolerance can each shift hi by at most
+    // 1/8 before rounding to an integer (at most one more unit).
+    // Below 2^29 the remaining 1/4 margin dominates roundoff.
+    const double gap = Upper ? part[0] - current : current - part[0];
+    return gap > 1.5 && std::fabs(part[0]) < 536870912.0 &&
+           std::fabs(part[1]) <= 0.125 && std::fabs(tol) <= 0.125;
+  }
+#endif
+  return false;
+}
 
 static HighsCDouble activityContributionMin(double coef, const double& lb,
                                             const double& ub) {
@@ -43,7 +240,7 @@ static HighsCDouble activityContributionMax(double coef, const double& lb,
   }
 }
 
-static HighsCDouble computeDelta(double val, double oldbound, double newbound,
+static HighsCDouble baseDelta(double val, double oldbound, double newbound,
                                  double inf, HighsInt& numinfs) {
   if (oldbound == inf) {
     --numinfs;
@@ -56,6 +253,31 @@ static HighsCDouble computeDelta(double val, double oldbound, double newbound,
             static_cast<HighsCDouble>(oldbound)) *
            val;
   }
+}
+
+// From zero to a unit bound (or back), both the difference and the
+// product are exact. Keep the general path for infinities and extreme
+// coefficients, including values unsafe for the compensated split.
+static inline bool isUnitMove(double val, double oldbound, double newbound) {
+#if !defined(__FAST_MATH__) && !defined(_M_FP_FAST)
+  return std::numeric_limits<double>::is_iec559 &&
+         std::numeric_limits<double>::digits == 53 &&
+         std::numeric_limits<double>::round_style == std::round_to_nearest &&
+         ((oldbound == 0 && std::abs(newbound) == 1) ||
+          (newbound == 0 && std::abs(oldbound) == 1)) &&
+         std::abs(val) >= 1e-140 && std::abs(val) <= 1e140;
+#else
+  return false;
+#endif
+}
+
+static inline HighsCDouble computeDelta(double val, double oldbound,
+                                        double newbound, double inf,
+                                        HighsInt& numinfs) {
+  if (isUnitMove(val, oldbound, newbound))
+    return HighsCDouble((newbound - oldbound) * val);
+
+  return baseDelta(val, oldbound, newbound, inf, numinfs);
 }
 
 static inline double boundRange(double upper_bound, double lower_bound,
@@ -1610,7 +1832,7 @@ double HighsDomain::adjustedUb(HighsInt col, HighsCDouble boundVal,
   double bound;
 
   if (mipsolver->isColIntegral(col)) {
-    bound = static_cast<double>(floor(boundVal + feastol()));
+    bound = rowRound115<true>(boundVal + feastol());
     accept = bound < col_upper_[col] &&
              col_upper_[col] - bound > 1000.0 * feastol() * std::fabs(bound);
   } else {
@@ -1640,7 +1862,7 @@ double HighsDomain::adjustedLb(HighsInt col, HighsCDouble boundVal,
   double bound;
 
   if (mipsolver->isColIntegral(col)) {
-    bound = static_cast<double>(ceil(boundVal - feastol()));
+    bound = rowRound115<false>(boundVal - feastol());
     accept = bound > col_lower_[col] &&
              bound - col_lower_[col] > 1000.0 * feastol() * std::fabs(bound);
   } else {
@@ -1674,34 +1896,94 @@ HighsInt HighsDomain::propagateRowUpper(const HighsInt* Rindex,
   assert(std::isfinite(static_cast<double>(minactivity)));
   if (ninfmin > 1) return 0;
   HighsInt numchgs = 0;
+#ifdef EARLYMIP_ROW_AVX
+  const bool usePacked = ninfmin == 0 && Rlen >= 4 && __builtin_cpu_supports("avx");
+  HighsInt packedStart = 0, packedEnd = 0;
+  HighsCDouble packed[16];
+#endif
   for (HighsInt i = 0; i != Rlen; ++i) {
-    HighsCDouble minresact;
-    HighsCDouble actcontribution = activityContributionMin(
-        Rvalue[i], col_lower_[Rindex[i]], col_upper_[Rindex[i]]);
-    if (ninfmin == 1) {
-      if (actcontribution != -kHighsInf) continue;
-
-      minresact = minactivity;
-    } else {
-      minresact = minactivity - actcontribution;
+    const HighsInt before = numchgs;
+    HighsCDouble boundVal;
+#ifdef EARLYMIP_ROW_AVX
+    // If the first two columns can share a result, prefer the reuse loop.
+    // Otherwise precompute independent groups and consume in original order.
+    if (usePacked && i >= packedEnd && Rlen-i >= 4) {
+      const HighsInt p = Rindex[i], q = Rindex[i+1];
+      if (Rvalue[i] != Rvalue[i+1] || col_lower_[p] != col_lower_[q] ||
+          col_upper_[p] != col_upper_[q]) {
+        HighsCDouble terms[16];
+        HighsInt len = std::min<HighsInt>(16,Rlen-i);
+        len -= len%4;
+        for (HighsInt k = 0; k < len; ++k) {
+          const HighsInt col = Rindex[i+k];
+          terms[k] = activityContributionMin(Rvalue[i+k], col_lower_[col], col_upper_[col]);
+        }
+        const HighsInt done = rowBoundsAvx(minactivity, Rupper, terms, Rvalue+i, len, packed);
+        packedStart = i;
+        packedEnd = i+done;
+      }
     }
+    if (i < packedEnd) {
+      boundVal = packed[i-packedStart];
+    } else
+#endif
+    {
+      HighsCDouble minresact;
+      HighsCDouble actcontribution = activityContributionMin(
+          Rvalue[i], col_lower_[Rindex[i]], col_upper_[Rindex[i]]);
+      if (ninfmin == 1) {
+        if (actcontribution != -kHighsInf) continue;
 
-    HighsCDouble boundVal = (Rupper - minresact) / Rvalue[i];
+        minresact = minactivity;
+      } else {
+        minresact = minactivity - actcontribution;
+      }
+
+      boundVal = (Rupper - minresact) / Rvalue[i];
+    }
     if (abs(boundVal) * kHighsTiny > feastol()) continue;
 
     if (Rvalue[i] > 0) {
-      bool accept;
+      if (!(mipsolver->isColIntegral(Rindex[i]) &&
+            rowScreen117<true>(boundVal, col_upper_[Rindex[i]],
+                               feastol()))) {
+        bool accept;
 
-      double bound = adjustedUb(Rindex[i], boundVal, accept);
-      if (accept)
-        boundchgs[numchgs++] = {bound, Rindex[i], HighsBoundType::kUpper};
+        double bound = adjustedUb(Rindex[i], boundVal, accept);
+        if (accept)
+          boundchgs[numchgs++] = {bound, Rindex[i], HighsBoundType::kUpper};
+      }
 
     } else {
-      bool accept;
+      if (!(mipsolver->isColIntegral(Rindex[i]) &&
+            rowScreen117<false>(boundVal, col_lower_[Rindex[i]],
+                               feastol()))) {
+        bool accept;
 
-      double bound = adjustedLb(Rindex[i], boundVal, accept);
-      if (accept)
-        boundchgs[numchgs++] = {bound, Rindex[i], HighsBoundType::kLower};
+        double bound = adjustedLb(Rindex[i], boundVal, accept);
+        if (accept)
+          boundchgs[numchgs++] = {bound, Rindex[i], HighsBoundType::kLower};
+      }
+    }
+
+    // The row side, activity and tolerances are constant in this call.
+    // A queued change is applied later, never while this loop is running.
+    if (ninfmin == 0) {
+      const HighsInt first = i;
+      while (i + 1 < Rlen &&
+             std::memcmp(&Rvalue[first], &Rvalue[i + 1], sizeof(double)) == 0 &&
+             Rvalue[first] != 0.0 && std::isfinite(Rvalue[first])) {
+        const HighsInt a = Rindex[first], b = Rindex[i + 1];
+        if (std::memcmp(&col_lower_[a], &col_lower_[b], sizeof(double)) != 0 ||
+            std::memcmp(&col_upper_[a], &col_upper_[b], sizeof(double)) != 0 ||
+            mipsolver->isColIntegral(a) != mipsolver->isColIntegral(b))
+          break;
+        ++i;
+        if (numchgs != before) {
+          boundchgs[numchgs] = boundchgs[before];
+          boundchgs[numchgs++].column = b;
+        }
+      }
     }
   }
 
@@ -1717,33 +1999,93 @@ HighsInt HighsDomain::propagateRowLower(const HighsInt* Rindex,
   assert(std::isfinite(static_cast<double>(maxactivity)));
   if (ninfmax > 1) return 0;
   HighsInt numchgs = 0;
+#ifdef EARLYMIP_ROW_AVX
+  const bool usePacked = ninfmax == 0 && Rlen >= 4 && __builtin_cpu_supports("avx");
+  HighsInt packedStart = 0, packedEnd = 0;
+  HighsCDouble packed[16];
+#endif
   for (HighsInt i = 0; i != Rlen; ++i) {
-    HighsCDouble maxresact;
-    HighsCDouble actcontribution = activityContributionMax(
-        Rvalue[i], col_lower_[Rindex[i]], col_upper_[Rindex[i]]);
-    if (ninfmax == 1) {
-      if (actcontribution != kHighsInf) continue;
-
-      maxresact = maxactivity;
-    } else {
-      maxresact = maxactivity - actcontribution;
+    const HighsInt before = numchgs;
+    HighsCDouble boundVal;
+#ifdef EARLYMIP_ROW_AVX
+    // If the first two columns can share a result, prefer the reuse loop.
+    // Otherwise precompute independent groups and consume in original order.
+    if (usePacked && i >= packedEnd && Rlen-i >= 4) {
+      const HighsInt p = Rindex[i], q = Rindex[i+1];
+      if (Rvalue[i] != Rvalue[i+1] || col_lower_[p] != col_lower_[q] ||
+          col_upper_[p] != col_upper_[q]) {
+        HighsCDouble terms[16];
+        HighsInt len = std::min<HighsInt>(16,Rlen-i);
+        len -= len%4;
+        for (HighsInt k = 0; k < len; ++k) {
+          const HighsInt col = Rindex[i+k];
+          terms[k] = activityContributionMax(Rvalue[i+k], col_lower_[col], col_upper_[col]);
+        }
+        const HighsInt done = rowBoundsAvx(maxactivity, Rlower, terms, Rvalue+i, len, packed);
+        packedStart = i;
+        packedEnd = i+done;
+      }
     }
+    if (i < packedEnd) {
+      boundVal = packed[i-packedStart];
+    } else
+#endif
+    {
+      HighsCDouble maxresact;
+      HighsCDouble actcontribution = activityContributionMax(
+          Rvalue[i], col_lower_[Rindex[i]], col_upper_[Rindex[i]]);
+      if (ninfmax == 1) {
+        if (actcontribution != kHighsInf) continue;
 
-    HighsCDouble boundVal = (Rlower - maxresact) / Rvalue[i];
+        maxresact = maxactivity;
+      } else {
+        maxresact = maxactivity - actcontribution;
+      }
+
+      boundVal = (Rlower - maxresact) / Rvalue[i];
+    }
     if (abs(boundVal) * kHighsTiny > feastol()) continue;
 
     if (Rvalue[i] < 0) {
-      bool accept;
+      if (!(mipsolver->isColIntegral(Rindex[i]) &&
+            rowScreen117<true>(boundVal, col_upper_[Rindex[i]],
+                               feastol()))) {
+        bool accept;
 
-      double bound = adjustedUb(Rindex[i], boundVal, accept);
-      if (accept)
-        boundchgs[numchgs++] = {bound, Rindex[i], HighsBoundType::kUpper};
+        double bound = adjustedUb(Rindex[i], boundVal, accept);
+        if (accept)
+          boundchgs[numchgs++] = {bound, Rindex[i], HighsBoundType::kUpper};
+      }
     } else {
-      bool accept;
+      if (!(mipsolver->isColIntegral(Rindex[i]) &&
+            rowScreen117<false>(boundVal, col_lower_[Rindex[i]],
+                               feastol()))) {
+        bool accept;
 
-      double bound = adjustedLb(Rindex[i], boundVal, accept);
-      if (accept)
-        boundchgs[numchgs++] = {bound, Rindex[i], HighsBoundType::kLower};
+        double bound = adjustedLb(Rindex[i], boundVal, accept);
+        if (accept)
+          boundchgs[numchgs++] = {bound, Rindex[i], HighsBoundType::kLower};
+      }
+    }
+
+    // The row side, activity and tolerances are constant in this call.
+    // A queued change is applied later, never while this loop is running.
+    if (ninfmax == 0) {
+      const HighsInt first = i;
+      while (i + 1 < Rlen &&
+             std::memcmp(&Rvalue[first], &Rvalue[i + 1], sizeof(double)) == 0 &&
+             Rvalue[first] != 0.0 && std::isfinite(Rvalue[first])) {
+        const HighsInt a = Rindex[first], b = Rindex[i + 1];
+        if (std::memcmp(&col_lower_[a], &col_lower_[b], sizeof(double)) != 0 ||
+            std::memcmp(&col_upper_[a], &col_upper_[b], sizeof(double)) != 0 ||
+            mipsolver->isColIntegral(a) != mipsolver->isColIntegral(b))
+          break;
+        ++i;
+        if (numchgs != before) {
+          boundchgs[numchgs] = boundchgs[before];
+          boundchgs[numchgs++].column = b;
+        }
+      }
     }
   }
 
@@ -1776,6 +2118,34 @@ void HighsDomain::updateThresholdUbChange(HighsInt col, double newbound,
   }
 }
 
+namespace {
+// A model column shares one bound change. Keep the compensated low
+// component for every product, including moves to/from infinity.
+struct ModelBoundChange {
+  const int infChange;
+  const double unit;
+  const HighsCDouble difference;
+
+  ModelBoundChange(double oldbound, double newbound, double inf)
+      : infChange(oldbound == inf ? -1 : newbound == inf ? 1 : 0),
+        unit(isUnitMove(1.0, oldbound, newbound) ? newbound - oldbound : 0),
+        difference(infChange < 0 ? HighsCDouble(newbound)
+                   : infChange > 0 ? HighsCDouble(-oldbound)
+                                   : HighsCDouble(newbound) - HighsCDouble(oldbound)) {}
+
+  static bool safeCoefficient(double val) {
+    return std::abs(val) >= 1e-140 && std::abs(val) <= 1e140;
+  }
+
+  HighsCDouble apply(double val, HighsInt& numinfs) const {
+    if (unit != 0 && safeCoefficient(val)) return HighsCDouble(unit * val);
+    if (infChange) numinfs += infChange;
+    return difference * val;
+  }
+};
+}  // namespace
+
+
 void HighsDomain::updateActivityLbChange(HighsInt col, double oldbound,
                                          double newbound) {
   auto mip = mipsolver->model_;
@@ -1790,104 +2160,173 @@ void HighsDomain::updateActivityLbChange(HighsInt col, double oldbound,
   }
 
   const bool trackRedundancy = newbound > oldbound && getDualFixProbingActive();
-
-  for (HighsInt i = start; i != end; ++i) {
-    if (mip->a_matrix_.value_[i] > 0) {
+  const ModelBoundChange change(oldbound, newbound, -kHighsInf);
+  const double opposite = col_upper_[col];
+  bool ready = false;
+  double range = 0;
+  auto updateCapacity = [&](double val, double& threshold) {
+    if (newbound == opposite) return;
+    const double tol = feastol();
+    if (!ready) {
+      range = boundRange(opposite, newbound, tol, variableType(col));
+      ready = true;
+    }
+    threshold = std::max({threshold, std::fabs(val) * range, tol});
+  };
+  HighsInt next = start;
+#ifdef NDEBUG
+  // Relaxing by an exact unit cannot make a row infeasible. Stop at
+  // the first exceptional coefficient. Keep start for a cut rollback.
+  if (change.unit < 0 && !recordRedundantRows_ && !trackRedundancy) {
+    for (; next != end; ++next) {
+      const double val = mip->a_matrix_.value_[next];
+      if (!ModelBoundChange::safeCoefficient(val)) break;
+      const HighsInt row = mip->a_matrix_.index_[next];
+      const HighsCDouble delta(change.unit * val);
+      if (val > 0)
+        activitymin_[row] += delta;
+      else
+        activitymax_[row] += delta;
+      updateCapacity(val, capacityThreshold_[row]);
+    }
+  }
+  // For a unit tightening the minimum increases or the maximum
+  // decreases. Neither sign can enter the capacity update branch.
+  if (change.unit > 0 && !recordRedundantRows_ && !trackRedundancy) {
+    for (; next != end; ++next) {
+      const double val = mip->a_matrix_.value_[next];
+      if (!ModelBoundChange::safeCoefficient(val)) break;
+      const HighsInt row = mip->a_matrix_.index_[next];
+      const HighsCDouble delta(change.unit * val);
+      if (val > 0) {
+        activitymin_[row] += delta;
+        const double upper = mip->row_upper_[row];
+        if (upper == kHighsInf) continue;
+        const HighsInt inf = activitymininf_[row];
+        if (isRowUpperInfeasible(row)) {
+          mipsolver->mipdata_->debugSolution.nodePruned(*this);
+          infeasible_ = true;
+          infeasible_pos = domchgstack_.size();
+          infeasible_reason = Reason::modelRowUpper(row);
+          end = next + 1;
+          next = end;
+          break;
+        }
+        if (inf <= 1 && !propagateflags_[row]) markPropagate(row);
+      } else {
+        activitymax_[row] += delta;
+        const double lower = mip->row_lower_[row];
+        if (lower == -kHighsInf) continue;
+        const HighsInt inf = activitymaxinf_[row];
+        if (isRowLowerInfeasible(row)) {
+          mipsolver->mipdata_->debugSolution.nodePruned(*this);
+          infeasible_ = true;
+          infeasible_pos = domchgstack_.size();
+          infeasible_reason = Reason::modelRowLower(row);
+          end = next + 1;
+          next = end;
+          break;
+        }
+        if (inf <= 1 && !propagateflags_[row]) markPropagate(row);
+      }
+    }
+  }
+#endif
+  for (HighsInt i = next; i != end; ++i) {
+    const HighsInt row = mip->a_matrix_.index_[i];
+    const double val = mip->a_matrix_.value_[i];
+    if (val > 0) {
       HighsCDouble deltamin =
-          computeDelta(mip->a_matrix_.value_[i], oldbound, newbound, -kHighsInf,
-                       activitymininf_[mip->a_matrix_.index_[i]]);
-      activitymin_[mip->a_matrix_.index_[i]] += deltamin;
+          change.apply(val, activitymininf_[row]);
+      activitymin_[row] += deltamin;
 
 #ifndef NDEBUG
       {
         HighsInt tmpinf;
         HighsCDouble tmpminact;
         computeMinActivity(
-            mipsolver->mipdata_->ARstart_[mip->a_matrix_.index_[i]],
-            mipsolver->mipdata_->ARstart_[mip->a_matrix_.index_[i] + 1],
+            mipsolver->mipdata_->ARstart_[row],
+            mipsolver->mipdata_->ARstart_[row + 1],
             mipsolver->mipdata_->ARindex_.data(),
             mipsolver->mipdata_->ARvalue_.data(), tmpinf, tmpminact);
-        assert(abs(activitymin_[mip->a_matrix_.index_[i]] - tmpminact) <=
+        assert(abs(activitymin_[row] - tmpminact) <=
                feastol());
-        assert(tmpinf == activitymininf_[mip->a_matrix_.index_[i]]);
+        assert(tmpinf == activitymininf_[row]);
       }
 #endif
       if (recordRedundantRows_ &&
           !dualFixProbingPropagation.isZeroCostFixingActive() &&
-          mip->row_lower_[mip->a_matrix_.index_[i]] != -kHighsInf &&
-          mip->row_upper_[mip->a_matrix_.index_[i]] == kHighsInf)
-        updateRedundantRows(mip->a_matrix_.index_[i]);
+          mip->row_lower_[row] != -kHighsInf &&
+          mip->row_upper_[row] == kHighsInf)
+        updateRedundantRows(row);
 
       if (trackRedundancy)
-        dualFixProbingPropagation.updateLhsRedundant(mip->a_matrix_.index_[i]);
+        dualFixProbingPropagation.updateLhsRedundant(row);
 
       if (deltamin <= 0) {
-        updateThresholdLbChange(col, newbound, mip->a_matrix_.value_[i],
-                                capacityThreshold_[mip->a_matrix_.index_[i]]);
+        updateCapacity(val, capacityThreshold_[row]);
         continue;
       }
 
-      if (isRowUpperInfeasible(mip->a_matrix_.index_[i])) {
+      if (isRowUpperInfeasible(row)) {
         mipsolver->mipdata_->debugSolution.nodePruned(*this);
         infeasible_ = true;
         infeasible_pos = domchgstack_.size();
-        infeasible_reason = Reason::modelRowUpper(mip->a_matrix_.index_[i]);
+        infeasible_reason = Reason::modelRowUpper(row);
         end = i + 1;
         break;
       }
 
-      if (activitymininf_[mip->a_matrix_.index_[i]] <= 1 &&
-          !propagateflags_[mip->a_matrix_.index_[i]] &&
-          mip->row_upper_[mip->a_matrix_.index_[i]] != kHighsInf)
-        markPropagate(mip->a_matrix_.index_[i]);
+      if (activitymininf_[row] <= 1 &&
+          !propagateflags_[row] &&
+          mip->row_upper_[row] != kHighsInf)
+        markPropagate(row);
     } else {
       HighsCDouble deltamax =
-          computeDelta(mip->a_matrix_.value_[i], oldbound, newbound, -kHighsInf,
-                       activitymaxinf_[mip->a_matrix_.index_[i]]);
-      activitymax_[mip->a_matrix_.index_[i]] += deltamax;
+          change.apply(val, activitymaxinf_[row]);
+      activitymax_[row] += deltamax;
 
 #ifndef NDEBUG
       {
         HighsInt tmpinf;
         HighsCDouble tmpmaxact;
         computeMaxActivity(
-            mipsolver->mipdata_->ARstart_[mip->a_matrix_.index_[i]],
-            mipsolver->mipdata_->ARstart_[mip->a_matrix_.index_[i] + 1],
+            mipsolver->mipdata_->ARstart_[row],
+            mipsolver->mipdata_->ARstart_[row + 1],
             mipsolver->mipdata_->ARindex_.data(),
             mipsolver->mipdata_->ARvalue_.data(), tmpinf, tmpmaxact);
-        assert(abs(activitymax_[mip->a_matrix_.index_[i]] - tmpmaxact) <=
+        assert(abs(activitymax_[row] - tmpmaxact) <=
                feastol());
-        assert(tmpinf == activitymaxinf_[mip->a_matrix_.index_[i]]);
+        assert(tmpinf == activitymaxinf_[row]);
       }
 #endif
       if (recordRedundantRows_ &&
           !dualFixProbingPropagation.isZeroCostFixingActive() &&
-          mip->row_lower_[mip->a_matrix_.index_[i]] == -kHighsInf &&
-          mip->row_upper_[mip->a_matrix_.index_[i]] != kHighsInf)
-        updateRedundantRows(mip->a_matrix_.index_[i]);
+          mip->row_lower_[row] == -kHighsInf &&
+          mip->row_upper_[row] != kHighsInf)
+        updateRedundantRows(row);
 
       if (trackRedundancy)
-        dualFixProbingPropagation.updateRhsRedundant(mip->a_matrix_.index_[i]);
+        dualFixProbingPropagation.updateRhsRedundant(row);
 
       if (deltamax >= 0) {
-        updateThresholdLbChange(col, newbound, mip->a_matrix_.value_[i],
-                                capacityThreshold_[mip->a_matrix_.index_[i]]);
+        updateCapacity(val, capacityThreshold_[row]);
         continue;
       }
 
-      if (isRowLowerInfeasible(mip->a_matrix_.index_[i])) {
+      if (isRowLowerInfeasible(row)) {
         mipsolver->mipdata_->debugSolution.nodePruned(*this);
         infeasible_ = true;
         infeasible_pos = domchgstack_.size();
-        infeasible_reason = Reason::modelRowLower(mip->a_matrix_.index_[i]);
+        infeasible_reason = Reason::modelRowLower(row);
         end = i + 1;
         break;
       }
 
-      if (activitymaxinf_[mip->a_matrix_.index_[i]] <= 1 &&
-          !propagateflags_[mip->a_matrix_.index_[i]] &&
-          mip->row_lower_[mip->a_matrix_.index_[i]] != -kHighsInf)
-        markPropagate(mip->a_matrix_.index_[i]);
+      if (activitymaxinf_[row] <= 1 &&
+          !propagateflags_[row] &&
+          mip->row_lower_[row] != -kHighsInf)
+        markPropagate(row);
     }
   }
 
@@ -1957,109 +2396,178 @@ void HighsDomain::updateActivityUbChange(HighsInt col, double oldbound,
   }
 
   const bool trackRedundancy = newbound < oldbound && getDualFixProbingActive();
-
-  for (HighsInt i = start; i != end; ++i) {
-    if (mip->a_matrix_.value_[i] > 0) {
+  const ModelBoundChange change(oldbound, newbound, kHighsInf);
+  const double opposite = col_lower_[col];
+  bool ready = false;
+  double range = 0;
+  auto updateCapacity = [&](double val, double& threshold) {
+    if (newbound == opposite) return;
+    const double tol = feastol();
+    if (!ready) {
+      range = boundRange(newbound, opposite, tol, variableType(col));
+      ready = true;
+    }
+    threshold = std::max({threshold, std::fabs(val) * range, tol});
+  };
+  HighsInt next = start;
+#ifdef NDEBUG
+  // Relaxing by an exact unit cannot make a row infeasible. Stop at
+  // the first exceptional coefficient. Keep start for a cut rollback.
+  if (change.unit > 0 && !recordRedundantRows_ && !trackRedundancy) {
+    for (; next != end; ++next) {
+      const double val = mip->a_matrix_.value_[next];
+      if (!ModelBoundChange::safeCoefficient(val)) break;
+      const HighsInt row = mip->a_matrix_.index_[next];
+      const HighsCDouble delta(change.unit * val);
+      if (val > 0)
+        activitymax_[row] += delta;
+      else
+        activitymin_[row] += delta;
+      updateCapacity(val, capacityThreshold_[row]);
+    }
+  }
+  // For a unit tightening the minimum increases or the maximum
+  // decreases. Neither sign can enter the capacity update branch.
+  if (change.unit < 0 && !recordRedundantRows_ && !trackRedundancy) {
+    for (; next != end; ++next) {
+      const double val = mip->a_matrix_.value_[next];
+      if (!ModelBoundChange::safeCoefficient(val)) break;
+      const HighsInt row = mip->a_matrix_.index_[next];
+      const HighsCDouble delta(change.unit * val);
+      if (val < 0) {
+        activitymin_[row] += delta;
+        const double upper = mip->row_upper_[row];
+        if (upper == kHighsInf) continue;
+        const HighsInt inf = activitymininf_[row];
+        if (isRowUpperInfeasible(row)) {
+          mipsolver->mipdata_->debugSolution.nodePruned(*this);
+          infeasible_ = true;
+          infeasible_pos = domchgstack_.size();
+          infeasible_reason = Reason::modelRowUpper(row);
+          end = next + 1;
+          next = end;
+          break;
+        }
+        if (inf <= 1 && !propagateflags_[row]) markPropagate(row);
+      } else {
+        activitymax_[row] += delta;
+        const double lower = mip->row_lower_[row];
+        if (lower == -kHighsInf) continue;
+        const HighsInt inf = activitymaxinf_[row];
+        if (isRowLowerInfeasible(row)) {
+          mipsolver->mipdata_->debugSolution.nodePruned(*this);
+          infeasible_ = true;
+          infeasible_pos = domchgstack_.size();
+          infeasible_reason = Reason::modelRowLower(row);
+          end = next + 1;
+          next = end;
+          break;
+        }
+        if (inf <= 1 && !propagateflags_[row]) markPropagate(row);
+      }
+    }
+  }
+#endif
+  for (HighsInt i = next; i != end; ++i) {
+    const HighsInt row = mip->a_matrix_.index_[i];
+    const double val = mip->a_matrix_.value_[i];
+    if (val > 0) {
       HighsCDouble deltamax =
-          computeDelta(mip->a_matrix_.value_[i], oldbound, newbound, kHighsInf,
-                       activitymaxinf_[mip->a_matrix_.index_[i]]);
-      activitymax_[mip->a_matrix_.index_[i]] += deltamax;
+          change.apply(val, activitymaxinf_[row]);
+      activitymax_[row] += deltamax;
 
 #ifndef NDEBUG
       {
         HighsInt tmpinf;
         HighsCDouble tmpmaxact;
         computeMaxActivity(
-            mipsolver->mipdata_->ARstart_[mip->a_matrix_.index_[i]],
-            mipsolver->mipdata_->ARstart_[mip->a_matrix_.index_[i] + 1],
+            mipsolver->mipdata_->ARstart_[row],
+            mipsolver->mipdata_->ARstart_[row + 1],
             mipsolver->mipdata_->ARindex_.data(),
             mipsolver->mipdata_->ARvalue_.data(), tmpinf, tmpmaxact);
-        assert(abs(activitymax_[mip->a_matrix_.index_[i]] - tmpmaxact) <=
+        assert(abs(activitymax_[row] - tmpmaxact) <=
                feastol());
-        assert(tmpinf == activitymaxinf_[mip->a_matrix_.index_[i]]);
+        assert(tmpinf == activitymaxinf_[row]);
       }
 #endif
       if (recordRedundantRows_ &&
           !dualFixProbingPropagation.isZeroCostFixingActive() &&
-          mip->row_lower_[mip->a_matrix_.index_[i]] == -kHighsInf &&
-          mip->row_upper_[mip->a_matrix_.index_[i]] != kHighsInf)
-        updateRedundantRows(mip->a_matrix_.index_[i]);
+          mip->row_lower_[row] == -kHighsInf &&
+          mip->row_upper_[row] != kHighsInf)
+        updateRedundantRows(row);
 
       if (trackRedundancy)
-        dualFixProbingPropagation.updateRhsRedundant(mip->a_matrix_.index_[i]);
+        dualFixProbingPropagation.updateRhsRedundant(row);
 
       if (deltamax >= 0) {
-        updateThresholdUbChange(col, newbound, mip->a_matrix_.value_[i],
-                                capacityThreshold_[mip->a_matrix_.index_[i]]);
+        updateCapacity(val, capacityThreshold_[row]);
         continue;
       }
 
-      if (isRowLowerInfeasible(mip->a_matrix_.index_[i])) {
+      if (isRowLowerInfeasible(row)) {
         mipsolver->mipdata_->debugSolution.nodePruned(*this);
         infeasible_ = true;
         infeasible_pos = domchgstack_.size();
-        infeasible_reason = Reason::modelRowLower(mip->a_matrix_.index_[i]);
+        infeasible_reason = Reason::modelRowLower(row);
         end = i + 1;
         break;
       }
 
-      if (activitymaxinf_[mip->a_matrix_.index_[i]] <= 1 &&
-          !propagateflags_[mip->a_matrix_.index_[i]] &&
-          mip->row_lower_[mip->a_matrix_.index_[i]] != -kHighsInf) {
-        markPropagate(mip->a_matrix_.index_[i]);
-        // propagateflags_[mip->a_matrix_.index_[i]] = 1;
-        // propagateinds_.push_back(mip->a_matrix_.index_[i]);
+      if (activitymaxinf_[row] <= 1 &&
+          !propagateflags_[row] &&
+          mip->row_lower_[row] != -kHighsInf) {
+        markPropagate(row);
+        // propagateflags_[row] = 1;
+        // propagateinds_.push_back(row);
       }
     } else {
       HighsCDouble deltamin =
-          computeDelta(mip->a_matrix_.value_[i], oldbound, newbound, kHighsInf,
-                       activitymininf_[mip->a_matrix_.index_[i]]);
-      activitymin_[mip->a_matrix_.index_[i]] += deltamin;
+          change.apply(val, activitymininf_[row]);
+      activitymin_[row] += deltamin;
 
 #ifndef NDEBUG
       {
         HighsInt tmpinf;
         HighsCDouble tmpminact;
         computeMinActivity(
-            mipsolver->mipdata_->ARstart_[mip->a_matrix_.index_[i]],
-            mipsolver->mipdata_->ARstart_[mip->a_matrix_.index_[i] + 1],
+            mipsolver->mipdata_->ARstart_[row],
+            mipsolver->mipdata_->ARstart_[row + 1],
             mipsolver->mipdata_->ARindex_.data(),
             mipsolver->mipdata_->ARvalue_.data(), tmpinf, tmpminact);
-        assert(abs(activitymin_[mip->a_matrix_.index_[i]] - tmpminact) <=
+        assert(abs(activitymin_[row] - tmpminact) <=
                feastol());
-        assert(tmpinf == activitymininf_[mip->a_matrix_.index_[i]]);
+        assert(tmpinf == activitymininf_[row]);
       }
 #endif
       if (recordRedundantRows_ &&
           !dualFixProbingPropagation.isZeroCostFixingActive() &&
-          mip->row_lower_[mip->a_matrix_.index_[i]] != -kHighsInf &&
-          mip->row_upper_[mip->a_matrix_.index_[i]] == kHighsInf)
-        updateRedundantRows(mip->a_matrix_.index_[i]);
+          mip->row_lower_[row] != -kHighsInf &&
+          mip->row_upper_[row] == kHighsInf)
+        updateRedundantRows(row);
 
       if (trackRedundancy)
-        dualFixProbingPropagation.updateLhsRedundant(mip->a_matrix_.index_[i]);
+        dualFixProbingPropagation.updateLhsRedundant(row);
 
       if (deltamin <= 0) {
-        updateThresholdUbChange(col, newbound, mip->a_matrix_.value_[i],
-                                capacityThreshold_[mip->a_matrix_.index_[i]]);
+        updateCapacity(val, capacityThreshold_[row]);
         continue;
       }
 
-      if (isRowUpperInfeasible(mip->a_matrix_.index_[i])) {
+      if (isRowUpperInfeasible(row)) {
         mipsolver->mipdata_->debugSolution.nodePruned(*this);
         infeasible_ = true;
         infeasible_pos = domchgstack_.size();
-        infeasible_reason = Reason::modelRowUpper(mip->a_matrix_.index_[i]);
+        infeasible_reason = Reason::modelRowUpper(row);
         end = i + 1;
         break;
       }
 
-      if (activitymininf_[mip->a_matrix_.index_[i]] <= 1 &&
-          !propagateflags_[mip->a_matrix_.index_[i]] &&
-          mip->row_upper_[mip->a_matrix_.index_[i]] != kHighsInf) {
-        markPropagate(mip->a_matrix_.index_[i]);
-        // propagateflags_[mip->a_matrix_.index_[i]] = 1;
-        // propagateinds_.push_back(mip->a_matrix_.index_[i]);
+      if (activitymininf_[row] <= 1 &&
+          !propagateflags_[row] &&
+          mip->row_upper_[row] != kHighsInf) {
+        markPropagate(row);
+        // propagateflags_[row] = 1;
+        // propagateinds_.push_back(row);
       }
     }
   }
@@ -2607,6 +3115,46 @@ HighsDomainChange HighsDomain::backtrack() {
   return backtrackboundchg;
 }
 
+#include "mip/HighsDomainChange.h"
+#include <algorithm>
+#include <cstddef>
+#include <memory>
+
+namespace {
+// One scratch array per propagate() call. Only a completed prefix of the
+// current batch survives growth. No pointers are retained between row sides.
+class ChangeBuffer136 {
+  HighsDomainChange local_[256];
+  std::unique_ptr<HighsDomainChange[]> heap_;
+  HighsDomainChange* data_ = local_;
+  size_t capacity_ = 256, attempted_ = 0;
+  const size_t limit_;
+
+  void grow(size_t used, size_t need) {
+    // Dense rows can fill the original matrix-sized workspace. Avoid copying
+    // a long prefix through a succession of intermediate allocations.
+    const bool dense = used >= 128 && used >= attempted_ / 2;
+    const size_t next = std::max(need, dense ? limit_ :
+                         std::min(limit_, std::max(size_t(1024), 2 * capacity_)));
+    std::unique_ptr<HighsDomainChange[]> copy(new HighsDomainChange[next]);
+    if (used) std::copy_n(data_, used, copy.get());
+    heap_.swap(copy);
+    data_ = heap_.get();
+    capacity_ = next;
+  }
+
+ public:
+  explicit ChangeBuffer136(size_t limit) : limit_(limit) {}
+  HighsDomainChange* data() { return data_; }
+  size_t capacity() const { return capacity_; }
+  HighsDomainChange* reserve(size_t used, size_t len) {
+    if (len > capacity_ - used) grow(used, used + len);
+    attempted_ += len;
+    return data_ + used;
+  }
+};
+}  // namespace
+
 bool HighsDomain::propagate() {
   std::vector<HighsInt> propagateinds;
 
@@ -2636,8 +3184,7 @@ bool HighsDomain::propagate() {
     changedboundsize = std::max(
         changedboundsize, cutpoolprop.cutpool->getMatrix().nonzeroCapacity());
 
-  std::unique_ptr<HighsDomainChange[]> changedbounds(
-      new HighsDomainChange[changedboundsize]);
+  ChangeBuffer136 changedbounds(changedboundsize);
 
   while (havePropagationRows()) {
     if (objProp_.isActive()) objProp_.propagate();
@@ -2670,6 +3217,7 @@ bool HighsDomain::propagate() {
         propRowNumChangedBounds_.assign(
             numproprows, std::make_pair(HighsInt{0}, HighsInt{0}));
 
+        size_t written = 0, readPos = 0;
         auto propagateIndex = [&](HighsInt k) {
           // for (HighsInt k = 0; k != numproprows; ++k) {
           HighsInt i = propagateinds[k];
@@ -2687,7 +3235,8 @@ bool HighsDomain::propagate() {
             activitymin_[i].renormalize();
             propRowNumChangedBounds_[k].first = propagateRowUpper(
                 Rindex, Rvalue, Rlen, mipsolver->rowUpper(i), activitymin_[i],
-                activitymininf_[i], &changedbounds[2 * start]);
+                activitymininf_[i], changedbounds.reserve(written, Rlen));
+            written += propRowNumChangedBounds_[k].first;
 
             recomputeCapThreshold = true;
           }
@@ -2700,7 +3249,8 @@ bool HighsDomain::propagate() {
             propRowNumChangedBounds_[k].second = propagateRowLower(
                 Rindex, Rvalue, Rlen, mipsolver->rowLower(i), activitymax_[i],
                 activitymaxinf_[i],
-                &changedbounds[2 * start + propRowNumChangedBounds_[k].first]);
+                changedbounds.reserve(written, Rlen));
+            written += propRowNumChangedBounds_[k].second;
 
             recomputeCapThreshold = true;
           }
@@ -2716,19 +3266,16 @@ bool HighsDomain::propagate() {
           HighsInt i = propagateinds[k];
 
           if (propRowNumChangedBounds_[k].first != 0) {
-            HighsInt start = 2 * mipsolver->mipdata_->ARstart_[i];
-            HighsInt end = start + propRowNumChangedBounds_[k].first;
-            for (HighsInt j = start; j != end && !infeasible_; ++j)
-              changeBound(changedbounds[j], Reason::modelRowUpper(i));
+            const size_t end = readPos + propRowNumChangedBounds_[k].first;
+            while (readPos != end && !infeasible_)
+              changeBound(changedbounds.data()[readPos++], Reason::modelRowUpper(i));
 
             if (infeasible_) break;
           }
           if (propRowNumChangedBounds_[k].second != 0) {
-            HighsInt start = 2 * mipsolver->mipdata_->ARstart_[i] +
-                             propRowNumChangedBounds_[k].first;
-            HighsInt end = start + propRowNumChangedBounds_[k].second;
-            for (HighsInt j = start; j != end && !infeasible_; ++j)
-              changeBound(changedbounds[j], Reason::modelRowLower(i));
+            const size_t end = readPos + propRowNumChangedBounds_[k].second;
+            while (readPos != end && !infeasible_)
+              changeBound(changedbounds.data()[readPos++], Reason::modelRowLower(i));
 
             if (infeasible_) break;
           }
@@ -2754,6 +3301,7 @@ bool HighsDomain::propagate() {
           propRowNumChangedBounds_.assign(
               numproprows, std::make_pair(HighsInt{0}, HighsInt{0}));
 
+          size_t written = 0, readPos = 0;
           auto propagateIndex = [&](HighsInt k) {
             HighsInt i = propagateinds[k];
             // first check if cut is marked as deleted
@@ -2768,8 +3316,8 @@ bool HighsDomain::propagate() {
             propRowNumChangedBounds_[k].first = propagateRowUpper(
                 Rindex, Rvalue, Rlen, cutpoolprop.cutpool->getRhs()[i],
                 cutpoolprop.activitycuts_[i], cutpoolprop.activitycutsinf_[i],
-                &changedbounds[cutpoolprop.cutpool->getMatrix().getRowStart(
-                    i)]);
+                changedbounds.reserve(written, Rlen));
+            written += propRowNumChangedBounds_[k].first;
 
             cutpoolprop.recomputeCapacityThreshold(i);
           };
@@ -2783,10 +3331,9 @@ bool HighsDomain::propagate() {
             if (propRowNumChangedBounds_[k].first != 0) {
               cutpoolprop.cutpool->resetAge(
                   i, mipsolver->mipdata_->parallelLockActive());
-              HighsInt start = cutpoolprop.cutpool->getMatrix().getRowStart(i);
-              HighsInt end = start + propRowNumChangedBounds_[k].first;
-              for (HighsInt j = start; j != end && !infeasible_; ++j)
-                changeBound(changedbounds[j], Reason::cut(cutpool, i));
+              const size_t end = readPos + propRowNumChangedBounds_[k].first;
+              while (readPos != end && !infeasible_)
+                changeBound(changedbounds.data()[readPos++], Reason::cut(cutpool, i));
             }
 
             if (infeasible_) break;

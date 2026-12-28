@@ -5,12 +5,75 @@
 /*    Available as open-source under the MIT License                     */
 /*                                                                       */
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <new>
+#include "util/HighsHash.h"
+
 #include "../extern/pdqsort/pdqsort.h"
 #include "mip/HighsMipSolverData.h"
 #include "presolve/HPresolve.h"
 #include "presolve/HPresolveUtils.h"
 
 namespace presolve {
+
+namespace preweight {
+// modexp_M61 processes the low bits first. For each new bit length,
+// replay the previous block with one terminal square (lower half), then
+// multiply those results by their original bases (upper half).
+inline void fill(std::uint64_t* w, std::size_t n) {
+  using H = HighsHashHelpers;
+  for (std::size_t i = 0; i < std::min<std::size_t>(n, 64); ++i)
+    w[i] = H::c[i] & H::M61();
+  for (std::size_t base = 64, len = 64; base < n; base += 2 * len, len *= 2) {
+    const std::size_t mid = std::min(n, base + len);
+    const std::size_t end = std::min(n, base + 2 * len);
+    for (std::size_t i = base; i < mid; ++i)
+      w[i] = H::multiply_modM61(w[i - len], w[i - len]);
+    for (std::size_t i = mid; i < end; ++i)
+      w[i] = H::multiply_modM61(w[i - len], w[i & 63]);
+  }
+}
+
+// Identical to the value-taking sparse_combine, with a cached modexp.
+inline void combine(std::uint64_t& h, std::uint64_t weight, std::uint64_t v) {
+  using H = HighsHashHelpers;
+  v = ((v << 1) & H::M61()) | 1;
+  h += H::multiply_modM61(v, weight);
+  h = (h >> 61) + (h & H::M61());
+  if (h >= H::M61()) h -= H::M61();
+  assert(h < H::M61());
+}
+
+// The original hash packs the signed exponent and the truncated signed
+// fraction times 2^15. Use the same rounded product, then extract its
+// fields only for ordinary binary64 numbers with matching word order.
+inline std::uint32_t code(double v) {
+  using H = HighsHashHelpers;
+  if (std::numeric_limits<double>::is_iec559 &&
+      std::numeric_limits<double>::digits == 53 &&
+      sizeof(double) == sizeof(std::uint64_t)) {
+    const double one = 1.0;
+    std::uint64_t check;
+    std::memcpy(&check, &one, sizeof(check));
+    if (check == (std::uint64_t{1023} << 52)) {
+      const double x = v * H::golden_ratio_reciprocal();
+      std::uint64_t bits;
+      std::memcpy(&bits, &x, sizeof(bits));
+      const int biased = int((bits >> 52) & 2047);
+      if (biased != 0 && biased != 2047) {
+        const int m = 16384 + int((bits >> 38) & 16383);
+        const std::uint32_t e = std::uint16_t(biased - 1022);
+        return (e << 16) | std::uint16_t(bits >> 63 ? -m : m);
+      }
+    }
+  }
+  return H::double_hash_code(v);
+}
+}  // namespace preweight
 
 HPresolve::Result HPresolve::detectParallelRowsAndCols(
     HighsPostsolveStack& postsolve_stack) {
@@ -69,18 +132,44 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
 
   // Step 2: Compute hash values for rows and columns excluding singleton
   // columns
-  for (HighsInt i = 0; i != nnz; ++i) {
-    if (Avalue[i] == 0.0) continue;
-    assert(!rowDeleted[Arow[i]] && !colDeleted[Acol[i]]);
-    if (colsize[Acol[i]] == 1) {
-      colHashes[Acol[i]] = Arow[i];
+  {
+    // Both axes share the same sequence. Bound scratch space by one
+    // word per matrix slot. For degrees of one no squares are needed.
+    const std::size_t n = std::max(rowsize.size(), colsize.size());
+    std::unique_ptr<std::uint64_t[]> weights;
+    if (n > 64 && n <= static_cast<std::size_t>(nnz) &&
+        n <= std::numeric_limits<std::size_t>::max() / sizeof(std::uint64_t)) {
+      weights.reset(new (std::nothrow) std::uint64_t[n]);
+    }
+    if (weights) {
+      preweight::fill(weights.get(), n);
+      for (HighsInt i = 0; i != nnz; ++i) {
+        if (Avalue[i] == 0.0) continue;
+        assert(!rowDeleted[Arow[i]] && !colDeleted[Acol[i]]);
+        if (colsize[Acol[i]] == 1) {
+          colHashes[Acol[i]] = Arow[i];
+        } else {
+          preweight::combine(rowHashes[Arow[i]], weights[Acol[i]],
+                             preweight::code(Avalue[i] / rowMax[Arow[i]].first));
+          preweight::combine(colHashes[Acol[i]], weights[Arow[i]],
+                             preweight::code(Avalue[i] / colMax[Acol[i]].first));
+        }
+      }
     } else {
-      HighsHashHelpers::sparse_combine(rowHashes[Arow[i]], Acol[i],
-                                       HighsHashHelpers::double_hash_code(
-                                           Avalue[i] / rowMax[Arow[i]].first));
-      HighsHashHelpers::sparse_combine(colHashes[Acol[i]], Arow[i],
-                                       HighsHashHelpers::double_hash_code(
-                                           Avalue[i] / colMax[Acol[i]].first));
+      for (HighsInt i = 0; i != nnz; ++i) {
+        if (Avalue[i] == 0.0) continue;
+        assert(!rowDeleted[Arow[i]] && !colDeleted[Acol[i]]);
+        if (colsize[Acol[i]] == 1) {
+          colHashes[Acol[i]] = Arow[i];
+        } else {
+          HighsHashHelpers::sparse_combine(rowHashes[Arow[i]], Acol[i],
+                                           preweight::code(
+                                               Avalue[i] / rowMax[Arow[i]].first));
+          HighsHashHelpers::sparse_combine(colHashes[Acol[i]], Arow[i],
+                                           preweight::code(
+                                               Avalue[i] / colMax[Acol[i]].first));
+        }
+      }
     }
   }
 

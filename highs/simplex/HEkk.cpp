@@ -10,6 +10,9 @@
  */
 #include "simplex/HEkk.h"
 
+#include <algorithm>
+#include <cstring>
+
 #include "lp_data/HighsLpSolverObject.h"
 #include "lp_data/HighsLpUtils.h"
 #include "lp_data/HighsModelUtils.h"
@@ -1014,7 +1017,9 @@ HighsStatus HEkk::solve(const bool force_phase2) {
 
   previous_iteration_cycling_detected = -kHighsIInf;
 
-  initialiseForSolve();
+  const auto initial_scale = options_->cost_scale_factor;
+  const double initial_tolerance = options_->dual_feasibility_tolerance;
+  const HighsInt initial_btran_count = initialiseForSolve();
 
   const HighsDebugStatus simplex_nla_status =
       simplex_nla_.debugCheckData("Before HEkk::solve()");
@@ -1102,7 +1107,11 @@ HighsStatus HEkk::solve(const bool force_phase2) {
                    simplexStrategyToString(kSimplexStrategyDual).c_str());
     }
     HEkkDual dual_solver(*this);
-    call_status = dual_solver.solve(force_phase2);
+    const bool fresh = initial_btran_count >= -1 &&
+                       initial_scale == options_->cost_scale_factor &&
+                       initial_tolerance == options_->dual_feasibility_tolerance;
+    call_status = dual_solver.solveWithInitialDual(
+        force_phase2, fresh ? &initial_btran_count : nullptr);
     assert(called_return_from_solve_);
     return_status = interpretCallStatus(options_->log_options, call_status,
                                         return_status, "HEkkDual::solve");
@@ -1614,7 +1623,7 @@ bool HEkk::isUnconstrainedLp() const {
   return is_unconstrained_lp;
 }
 
-void HEkk::initialiseForSolve() {
+HighsInt HEkk::initialiseForSolve() {
   const HighsStatus return_status = initialiseSimplexLpBasisAndFactor();
   assert(return_status == HighsStatus::kOk);
   assert(status_.has_basis);
@@ -1627,7 +1636,8 @@ void HEkk::initialiseForSolve() {
   initialiseBound(SimplexAlgorithm::kPrimal, kSolvePhaseUnknown, false);
   initialiseNonbasicValueAndMove();
   computePrimal();                // Timed
-  computeDual();                  // Timed
+  const bool initial_density = info_.dual_col_density == 1.0;
+  const HighsInt btran_count = computeDual();  // Timed
   computeSimplexInfeasible();     // Timed
   computeDualObjectiveValue();    // Timed
   computePrimalObjectiveValue();  // Timed
@@ -1640,6 +1650,8 @@ void HEkk::initialiseForSolve() {
   model_status_ = HighsModelStatus::kNotset;
   if (primal_feasible && dual_feasible)
     model_status_ = HighsModelStatus::kOptimal;
+  // -1 means no BTRAN. -2 prevents reuse if the starting density changes.
+  return initial_density ? btran_count : -2;
 }
 
 void HEkk::setSimplexOptions() {
@@ -1965,15 +1977,52 @@ void HEkk::computePrimalObjectiveValue() {
   analysis_.simplexTimerStop(ComputePrObjClock);
 }
 
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(__FAST_MATH__)
+#include <emmintrin.h>
+#define EARLYMIP_OBJECTIVE_FLAGS
+// Only classify flags together. Evaluate every selected product in its
+// original position, including products with either operand equal to zero.
+static inline double orderedDualObjective(HighsInt n, const int8_t* flags,
+                                          const double* value, const double* cost) {
+  double sum = 0;
+  const HighsInt end = n - n % 16;
+  for (HighsInt i = 0; i < end; i += 16) {
+    const __m128i f = _mm_loadu_si128(
+        reinterpret_cast<const __m128i*>(flags + i));
+    unsigned active = 0xffffu ^ _mm_movemask_epi8(
+        _mm_cmpeq_epi8(f, _mm_setzero_si128()));
+    if (active == 0xffffu) {
+      for (HighsInt j = i; j < i + 16; ++j) sum += value[j] * cost[j];
+    } else {
+      while (active) {
+        const HighsInt j = i + __builtin_ctz(active);
+        sum += value[j] * cost[j];
+        active &= active - 1;
+      }
+    }
+  }
+  for (HighsInt i = end; i < n; ++i)
+    if (flags[i]) sum += value[i] * cost[i];
+  return sum;
+}
+#endif
+
 void HEkk::computeDualObjectiveValue(const HighsInt phase) {
   analysis_.simplexTimerStart(ComputeDuObjClock);
   info_.dual_objective_value = 0;
   const HighsInt num_tot = lp_.num_col_ + lp_.num_row_;
+#ifdef EARLYMIP_OBJECTIVE_FLAGS
+  info_.dual_objective_value = orderedDualObjective(
+      num_tot, basis_.nonbasicFlag_.data(), info_.workValue_.data(),
+      info_.workDual_.data());
+#else
   for (HighsInt iCol = 0; iCol < num_tot; iCol++) {
     if (basis_.nonbasicFlag_[iCol])
       info_.dual_objective_value +=
           info_.workValue_[iCol] * info_.workDual_[iCol];
   }
+#endif
   info_.dual_objective_value *= cost_scale_;
   if (phase != 1) {
     // In phase 1 the dual objective has no objective
@@ -2075,17 +2124,98 @@ HighsInt HEkk::computeFactor() {
   return rank_deficiency;
 }
 
+// Only for consecutive unit right-hand sides in DSE initialization.
+// BTRAN emits each surviving pivot once. Read and square in the same
+// index order, clearing sparse entries while they are still in cache.
+template <bool clear_entries>
+static inline double accumulateDseWeight(HighsInt n, const HighsInt* idx, double* a) {
+  HighsInt k = 0;
+  double sum = 0;
+  for (; n - k >= 4; k += 4) {
+    const HighsInt i = idx[k], j = idx[k + 1], p = idx[k + 2], q = idx[k + 3];
+    const double x = a[i], y = a[j], z = a[p], w = a[q];
+    sum += x * x;
+    sum += y * y;
+    sum += z * z;
+    sum += w * w;
+    if (clear_entries) {
+      a[i] = a[j] = a[p] = a[q] = 0;
+    }
+  }
+  for (; k < n; ++k) {
+    const HighsInt i = idx[k];
+    const double x = a[i];
+    sum += x * x;
+    if (clear_entries) a[i] = 0;
+  }
+  return sum;
+}
+
+static double dseWeightAndClear(HVector& row) {
+  const HighsInt n = row.count;
+  double result = 0;
+  if (n < 0) {
+    result = row.norm2();
+    row.clear();
+    return result;
+  }
+  if (n <= row.size * 0.3) {
+    result = accumulateDseWeight<true>(n, row.index.data(), row.array.data());
+  } else {
+    // Dense clears must also reset any zeros not in the index list.
+    result = accumulateDseWeight<false>(n, row.index.data(), row.array.data());
+    row.array.assign(row.size, 0.);
+  }
+  row.clearScalars();
+  return result;
+}
+
 void HEkk::computeDualSteepestEdgeWeights(const bool initial) {
   if (analysis_.analyse_simplex_time) {
     analysis_.simplexTimerStart(SimplexIzDseWtClock);
     analysis_.simplexTimerStart(DseIzClock);
   }
   const HighsInt num_row = lp_.num_row_;
+  auto& saved = simplex_nla_.simplex_iterate_;
+  const bool eligible = initial && saved.valid_ && num_row > 0 &&
+      !analysis_.analyse_simplex_time && !analysis_.analyse_factor_time &&
+      !analysis_.analyse_factor_data && !analysis_.pointer_serial_factor_clocks &&
+      !callback_->user_callback && options_->highs_debug_level <= kHighsDebugLevelCheap;
+  // The saved iterate owns the reference factors. Its original weights
+  // remain independent of these freshly computed initial weights.
+  const bool same = eligible && simplex_nla_.sameBtranFactors(num_row);
+  if (same && saved.initial_dse_weight_.size() == size_t(num_row) &&
+      !std::memcmp(&saved.initial_dse_density_, &info_.row_ep_density,
+                   sizeof(double))) {
+    std::copy_n(saved.initial_dse_weight_.begin(), num_row, dual_edge_weight_.begin());
+    info_.row_ep_density = saved.final_dse_density_;
+    return;
+  }
+  const double input_density = info_.row_ep_density;
   HVector row_ep;
   row_ep.setup(num_row);
   assert((HighsInt)dual_edge_weight_.size() >= num_row);
-  for (HighsInt iRow = 0; iRow < num_row; iRow++)
-    dual_edge_weight_[iRow] = computeDualSteepestEdgeWeight(iRow, row_ep);
+  for (HighsInt iRow = 0; iRow < num_row; iRow++) {
+    row_ep.count = 1;
+    row_ep.index[0] = iRow;
+    row_ep.array[iRow] = 1;
+    row_ep.packFlag = false;
+    simplex_nla_.btranUnitInScaledSpace(row_ep, info_.row_ep_density,
+                                    analysis_.pointer_serial_factor_clocks);
+    const double local_row_ep_density = (1.0 * row_ep.count) / lp_.num_row_;
+    updateOperationResultDensity(local_row_ep_density, info_.row_ep_density);
+    if (iRow == num_row - 1) {
+      dual_edge_weight_[iRow] = row_ep.norm2();
+      break;
+    }
+    dual_edge_weight_[iRow] = dseWeightAndClear(row_ep);
+  }
+  if (same) {
+    saved.initial_dse_weight_.assign(dual_edge_weight_.begin(),
+                                     dual_edge_weight_.begin() + num_row);
+    saved.initial_dse_density_ = input_density;
+    saved.final_dse_density_ = info_.row_ep_density;
+  }
   if (analysis_.analyse_simplex_time) {
     analysis_.simplexTimerStop(SimplexIzDseWtClock);
     analysis_.simplexTimerStop(DseIzClock);
@@ -2105,7 +2235,7 @@ double HEkk::computeDualSteepestEdgeWeight(const HighsInt iRow,
   row_ep.index[0] = iRow;
   row_ep.array[iRow] = 1;
   row_ep.packFlag = false;
-  simplex_nla_.btranInScaledSpace(row_ep, info_.row_ep_density,
+  simplex_nla_.btranUnitInScaledSpace(row_ep, info_.row_ep_density,
                                   analysis_.pointer_serial_factor_clocks);
   const double local_row_ep_density = (1.0 * row_ep.count) / lp_.num_row_;
   updateOperationResultDensity(local_row_ep_density, info_.row_ep_density);
@@ -2113,6 +2243,60 @@ double HEkk::computeDualSteepestEdgeWeight(const HighsInt iRow,
 }
 
 // Update the DSE weights
+// Update only the dense, already scaled branch. Preserve even a negative
+// zero or a NaN payload in a weight if its column coefficient is zero.
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(__FMA__) && !defined(__FAST_MATH__)
+#include <immintrin.h>
+#define EARLYMIP_EDGE_AVX
+namespace {
+__attribute__((target("avx")))
+static void edgeAvx(HighsInt end, const double* col, const double* dse,
+                    double* weight, double pivot, double kai) {
+  const __m256d p = _mm256_set1_pd(pivot);
+  const __m256d q = _mm256_set1_pd(kai);
+  const __m256d floor = _mm256_set1_pd(kMinDualSteepestEdgeWeight);
+  for (HighsInt i = 0; i < end; i += 4) {
+    const __m256d a = _mm256_loadu_pd(col+i);
+    const __m256d active = _mm256_cmp_pd(a, _mm256_setzero_pd(), _CMP_NEQ_UQ);
+    const __m256d old = _mm256_loadu_pd(weight+i);
+    const __m256d t = _mm256_mul_pd(_mm256_and_pd(active, p), a);
+    const __m256d v = _mm256_and_pd(active, _mm256_loadu_pd(dse+i));
+    const __m256d u = _mm256_mul_pd(_mm256_and_pd(active, q), v);
+    const __m256d inc = _mm256_mul_pd(a, _mm256_add_pd(t, u));
+    const __m256d next = _mm256_add_pd(_mm256_and_pd(active, old), inc);
+    // std::max(floor, next) returns the floor on a tie or an unordered pair.
+    const __m256d clipped = _mm256_max_pd(next, floor);
+    _mm256_storeu_pd(weight+i, _mm256_or_pd(_mm256_and_pd(active, clipped),
+                                            _mm256_andnot_pd(active, old)));
+  }
+}
+}  // namespace
+#endif
+// Keep the scalar operation order per active row. With zero coefficients
+// neither read nor overwrite the corresponding edge weights.
+#if defined(EARLYMIP_EDGE_AVX)
+namespace {
+__attribute__((target("avx512f"), noinline))
+static void edgeBlocks512(HighsInt end, const double* col, const double* dse,
+                          double* weight, double pivot, double kai) {
+  const __m512d p = _mm512_set1_pd(pivot);
+  const __m512d q = _mm512_set1_pd(kai);
+  const __m512d floor = _mm512_set1_pd(kMinDualSteepestEdgeWeight);
+  for (HighsInt i = 0; i < end; i += 8) {
+    const __m512d a = _mm512_loadu_pd(col + i);
+    const __mmask8 active = _mm512_cmp_pd_mask(a, _mm512_setzero_pd(), _CMP_NEQ_UQ);
+    const __m512d t = _mm512_maskz_mul_pd(active, p, a);
+    const __m512d u = _mm512_maskz_mul_pd(active, q, _mm512_loadu_pd(dse + i));
+    const __m512d inc = _mm512_mul_pd(a, _mm512_add_pd(t, u));
+    const __m512d next = _mm512_add_pd(_mm512_maskz_loadu_pd(active, weight + i), inc);
+    // The second operand is returned on an unordered comparison or a tie.
+    _mm512_mask_storeu_pd(weight + i, active, _mm512_max_pd(next, floor));
+  }
+}
+}  // namespace
+#endif
+
 void HEkk::updateDualSteepestEdgeWeights(
     const HighsInt row_out, const HighsInt variable_in, const HVector* column,
     const double new_pivotal_edge_weight, const double Kai,
@@ -2228,7 +2412,22 @@ void HEkk::updateDualSteepestEdgeWeights(
   const bool use_row_indices =
       simplex_nla_.sparseLoopStyle(column_count, num_row, to_entry);
   const bool convert_to_scaled_space = !simplex_in_scaled_space_;
-  for (HighsInt iEntry = 0; iEntry < to_entry; iEntry++) {
+  HighsInt first_entry = 0;
+#ifdef EARLYMIP_EDGE_AVX
+  if (!DSE_check && !use_row_indices && !convert_to_scaled_space &&
+      to_entry >= 4 && __builtin_cpu_supports("avx")) {
+    if (to_entry >= 8 && __builtin_cpu_supports("avx512f")) {
+      first_entry = to_entry - to_entry % 8;
+      edgeBlocks512(first_entry, column_array, dual_steepest_edge_array,
+                    dual_edge_weight_.data(), new_pivotal_edge_weight, Kai);
+    } else {
+      first_entry = to_entry - to_entry % 4;
+      edgeAvx(first_entry,column_array,dual_steepest_edge_array,dual_edge_weight_.data(),
+              new_pivotal_edge_weight,Kai);
+    }
+  }
+#endif
+  for (HighsInt iEntry = first_entry; iEntry < to_entry; iEntry++) {
     const HighsInt iRow = use_row_indices ? variable_index[iEntry] : iEntry;
     double aa_iRow = column_array[iRow];
     if (!aa_iRow) continue;
@@ -2723,12 +2922,65 @@ void HEkk::initialiseLpRowCost() {
   }
 }
 
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(__FAST_MATH__)
+#include <immintrin.h>
+#define EARLYMIP_INITIAL_BLOCKS
+// The move is zero on basic, fixed and free columns. Only nonbasic
+// values may be written; a fixed column must retain the lower bound's bits.
+__attribute__((target("avx512f,avx2"), noinline))
+static HighsInt initialBlocks512(
+    const HighsInt n, const int8_t* flag, int8_t* move,
+    const double* lo, const double* hi, double* value) {
+  static_assert(kNonbasicMoveZe == 0, "default move");
+  const __m512d inf = _mm512_set1_pd(kHighsInf);
+  const __m512i sign = _mm512_set1_epi64(-9223372036854775807LL - 1);
+  const HighsInt end = n - n % 8;
+  for (HighsInt i = 0; i < end; i += 8) {
+    const __m128i flags = _mm_loadl_epi64(
+        reinterpret_cast<const __m128i*>(flag + i));
+    const __mmask8 active = ~_mm_movemask_epi8(
+        _mm_cmpeq_epi8(flags, _mm_setzero_si128()));
+    const __m128i moves = _mm_loadl_epi64(
+        reinterpret_cast<const __m128i*>(move + i));
+    const __mmask8 preferUpper = _mm_movemask_epi8(
+        _mm_cmpeq_epi8(moves, _mm_set1_epi8(kNonbasicMoveDn)));
+    const __m512d lower = _mm512_maskz_loadu_pd(active, lo + i);
+    const __m512d upper = _mm512_maskz_loadu_pd(active, hi + i);
+    const __mmask8 fixed = _mm512_mask_cmp_pd_mask(active, lower, upper, _CMP_EQ_OQ);
+    const __mmask8 live = active & ~fixed;
+    const __m512d negLower = _mm512_castsi512_pd(
+        _mm512_xor_si512(_mm512_castpd_si512(lower), sign));
+    const __mmask8 noLower = _mm512_mask_cmp_pd_mask(live, negLower, inf, _CMP_GE_OQ);
+    const __mmask8 noUpper = _mm512_mask_cmp_pd_mask(live, upper, inf, _CMP_GE_OQ);
+    const __mmask8 down = live & ~noUpper & (noLower | preferUpper);
+    const __mmask8 up = live & ~noLower & ~down;
+    const __m512d initial = _mm512_mask_mov_pd(
+        _mm512_maskz_mov_pd(fixed | up, lower), down, upper);
+    _mm512_mask_storeu_pd(value + i, active, initial);
+    const __m512i next = _mm512_mask_set1_epi64(
+        _mm512_maskz_set1_epi64(up, kNonbasicMoveUp), down, kNonbasicMoveDn);
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(move + i),
+                     _mm512_cvtepi64_epi8(next));
+  }
+  return end;
+}
+#endif
+
 void HEkk::initialiseNonbasicValueAndMove() {
   // Initialise workValue and nonbasicMove from nonbasicFlag and
   // bounds, except for boxed variables when nonbasicMove is used to
   // set workValue=workLower/workUpper
   const HighsInt num_tot = lp_.num_col_ + lp_.num_row_;
-  for (HighsInt iVar = 0; iVar < num_tot; iVar++) {
+  HighsInt first = 0;
+#ifdef EARLYMIP_INITIAL_BLOCKS
+  if (num_tot >= 8 && __builtin_cpu_supports("avx512f") &&
+      __builtin_cpu_supports("avx2") && __builtin_cpu_supports("popcnt"))
+    first = initialBlocks512(
+        num_tot, basis_.nonbasicFlag_.data(), basis_.nonbasicMove_.data(),
+        info_.workLower_.data(), info_.workUpper_.data(), info_.workValue_.data());
+#endif
+  for (HighsInt iVar = first; iVar < num_tot; iVar++) {
     if (!basis_.nonbasicFlag_[iVar]) {
       // Basic variable
       basis_.nonbasicMove_[iVar] = kNonbasicMoveZe;
@@ -2852,6 +3104,20 @@ void HEkk::choosePriceTechnique(const HighsInt price_strategy,
       price_strategy == kSimplexPriceStrategyRowSwitchColSwitch;
 }
 
+
+static void maskBN(HVector& result, const int8_t* flag, const HighsInt* basic,
+                   HighsInt m, HighsInt n) {
+  // At most one structural basic per row. Budget one cache line per visit.
+  if (basic && m <= n / 8) {
+    for (HighsInt k = 0; k < m; ++k) {
+      const HighsInt j = basic[k];
+      if (j >= 0 && j < n) result.array[j] *= flag[j];
+    }
+    return;
+  }
+  for (HighsInt i = 0; i < n; ++i) result.array[i] *= flag[i];
+}
+
 void HEkk::tableauRowPrice(const bool quad_precision, const HVector& row_ep,
                            HVector& row_ap, const HighsInt debug_report) {
   analysis_.simplexTimerStart(PriceClock);
@@ -2898,8 +3164,15 @@ void HEkk::tableauRowPrice(const bool quad_precision, const HVector& row_ep,
     // variables, so zero these by exploiting the fact that, for basic
     // variables, nonbasicFlag[*]=0
     const int8_t* nonbasicFlag = basis_.nonbasicFlag_.data();
-    for (HighsInt iCol = 0; iCol < solver_num_col; iCol++)
-      row_ap.array[iCol] *= nonbasicFlag[iCol];
+    if (!quad_precision && debug_report < kDebugReportAll && &row_ap != &row_ep) {
+      const HighsInt* basic =
+          status_.has_basis && basis_.basicIndex_.size() == static_cast<size_t>(solver_num_row)
+              ? basis_.basicIndex_.data() : nullptr;
+      maskBN(row_ap, nonbasicFlag, basic, solver_num_row, solver_num_col);
+    } else {
+      for (HighsInt iCol = 0; iCol < solver_num_col; iCol++)
+        row_ap.array[iCol] *= nonbasicFlag[iCol];
+    }
   }
   // Update the record of average row_ap density
   const double local_row_ap_density = (double)row_ap.count / solver_num_col;
@@ -2924,19 +3197,118 @@ void HEkk::fullPrice(const HVector& full_col, HVector& full_row) {
   analysis_.simplexTimerStop(PriceFullClock);
 }
 
+// Fresh solutions here are never packed for a basis update.
+template <bool transpose>
+static inline void setupSolveColumn(HVector& col, const HighsInt size,
+                                   const double expected_density) {
+  col.size = size;
+  col.count = 0;
+  col.index.resize(size);
+  col.array.assign(size, 0.0);
+  // The same density is passed unchanged to both triangular solves. Only
+  // solveHyper needs the mark array and stack. Keep them if either
+  // stage might use it, including equality and unordered comparisons.
+  const double upper = transpose ? kHyperBtranU : kHyperFtranU;
+  const double lower = transpose ? kHyperBtranL : kHyperFtranL;
+  if (!(expected_density > upper && expected_density > lower)) {
+    col.cwork.assign(size + 6400, 0);
+    col.iwork.assign(size_t(size) * 4, 0);
+  }
+  col.packCount = 0;
+  col.packFlag = false;
+  col.synthetic_tick = 0;
+  col.next = 0;
+}
+
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(__FAST_MATH__)
+#include <immintrin.h>
+#define EARLYMIP_PRIMAL_MASKS
+// Each bit marks a nonbasic variable with nonzero value. Use an unordered
+// comparison for !=, skip inactive lanes, and leave all sums to the caller.
+__attribute__((target("avx512f,avx2"), noinline))
+static void primalMasks512(HighsInt n, const int8_t* flag,
+                           const double* value, unsigned* masks) {
+  const __m512d zero = _mm512_setzero_pd();
+  for (HighsInt k = 0; k < n; k += 16) {
+    const __m128i f = _mm_loadu_si128(
+        reinterpret_cast<const __m128i*>(flag + k));
+    const unsigned active =
+        ~_mm_movemask_epi8(_mm_cmpeq_epi8(f, _mm_setzero_si128()));
+    const unsigned lo = _mm512_mask_cmp_pd_mask(
+        __mmask8(active), _mm512_loadu_pd(value + k), zero, _CMP_NEQ_UQ);
+    const unsigned hi = _mm512_mask_cmp_pd_mask(
+        __mmask8(active >> 8), _mm512_loadu_pd(value + k + 8), zero,
+        _CMP_NEQ_UQ);
+    masks[k / 16] = lo | (hi << 8);
+  }
+}
+#endif
+
+template <typename Apply>
+static inline void visitPrimalColumns(const int8_t* flag, const double* values,
+                                      HighsInt first, HighsInt size,
+                                      const Apply& apply) {
+  HighsInt i = 0;
+#ifdef EARLYMIP_PRIMAL_MASKS
+  if (size >= 16 && __builtin_cpu_supports("avx512f") &&
+      __builtin_cpu_supports("avx2") && __builtin_cpu_supports("popcnt")) {
+    unsigned masks[16];
+    const HighsInt end = size - size % 16;
+    while (i < end) {
+      const HighsInt n = std::min<HighsInt>(end - i, 256);
+      primalMasks512(n, flag + first + i, values + first + i, masks);
+      for (HighsInt k = 0; k < n; k += 16) {
+        unsigned bits = masks[k / 16];
+        while (bits) {
+          apply(first + i + k + __builtin_ctz(bits));
+          bits &= bits - 1;
+        }
+      }
+      i += n;
+    }
+  }
+#endif
+  for (; i < size; ++i) {
+    const HighsInt j = first + i;
+    if (flag[j] && values[j] != 0) apply(j);
+  }
+}
+
 void HEkk::computePrimal() {
   analysis_.simplexTimerStart(ComputePrimalClock);
   const HighsInt num_row = lp_.num_row_;
   const HighsInt num_col = lp_.num_col_;
   // Setup a local buffer for the values of basic variables
   HVector primal_col;
-  primal_col.setup(num_row);
-  primal_col.clear();
-  for (HighsInt i = 0; i < num_col + num_row; i++) {
-    if (basis_.nonbasicFlag_[i] && info_.workValue_[i] != 0) {
-      lp_.a_matrix_.collectAj(primal_col, i, info_.workValue_[i]);
-    }
-  }
+  // Start with a fresh zero vector. Accumulate structural columns
+  // followed by logical columns, preserving the order and tiny-value rule
+  // of HighsSparseMatrix::collectAj across the entire right-hand side.
+  setupSolveColumn<false>(primal_col, num_row, info_.primal_col_density);
+  const HighsSparseMatrix& matrix = lp_.a_matrix_;
+  assert(matrix.isColwise() && matrix.num_col_ == num_col);
+  const auto* flag = basis_.nonbasicFlag_.data();
+  const double* values = info_.workValue_.data();
+  const HighsInt* start = matrix.start_.data();
+  const HighsInt* rows = matrix.index_.data();
+  const double* coeff = matrix.value_.data();
+  double* rhs = primal_col.array.data();
+  HighsInt* index = primal_col.index.data();
+  HighsInt count = 0;
+  auto add = [&](HighsInt row, double term) {
+    const double before = rhs[row];
+    const double value = before + term;
+    if (before == 0) index[count++] = row;
+    rhs[row] = (fabs(value) < kHighsTiny) ? kHighsZero : value;
+  };
+  visitPrimalColumns(flag, values, 0, num_col, [&](HighsInt j) {
+    const double multiplier = values[j];
+    const HighsInt end = start[j + 1];
+    for (HighsInt i = start[j]; i < end; ++i)
+      add(rows[i], multiplier * coeff[i]);
+  });
+  visitPrimalColumns(flag, values, num_col, num_row, [&](HighsInt j) { add(j - num_col, values[j]); });
+  primal_col.count = count;
   // It's possible that the buffer has no nonzeros, so performing
   // FTRAN is unnecessary. Not much of a saving, but the zero density
   // looks odd in the analysis!
@@ -2961,39 +3333,114 @@ void HEkk::computePrimal() {
   analysis_.simplexTimerStop(ComputePrimalClock);
 }
 
-void HEkk::computeDual() {
-  analysis_.simplexTimerStart(ComputeDualClock);
-  // Create a local buffer for the pi vector
-  HVector dual_col;
-  dual_col.setup(lp_.num_row_);
-  dual_col.clear();
-  for (HighsInt iRow = 0; iRow < lp_.num_row_; iRow++) {
-    const double value = info_.workCost_[basis_.basicIndex_[iRow]] +
-                         info_.workShift_[basis_.basicIndex_[iRow]];
-    if (value) {
-      dual_col.index[dual_col.count++] = iRow;
-      dual_col.array[iRow] = value;
+// The full-price result is consumed exactly once by computeDual. Keep the
+// order and small-value test of priceByColumn(false), including subtraction
+// of positive zero for an empty, cancelled or discarded dot product.
+// Avoid a per-column lookahead on irregular columns.
+
+static inline void subtractDualPrices(const HighsSparseMatrix& a,
+                                      const HVector& column, double* dual) {
+  assert(a.isColwise());
+  const HighsInt* start = a.start_.data();
+  const HighsInt* row = a.index_.data();
+  const double* coeff = a.value_.data();
+  const double* x = column.array.data();
+  // Select the paired loop only if an initial pair has matching lengths.
+  // Check again at each pair, as later columns may differ.
+  if (a.num_col_ < 2 || start[1] - start[0] != start[2] - start[1]) {
+    for (HighsInt j = 0; j < a.num_col_; ++j) {
+      double value = 0.0;
+      const HighsInt end = start[j + 1];
+      for (HighsInt i = start[j]; i < end; ++i) value += x[row[i]] * coeff[i];
+      dual[j] -= std::fabs(value) > kHighsTiny ? value : 0.0;
+    }
+    return;
+  }
+  // If the average length is below four, avoid looking ahead at every
+  // column. Consume the first two terms together when both exist.
+  if (a.num_col_ && (start[a.num_col_] - start[0]) / 4 < a.num_col_) {
+    for (HighsInt j = 0; j < a.num_col_; ++j) {
+      HighsInt i = start[j];
+      const HighsInt end = start[j + 1];
+      double value = 0.0;
+      if (end - i >= 2) {
+        value += x[row[i]] * coeff[i];
+        value += x[row[i + 1]] * coeff[i + 1];
+        i += 2;
+      }
+      for (; i < end; ++i) value += x[row[i]] * coeff[i];
+      dual[j] -= std::fabs(value) > kHighsTiny ? value : 0.0;
+    }
+    return;
+  }
+  for (HighsInt j = 0; j < a.num_col_; ++j) {
+    const HighsInt begin = start[j];
+    const HighsInt end = start[j + 1];
+    const HighsInt len = end - begin;
+    double value = 0.0;
+    if (len >= 4 && j + 1 < a.num_col_ && start[j + 2] - end == len) {
+      double next = 0.0;
+      for (HighsInt i = begin; i < end; ++i) {
+        value += x[row[i]] * coeff[i];
+        next += x[row[i + len]] * coeff[i + len];
+      }
+      dual[j] -= std::fabs(value) > kHighsTiny ? value : 0.0;
+      ++j;
+      dual[j] -= std::fabs(next) > kHighsTiny ? next : 0.0;
+    } else {
+      for (HighsInt i = begin; i < end; ++i) value += x[row[i]] * coeff[i];
+      dual[j] -= std::fabs(value) > kHighsTiny ? value : 0.0;
     }
   }
+}
+
+HighsInt HEkk::computeDual() {
+  analysis_.simplexTimerStart(ComputeDualClock);
   // If debugging, save the current duals
   const bool debug_compute_dual = false;
   if (debug_compute_dual) {
     debugComputeDual(true);
     debugSimplexDualInfeasible("(old duals)", true);
   }
-  // Copy the costs in case the basic costs are all zero
+  // Form the shifted costs once, then gather basic costs in row order.
   const HighsInt num_tot = lp_.num_col_ + lp_.num_row_;
   for (HighsInt i = 0; i < num_tot; i++)
     info_.workDual_[i] = info_.workCost_[i] + info_.workShift_[i];
 
-  if (dual_col.count) {
+  HVector dual_col;
+  const HighsInt num_row = lp_.num_row_;
+  HighsInt first = 0;
+  while (first < num_row && !info_.workDual_[basis_.basicIndex_[first]])
+    ++first;
+  dual_col.count = 0;
+  if (first < num_row) {
+    // This local BTRAN never requests an update copy. Keep HVector's
+    // solve workspace only if the hyper-sparse path is possible.
+    setupSolveColumn<true>(dual_col, num_row, info_.dual_col_density);
+    for (HighsInt iRow = first; iRow < num_row; ++iRow) {
+      const double value = info_.workDual_[basis_.basicIndex_[iRow]];
+      if (value) {
+        dual_col.index[dual_col.count++] = iRow;
+        dual_col.array[iRow] = value;
+      }
+    }
+  }
+
+  const bool did_btran = dual_col.count != 0;
+  if (did_btran) {
     fullBtran(dual_col);
-    // Create a local buffer for the values of reduced costs
-    HVector dual_row;
-    dual_row.setup(lp_.num_col_);
-    fullPrice(dual_col, dual_row);
-    for (HighsInt i = 0; i < lp_.num_col_; i++)
-      info_.workDual_[i] -= dual_row.array[i];
+    if (analysis_.analyse_simplex_summary_data) {
+      // Create a local buffer for the values of reduced costs
+      HVector dual_row;
+      dual_row.setup(lp_.num_col_);
+      fullPrice(dual_col, dual_row);
+      for (HighsInt i = 0; i < lp_.num_col_; i++)
+        info_.workDual_[i] -= dual_row.array[i];
+    } else {
+      analysis_.simplexTimerStart(PriceFullClock);
+      subtractDualPrices(lp_.a_matrix_, dual_col, info_.workDual_.data());
+      analysis_.simplexTimerStop(PriceFullClock);
+    }
     for (HighsInt i = lp_.num_col_; i < num_tot; i++)
       info_.workDual_[i] -= dual_col.array[i - lp_.num_col_];
     if (debug_compute_dual) {
@@ -3007,6 +3454,7 @@ void HEkk::computeDual() {
   info_.sum_dual_infeasibilities = kHighsIllegalInfeasibilityMeasure;
 
   analysis_.simplexTimerStop(ComputeDualClock);
+  return did_btran ? dual_col.count : -1;
 }
 
 double HEkk::computeDualForTableauColumn(const HighsInt iVar,
@@ -3243,6 +3691,50 @@ void HEkk::computeSimplexInfeasible() {
   computeSimplexDualInfeasible();
 }
 
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(__FAST_MATH__)
+#include <immintrin.h>
+#define EARLYMIP_PRIMAL_BLOCKS
+// Examine eight bounds at a time. Only use the masks to select work:
+// the scalar differences, strict tests and sums keep the original order.
+__attribute__((target("avx512f"), noinline))
+static HighsInt primalBlocks512(
+    const HighsInt n, const int8_t* flag, const double* x,
+    const double* lo, const double* hi, const double tol,
+    HighsInt& count, double& maximum, double& sum) {
+  const __m512d tolerance = _mm512_set1_pd(tol);
+  const HighsInt end = n - n % 8;
+  for (HighsInt i = 0; i < end; i += 8) {
+    __mmask8 active = 0xff;
+    if (flag) {
+      const __m128i flags = _mm_loadl_epi64(
+          reinterpret_cast<const __m128i*>(flag + i));
+      active = ~_mm_movemask_epi8(_mm_cmpeq_epi8(flags, _mm_setzero_si128()));
+      if (!active) continue;
+    }
+    const __m512d values = _mm512_maskz_loadu_pd(active, x + i);
+    const __m512d lower = _mm512_maskz_loadu_pd(active, lo + i);
+    const __m512d below = _mm512_maskz_sub_pd(active, lower, tolerance);
+    const __mmask8 low = _mm512_mask_cmp_pd_mask(active, values, below, _CMP_LT_OQ);
+    const __mmask8 remaining = active & ~low;
+    const __m512d upper = _mm512_maskz_loadu_pd(remaining, hi + i);
+    const __m512d above = _mm512_maskz_add_pd(remaining, upper, tolerance);
+    const __mmask8 high = _mm512_mask_cmp_pd_mask(remaining, values, above, _CMP_GT_OQ);
+    for (unsigned mask = low | high; mask; mask &= mask - 1) {
+      const unsigned lane = __builtin_ctz(mask);
+      const HighsInt j = i + lane;
+      const double d = (low & (1u << lane)) ? lo[j] - x[j] : x[j] - hi[j];
+      if (d > 0) {
+        if (d > tol) ++count;
+        maximum = std::max(d, maximum);
+        sum += d;
+      }
+    }
+  }
+  return end;
+}
+#endif
+
 void HEkk::computeSimplexPrimalInfeasible() {
   // Computes num/max/sum of primal infeasibilities according to the
   // simplex bounds. This is used to determine optimality in dual
@@ -3258,7 +3750,21 @@ void HEkk::computeSimplexPrimalInfeasible() {
   max_primal_infeasibility = 0;
   sum_primal_infeasibility = 0;
 
-  for (HighsInt i = 0; i < lp_.num_col_ + lp_.num_row_; i++) {
+  HighsInt first_nonbasic = 0;
+  HighsInt first_basic = 0;
+#ifdef EARLYMIP_PRIMAL_BLOCKS
+  const bool blocks = lp_.num_col_ + lp_.num_row_ >= 8 &&
+                      __builtin_cpu_supports("avx512f") &&
+                      __builtin_cpu_supports("avx2") &&
+                      __builtin_cpu_supports("popcnt");
+  if (blocks)
+    first_nonbasic = primalBlocks512(
+        lp_.num_col_ + lp_.num_row_, basis_.nonbasicFlag_.data(),
+        info_.workValue_.data(), info_.workLower_.data(), info_.workUpper_.data(),
+        scaled_primal_feasibility_tolerance, num_primal_infeasibility,
+        max_primal_infeasibility, sum_primal_infeasibility);
+#endif
+  for (HighsInt i = first_nonbasic; i < lp_.num_col_ + lp_.num_row_; i++) {
     if (basis_.nonbasicFlag_[i]) {
       // Nonbasic column
       double value = info_.workValue_[i];
@@ -3280,7 +3786,15 @@ void HEkk::computeSimplexPrimalInfeasible() {
       }
     }
   }
-  for (HighsInt i = 0; i < lp_.num_row_; i++) {
+#ifdef EARLYMIP_PRIMAL_BLOCKS
+  if (blocks && lp_.num_row_ >= 8)
+    first_basic = primalBlocks512(
+        lp_.num_row_, nullptr, info_.baseValue_.data(), info_.baseLower_.data(),
+        info_.baseUpper_.data(), scaled_primal_feasibility_tolerance,
+        num_primal_infeasibility, max_primal_infeasibility,
+        sum_primal_infeasibility);
+#endif
+  for (HighsInt i = first_basic; i < lp_.num_row_; i++) {
     // Basic variable
     double value = info_.baseValue_[i];
     double lower = info_.baseLower_[i];
@@ -3303,6 +3817,59 @@ void HEkk::computeSimplexPrimalInfeasible() {
   analysis_.simplexTimerStop(ComputePrIfsClock);
 }
 
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(__FAST_MATH__)
+#include <immintrin.h>
+#define EARLYMIP_DUAL_BLOCKS
+// Keep positive violations even below tolerance: they affect the maximum
+// and the sum. Only the count uses the inclusive tolerance comparison.
+__attribute__((target("avx512f,avx2"), noinline))
+static HighsInt dualBlocks512(
+    const HighsInt n, const int8_t* flag, const int8_t* move,
+    const double* dual, const double* lo, const double* hi, const double tol,
+    HighsInt& count, double& maximum, double& sum) {
+  const __m512d infinity = _mm512_set1_pd(kHighsInf);
+  const __m512i sign = _mm512_set1_epi64(-9223372036854775807LL - 1);
+  const HighsInt end = n - n % 8;
+  for (HighsInt i = 0; i < end; i += 8) {
+    const __m128i flags = _mm_loadl_epi64(
+        reinterpret_cast<const __m128i*>(flag + i));
+    const __mmask8 active = ~_mm_movemask_epi8(
+        _mm_cmpeq_epi8(flags, _mm_setzero_si128()));
+    if (!active) continue;
+    const __m512d d = _mm512_maskz_loadu_pd(active, dual + i);
+    const __m512i lower = _mm512_castpd_si512(_mm512_maskz_loadu_pd(active, lo + i));
+    const __m512d negativeLower = _mm512_castsi512_pd(_mm512_xor_si512(lower, sign));
+    const __mmask8 noLower =
+        _mm512_mask_cmp_pd_mask(active, negativeLower, infinity, _CMP_GE_OQ);
+    const __m512d upper = _mm512_maskz_loadu_pd(noLower, hi + i);
+    const __mmask8 freeVar =
+        _mm512_mask_cmp_pd_mask(noLower, upper, infinity, _CMP_GE_OQ);
+    // Promote to int before negation, just like the scalar expression.
+    const __m128i moves = _mm_loadl_epi64(
+        reinterpret_cast<const __m128i*>(move + i));
+    const __m256i neg = _mm256_sub_epi32(
+        _mm256_setzero_si256(), _mm256_cvtepi8_epi32(moves));
+    const __m512d magnitude =
+        _mm512_castsi512_pd(_mm512_andnot_si512(sign, _mm512_castpd_si512(d)));
+    const __m512d v = _mm512_mask_mul_pd(
+        magnitude, active & ~freeVar, _mm512_cvtepi32_pd(neg), d);
+    unsigned mask = _mm512_mask_cmp_pd_mask(active, v, _mm512_setzero_pd(), _CMP_GT_OQ);
+    if (!mask) continue;
+    alignas(64) double lanes[8];
+    _mm512_store_pd(lanes, v);
+    do {
+      const double x = lanes[__builtin_ctz(mask)];
+      if (x >= tol) ++count;
+      maximum = std::max(x, maximum);
+      sum += x;
+      mask &= mask - 1;
+    } while (mask);
+  }
+  return end;
+}
+#endif
+
 void HEkk::computeSimplexDualInfeasible() {
   analysis_.simplexTimerStart(ComputeDuIfsClock);
   // Computes num/max/sum of dual infeasibilities in phase 1 and phase
@@ -3318,14 +3885,26 @@ void HEkk::computeSimplexDualInfeasible() {
   max_dual_infeasibility = 0;
   sum_dual_infeasibility = 0;
 
-  for (HighsInt iCol = 0; iCol < lp_.num_col_ + lp_.num_row_; iCol++) {
+  HighsInt first_dual = 0;
+#ifdef EARLYMIP_DUAL_BLOCKS
+  if (lp_.num_col_ + lp_.num_row_ >= 8 &&
+      __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx2") &&
+      __builtin_cpu_supports("popcnt"))
+    first_dual = dualBlocks512(
+        lp_.num_col_ + lp_.num_row_, basis_.nonbasicFlag_.data(),
+        basis_.nonbasicMove_.data(), info_.workDual_.data(),
+        info_.workLower_.data(), info_.workUpper_.data(),
+        scaled_dual_feasibility_tolerance, num_dual_infeasibility,
+        max_dual_infeasibility, sum_dual_infeasibility);
+#endif
+  for (HighsInt iCol = first_dual; iCol < lp_.num_col_ + lp_.num_row_; iCol++) {
     if (!basis_.nonbasicFlag_[iCol]) continue;
     // Nonbasic column
     const double dual = info_.workDual_[iCol];
     const double lower = info_.workLower_[iCol];
     const double upper = info_.workUpper_[iCol];
     double dual_infeasibility = 0;
-    if (highs_isInfinity(-lower) && highs_isInfinity(upper)) {
+    if (-lower >= kHighsInf && upper >= kHighsInf) {
       // Free: any nonzero dual value is infeasible
       dual_infeasibility = fabs(dual);
     } else {

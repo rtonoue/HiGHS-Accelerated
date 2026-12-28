@@ -12,6 +12,12 @@
  */
 #include "simplex/HSimplexNla.h"
 
+#include <cfenv>
+#include <cstring>
+#if defined(__SSE__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
+
 #include <stdio.h>
 
 #include "../extern/pdqsort/pdqsort.h"
@@ -105,6 +111,48 @@ void HSimplexNla::ftran(HVector& rhs, const double expected_density,
   applyBasisMatrixRowScale(rhs);
   ftranInScaledSpace(rhs, expected_density, factor_timer_clock_pointer);
   applyBasisMatrixColScale(rhs);
+}
+
+namespace {
+template <typename T>
+bool sameBtranArray(const std::vector<T>& x, const std::vector<T>& y) {
+  return x.size() == y.size() &&
+         (x.empty() || !std::memcmp(x.data(), y.data(), sizeof(T) * x.size()));
+}
+}  // namespace
+
+bool HSimplexNla::sameBtranFactors(HighsInt num_row) const {
+  const auto& a = factor_;
+  const auto& b = simplex_iterate_.invert_;
+  // Restrict this shortcut to an unmodified FT factorization, in the
+  // default arithmetic environment used when the weights were saved.
+  if (num_row <= 0 || a.num_row != num_row || a.update_method != kUpdateMethodFt ||
+      !a.pf_pivot_index.empty() || !b.pf_pivot_index.empty() ||
+      a.u_pivot_index.size() != size_t(num_row) ||
+      a.inv_num_row != 1.0 / num_row || std::fegetround() != FE_TONEAREST)
+    return false;
+#if defined(__SSE__) || defined(_M_X64)
+  // Rounding control, exception masks, flush-to-zero and denormals.
+  if ((_mm_getcsr() & 0xffc0u) != 0x1f80u) return false;
+#endif
+  return sameBtranArray(a.l_pivot_index, b.l_pivot_index) &&
+         sameBtranArray(a.l_pivot_lookup, b.l_pivot_lookup) &&
+         sameBtranArray(a.lr_start, b.lr_start) &&
+         sameBtranArray(a.lr_index, b.lr_index) &&
+         sameBtranArray(a.lr_value, b.lr_value) &&
+         sameBtranArray(a.u_pivot_index, b.u_pivot_index) &&
+         sameBtranArray(a.u_pivot_lookup, b.u_pivot_lookup) &&
+         sameBtranArray(a.u_pivot_value, b.u_pivot_value) &&
+         sameBtranArray(a.ur_start, b.ur_start) &&
+         sameBtranArray(a.ur_lastp, b.ur_lastp) &&
+         sameBtranArray(a.ur_index, b.ur_index) &&
+         sameBtranArray(a.ur_value, b.ur_value);
+}
+
+void HSimplexNla::btranUnitInScaledSpace(
+    HVector& rhs, const double expected_density,
+    HighsTimerClock* factor_timer_clock_pointer) const {
+  factor_.btranImpl(rhs, expected_density, factor_timer_clock_pointer, true);
 }
 
 void HSimplexNla::btranInScaledSpace(
@@ -421,6 +469,47 @@ void HSimplexNla::reportPackValue(const std::string& message,
   printf("\n");
 }
 
+
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(__FAST_MATH__)
+#include <immintrin.h>
+#define EARLYMIP_SHARED_VALUES
+// When both arrays are the same, only a NaN can compare unequal.
+// Do not pre-evaluate floating comparisons: a later signalling NaN
+// must not raise an exception before an earlier error is handled.
+// Recheck subnormals in order too, to preserve the denormal operand
+// status flag (or trap) on x86.
+__attribute__((target("avx512f"), noinline))
+static HighsInt sharedValues512(const double* values, const HighsInt n) {
+  const __m512i magnitude = _mm512_set1_epi64(0x7fffffffffffffffLL);
+  const __m512i normal = _mm512_set1_epi64(0x0010000000000000LL);
+  const __m512i range = _mm512_set1_epi64(0x7fe0000000000000LL);
+  const HighsInt end = n - n % 8;
+  for (HighsInt i = 0; i < end; i += 8) {
+    const __m512i x = _mm512_loadu_si512(values + i);
+    const __m512i bits = _mm512_and_si512(x, magnitude);
+    // Unsigned subtraction maps subnormals below the lower bound to
+    // values above the range. Signed zero requires no special handling.
+    if (_mm512_mask_cmpgt_epu64_mask(_mm512_test_epi64_mask(bits, bits),
+                                     _mm512_sub_epi64(bits, normal), range))
+      return i;
+  }
+  return end;
+}
+#endif
+
+static HighsInt firstMatrixDifference(const double* values, const double* factor,
+                                      const HighsInt n) {
+  HighsInt i = 0;
+#ifdef EARLYMIP_SHARED_VALUES
+  if (values == factor && n >= 8 && __builtin_cpu_supports("avx512f"))
+    i = sharedValues512(values, n);
+#endif
+  for (; i < n; ++i)
+    if (values[i] != factor[i]) return i;
+  return -1;
+}
+
 HighsDebugStatus HSimplexNla::debugCheckData(const std::string& message) const {
   if (options_->highs_debug_level < kHighsDebugLevelCheap)
     return HighsDebugStatus::kOk;
@@ -430,7 +519,7 @@ HighsDebugStatus HSimplexNla::debugCheckData(const std::string& message) const {
   } else {
     scale_status = "non-NULL";
   }
-  HighsLp check_lp = *lp_;
+  const HighsLp& check_lp = *lp_;
   bool error0_found = false;
   bool error1_found = false;
   bool error2_found = false;
@@ -457,14 +546,14 @@ HighsDebugStatus HSimplexNla::debugCheckData(const std::string& message) const {
       assert(!error_found);
       return HighsDebugStatus::kLogicalError;
     }
-  } else {
-    check_lp.applyScale();
   }
   HighsInt error_col = -1;
-  for (HighsInt iCol = 0; iCol < check_lp.num_col_ + 1; iCol++) {
-    if (check_lp.a_matrix_.start_[iCol] != factor_Astart[iCol]) {
-      error_col = iCol;
-      break;
+  if (factor_Astart != check_lp.a_matrix_.start_.data()) {
+    for (HighsInt iCol = 0; iCol < check_lp.num_col_ + 1; iCol++) {
+      if (check_lp.a_matrix_.start_[iCol] != factor_Astart[iCol]) {
+        error_col = iCol;
+        break;
+      }
     }
   }
   error_found = error_col >= 0;
@@ -480,10 +569,12 @@ HighsDebugStatus HSimplexNla::debugCheckData(const std::string& message) const {
   }
   HighsInt nnz = check_lp.numNz();
   HighsInt error_el = -1;
-  for (HighsInt iEl = 0; iEl < nnz; iEl++) {
-    if (check_lp.a_matrix_.index_[iEl] != factor_Aindex[iEl]) {
-      error_el = iEl;
-      break;
+  if (factor_Aindex != check_lp.a_matrix_.index_.data()) {
+    for (HighsInt iEl = 0; iEl < nnz; iEl++) {
+      if (check_lp.a_matrix_.index_[iEl] != factor_Aindex[iEl]) {
+        error_el = iEl;
+        break;
+      }
     }
   }
   error_found = error_el >= 0;
@@ -497,21 +588,44 @@ HighsDebugStatus HSimplexNla::debugCheckData(const std::string& message) const {
     assert(!error_found);
     return HighsDebugStatus::kLogicalError;
   }
-  for (HighsInt iEl = 0; iEl < nnz; iEl++) {
-    if (check_lp.a_matrix_.value_[iEl] != factor_Avalue[iEl]) {
-      error_el = iEl;
-      break;
-    }
-  }
-  error_found = error_el >= 0;
-  if (error_found) {
+  // The factor has its own scaled matrix only for an unscaled LP
+  // with scaling factors. Match HighsLp::applyScale without scaling
+  // costs or bounds: only matrix entries are compared here.
+  const auto& a = check_lp.a_matrix_;
+  const auto& scale = check_lp.scale_;
+  assert(!scale_ || !check_lp.is_scaled_ || scale.has_scaling);
+  const bool apply_scale =
+      scale_ && !check_lp.is_scaled_ && scale.has_scaling;
+
+  auto value_error = [&](HighsInt el, double expected) {
     highsLogUser(options_->log_options, HighsLogType::kError,
                  "CheckNlaData: (%s) scale_ is %s check_lp.a_matrix_.value_ != "
                  "factor_Avalue for el %d (%g != %g)\n",
-                 message.c_str(), scale_status.c_str(), (int)error_el,
-                 check_lp.a_matrix_.value_[error_el], factor_Avalue[error_el]);
-    assert(!error_found);
+                 message.c_str(), scale_status.c_str(), (int)el,
+                 expected, factor_Avalue[el]);
+    assert(false);
     return HighsDebugStatus::kLogicalError;
+  };
+  if (!apply_scale) {
+    const HighsInt el =
+        firstMatrixDifference(a.value_.data(), factor_Avalue, nnz);
+    if (el >= 0) return value_error(el, a.value_[el]);
+  } else if (a.isColwise() && a.start_[0] == 0) {
+    for (HighsInt col = 0; col < a.num_col_; ++col) {
+      const HighsInt end = a.start_[col + 1];
+      for (HighsInt el = a.start_[col]; el < end; ++el) {
+        const HighsInt row = a.index_[el];
+        const double expected = a.value_[el] * (scale.col[col] * scale.row[row]);
+        if (expected != factor_Avalue[el]) return value_error(el, expected);
+      }
+    }
+  } else {
+    // Retain the matrix implementation for nonstandard storage.
+    HighsSparseMatrix scaled = a;
+    scaled.applyScale(scale);
+    for (HighsInt el = 0; el < nnz; ++el)
+      if (scaled.value_[el] != factor_Avalue[el])
+        return value_error(el, scaled.value_[el]);
   }
   return HighsDebugStatus::kOk;
 }

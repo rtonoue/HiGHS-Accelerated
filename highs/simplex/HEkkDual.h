@@ -46,6 +46,13 @@ class HEkkDual {
    * @brief Solve a model instance
    */
   HighsStatus solve(const bool force_phase2 = false);
+  // Only HEkk::solve can hand off freshly computed, unperturbed duals.
+ private:
+  friend class HEkk;
+  HighsStatus solveWithInitialDual(const bool force_phase2,
+                                   const HighsInt* initial_btran_count);
+
+ public:
 
   const SimplexAlgorithm algorithm = SimplexAlgorithm::kDual;
 
@@ -101,6 +108,12 @@ class HEkkDual {
    */
 
   void rebuild();
+
+ private:
+  void startPhase2(const HighsInt* first_btran);
+  void rebuildInitial(const HighsInt* first_btran);
+
+ public:
 
   /**
    * @brief Remove perturbation and recompute the dual solution

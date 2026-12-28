@@ -53,6 +53,7 @@ class HighsSplitDeque {
   struct WorkerBunk;
 
  private:
+  enum class IdlePolicy : unsigned char { Nested, Default, Park };
   struct OwnerData {
     cache_aligned::shared_ptr<WorkerBunk> workerBunk = nullptr;
     cache_aligned::unique_ptr<HighsSplitDeque>* workers = nullptr;
@@ -63,6 +64,7 @@ class HighsSplitDeque {
     int ownerId = -1;
     HighsTask* rootTask = nullptr;
     bool allStolenCopy = true;
+    IdlePolicy idlePolicy = IdlePolicy::Nested;
   };
 
   struct StealerData {
@@ -178,9 +180,13 @@ class HighsSplitDeque {
       }
     }
 
-    HighsTask* waitForNewTask(HighsSplitDeque* localDeque) {
+    HighsTask* waitForNewTask(HighsSplitDeque* localDeque,
+                              bool park = false) {
       pushSleeper(localDeque);
-      localDeque->stealerData.semaphore.acquire();
+      if (park)
+        localDeque->stealerData.semaphore.acquireWithoutSpinning();
+      else
+        localDeque->stealerData.semaphore.acquire();
 
       TSAN_ANNOTATE_HAPPENS_AFTER(&localDeque->stealerData.injectedTask);
 
@@ -489,7 +495,16 @@ class HighsSplitDeque {
   /// wait until notified
   void wait() { stealerData.semaphore.acquire(); }
 
-  void runStolenTask(HighsTask* task) {
+  // Called on the owner only. Work borrowed during a join never
+  // changes the wait policy of its enclosing assignment.
+  void preferBlockingWait() {
+    if (ownerData.idlePolicy == IdlePolicy::Default)
+      ownerData.idlePolicy = IdlePolicy::Park;
+  }
+
+  bool runStolenTask(HighsTask* task, bool workerLoop = false) {
+    const IdlePolicy saved = ownerData.idlePolicy;
+    ownerData.idlePolicy = workerLoop ? IdlePolicy::Default : IdlePolicy::Nested;
     HighsTask* prevRootTask = ownerData.rootTask;
     ownerData.rootTask = task;
     uint32_t currentHead = ownerData.head;
@@ -497,6 +512,7 @@ class HighsSplitDeque {
       HighsSplitDeque* owner = task->run(this);
       if (owner) owner->notify();
     } catch (const HighsTask::Interrupt&) {
+      ownerData.idlePolicy = IdlePolicy::Nested;
       // in case the task was interrupted we unwind and cancel all subtasks of
       // the stolen task
 
@@ -569,7 +585,10 @@ class HighsSplitDeque {
     }
 
     ownerData.rootTask = prevRootTask;
+    const bool park = ownerData.idlePolicy == IdlePolicy::Park;
+    ownerData.idlePolicy = saved;
     checkInterrupt();
+    return park;
   }
 
   // steal from the stealer until this task is finished or no more work can be

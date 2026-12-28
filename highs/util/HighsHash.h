@@ -28,9 +28,6 @@
 #pragma intrinsic(_BitScanReverse)
 #ifdef _WIN64
 #pragma intrinsic(_BitScanReverse64)
-#pragma intrinsic(__popcnt64)
-#else
-#pragma intrinsic(__popcnt)
 #endif
 #endif
 
@@ -126,11 +123,16 @@ struct HighsHashHelpers {
   }
 
   static int popcnt(uint64_t x) {
-#ifdef _WIN64
-    return static_cast<int>(__popcnt64(x));
-#else
-    return __popcnt(x & 0xffffffffu) + __popcnt(x >> 32);
-#endif
+    constexpr uint64_t m1 = 0x5555555555555555ull;
+    constexpr uint64_t m2 = 0x3333333333333333ull;
+    constexpr uint64_t m4 = 0x0f0f0f0f0f0f0f0full;
+    constexpr uint64_t h01 = 0x0101010101010101ull;
+
+    x -= (x >> 1) & m1;
+    x = (x & m2) + ((x >> 2) & m2);
+    x = (x + (x >> 4)) & m4;
+
+    return (x * h01) >> 56;
   }
 #else
   // integer log2 algorithm without floating point arithmetic. It uses an

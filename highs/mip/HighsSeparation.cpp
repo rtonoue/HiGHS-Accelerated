@@ -1,3 +1,4 @@
+#include "HighsSoftMemory.h"
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 /*                                                                       */
 /*    This file is part of the HiGHS linear optimization suite           */
@@ -141,6 +142,8 @@ HighsInt HighsSeparation::separationRound(HighsDomain& propdomain,
 
   for (const std::unique_ptr<HighsSeparator>& separator : separators) {
     separator->run(*lp, lpAggregator, transLp, mipworker_.getCutPool());
+    // Before separate() starts transferring cuts to the LP.
+    if (highs_memory::stopping(false)) return 0;
     if (mipworker_.getGlobalDomain().infeasible()) {
       status = HighsLpRelaxation::Status::kInfeasible;
       return 0;

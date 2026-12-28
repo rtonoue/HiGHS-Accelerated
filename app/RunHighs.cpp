@@ -13,6 +13,9 @@
 #include "Highs.h"
 #include "HighsRuntimeOptions.h"
 
+#include "HighsSoftMemory.h"
+#include "HighsProcessMemory.h"
+
 static bool written_cli_copyright_line = false;
 
 void cliCopyrightLine(const HighsLogOptions& log_options) {
@@ -59,6 +62,11 @@ int main(int argc, char** argv) {
   argv = app.ensure_utf8(argv);
 
   setupCommandLineOptions(app, cmd_options);
+  int memory_mib = 0;
+  app.add_option("--mip_soft_memory_limit_mib", memory_mib,
+                 "MIP process memory budget in MiB (0 disables). Limit nested "
+                 "children at 80%, all children at 90%, stop at 95%.")
+      ->check(CLI::NonNegativeNumber);
 
   try {
     std::string usage_msg =
@@ -134,14 +142,51 @@ int main(int argc, char** argv) {
     status = highs.writePresolvedModel(options.write_presolved_model_file);
     return runHighsReturn(highs, status);
   }
+  if (memory_mib && (!highs.getLp().isMip() || options.solve_relaxation ||
+                     options.solver != kHighsChooseString)) {
+    std::fprintf(stderr, "Soft memory limit requires a MIP solve with solver=choose.\n");
+    return runHighsReturn(highs, HighsStatus::kError);
+  }
+  // The standalone CLI owns exactly one solve. No environment or global
+  // option changes for other executables. Share its latch with every child.
+  highs_memory::Budget budget(memory_mib, highs_memory::processBytes);
+  if (memory_mib) highs_memory::active() = &budget;
   // Solve the model
   HighsStatus run_status = highs.run();
-  if (run_status == HighsStatus::kError)
+  if (run_status == HighsStatus::kError) {
+    if (memory_mib) highs_memory::active() = nullptr;
     return runHighsReturn(highs, run_status);
+  }
+  if (memory_mib) {
+    const bool interrupted = budget.stopped() &&
+        highs.getModelStatus() == HighsModelStatus::kHighsInterrupt;
+    highsLogUser(log_options, HighsLogType::kInfo,
+                 "MIP memory budget %d MiB, sampled peak %llu bytes, "
+                 "samples %u, nested skips %u, child skips %u\n",
+                 memory_mib, (unsigned long long)budget.peak, budget.samples,
+                 budget.nested_skips.load(), budget.child_skips.load());
+    highsLogUser(log_options, HighsLogType::kInfo,
+                 "MIP cut growth refusals %u\n", budget.denied_cuts);
+    if (budget.forecast)
+      highsLogUser(log_options, HighsLogType::kInfo,
+                   "MIP memory forecast %llu bytes\n",
+                   (unsigned long long)budget.forecast);
+    if (interrupted) {
+      const char* reason = budget.failed ? "MIP memory sampling failed"
+                                         : "MIP soft memory limit reached";
+      highsLogUser(log_options, HighsLogType::kWarning, "%s\n", reason);
+      if (!options.output_flag || !options.log_to_console)
+        std::fprintf(stderr, "%s\n", reason);
+      // Highs::run may return the writeSolution status. Keep the warning
+      // even if the incumbent was successfully written. Never hide errors.
+      if (run_status == HighsStatus::kOk) run_status = HighsStatus::kWarning;
+    }
+  }
 
   // Shut down task executor for explicit release of memory.
   // Valgrind still reachable otherwise.
   highs.resetThreadScheduler(true);
+  if (memory_mib) highs_memory::active() = nullptr;
 
   return runHighsReturn(highs, run_status);
 }

@@ -14,6 +14,7 @@
 #include "mip/HighsDomain.h"
 #include "mip/HighsMipSolver.h"
 #include "mip/HighsMipSolverData.h"
+#include "stop572.h"
 #include "mip/HighsMipWorker.h"
 #include "mip/HighsPseudocost.h"
 #include "mip/MipTimer.h"
@@ -532,6 +533,13 @@ void HighsLpRelaxation::addCuts(HighsCutSet& cutset) {
     (void)success;
     assert(lpsolver.getLp().num_row_ ==
            (HighsInt)lpsolver.getLp().row_lower_.size());
+    auto* epoch572=tableau572::current();
+    if (success && epoch572 && epoch572->lp==this && !epoch572->created.empty()) {
+      const auto now=epoch572->nodes();
+      for (HighsInt i=0; i<numcuts; ++i)
+        if (epoch572->pool==&mipsolver.mipdata_->cutpools[cutset.cutpools[i]])
+          epoch572->selected(cutset.cutindices[i],now);
+    }
     cutset.clear();
   }
 }

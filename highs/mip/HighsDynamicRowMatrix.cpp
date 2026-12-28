@@ -1,3 +1,4 @@
+#include "HighsSoftMemory.h"
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 /*                                                                       */
 /*    This file is part of the HiGHS linear optimization suite           */
@@ -19,81 +20,91 @@ HighsDynamicRowMatrix::HighsDynamicRowMatrix(HighsInt ncols) {
 /// adds a row to the matrix with the given values and returns its index
 HighsInt HighsDynamicRowMatrix::addRow(HighsInt* Rindex, double* Rvalue,
                                        HighsInt Rlen, bool linkCols) {
-  HighsInt rowindex;
-  HighsInt start;
-  HighsInt end;
+// Keep row storage contiguous. Column links are needed only as far as
+  // the last linked entry, even if a longer unlinked row was added first.
+  auto it = freespaces_.empty() ? freespaces_.end() :
+      freespaces_.lower_bound(std::make_pair(Rlen, HighsInt{-1}));
+  const bool append = it == freespaces_.end();
+  const HighsInt start = append ? HighsInt(ARindex_.size()) : it->second;
+  const HighsInt end = start + Rlen;
+  const HighsInt oldLinkEnd = HighsInt(ARrowindex_.size());
+  const bool growLinks = linkCols && Rlen && end > oldLinkEnd;
 
-  // insert the row in an existing empty space or append the values to the end
-  // if no space that is large enough exists
-  std::set<std::pair<HighsInt, HighsInt>>::iterator it;
-  if (freespaces_.empty() || (it = freespaces_.lower_bound(std::make_pair(
-                                  Rlen, HighsInt{-1}))) == freespaces_.end()) {
-    start = ARindex_.size();
-    end = start + Rlen;
-
-    ARindex_.resize(end);
-    ARvalue_.resize(end);
-    ARrowindex_.resize(end);
-    AprevPos_.resize(end, -1);
-    AnextPos_.resize(end, -1);
-    AprevNeg_.resize(end, -1);
-    AnextNeg_.resize(end, -1);
-  } else {
-    std::pair<HighsInt, HighsInt> freeslot = *it;
-    freespaces_.erase(it);
-
-    start = freeslot.second;
-    end = start + Rlen;
-    // if the space was not completely occupied, we register the remainder of
-    // it again in the priority queue
-    if (freeslot.first > Rlen) {
-      freespaces_.emplace(freeslot.first - Rlen, end);
+  // Even reusing a hole can now require growing the links. Check before
+  // touching any data, including the free-space and deleted-row lists.
+  if (highs_memory::active() && (append || growLinks)) {
+    highs_memory::Growth growth;
+    if (append) {
+      growth.append(ARindex_, Rlen);
+      growth.append(ARvalue_, Rlen);
+    }
+    if (growLinks) {
+      const size_t count = size_t(end) - ARrowindex_.size();
+      growth.append(ARrowindex_, count);
+      growth.append(AprevPos_, count);
+      growth.append(AnextPos_, count);
+      growth.append(AnextNeg_, count);
+    }
+    const auto additional = growth.peakIncrease();
+    if (additional) {
+      bool deny = false;
+      if (highs_memory::active()->sample(true, additional, &deny) ==
+              highs_memory::stop || deny)
+        return -1;
     }
   }
 
-  // register the range of values for this row with a reused or a new index
+  const HighsInt rowindex = deletedrows_.empty() ? HighsInt(ARrange_.size())
+                                                 : deletedrows_.back();
+  if (append) {
+    if (Rlen) {
+      ARindex_.insert(ARindex_.end(), Rindex, Rindex + Rlen);
+      ARvalue_.insert(ARvalue_.end(), Rvalue, Rvalue + Rlen);
+    }
+  } else {
+    const HighsInt available = it->first;
+    freespaces_.erase(it);
+    if (available > Rlen) freespaces_.emplace(available - Rlen, end);
+    if (Rlen) {
+      std::copy_n(Rindex, Rlen, ARindex_.begin() + start);
+      std::copy_n(Rvalue, Rlen, ARvalue_.begin() + start);
+    }
+  }
+
+  if (growLinks) {
+    ARrowindex_.resize(end, rowindex);
+    // Each entry belongs to exactly one sign list. Share the predecessor
+    // array across signs. The two forward arrays remain visible to the
+    // existing inline column iterators. AprevNeg_ stays empty for ABI parity.
+    AprevPos_.resize(end, -1);
+    AnextPos_.resize(end, -1);
+    AnextNeg_.resize(end, -1);
+  }
   if (deletedrows_.empty()) {
-    rowindex = ARrange_.size();
     ARrange_.emplace_back(start, end);
     colsLinked.push_back(linkCols);
   } else {
-    rowindex = deletedrows_.back();
     deletedrows_.pop_back();
-    ARrange_[rowindex].first = start;
-    ARrange_[rowindex].second = end;
+    ARrange_[rowindex] = std::make_pair(start, end);
     colsLinked[rowindex] = linkCols;
   }
-
-  // now add the nonzeros in the order sorted by the index value
-  for (HighsInt i = start; i != end; ++i) {
-    ARindex_[i] = Rindex[i - start];
-    ARvalue_[i] = Rvalue[i - start];
-    ARrowindex_[i] = rowindex;
-  }
-
-  // link the row values to the columns
   if (!linkCols) return rowindex;
 
-  for (HighsInt i = start; i != end; ++i) {
-    HighsInt col = ARindex_[i];
-
-    if (ARvalue_[i] > 0) {
-      AprevPos_[i] = -1;
-      HighsInt head = AheadPos_[col];
-      AheadPos_[col] = i;
-      AnextPos_[i] = head;
-
-      if (head != -1) AprevPos_[head] = i;
-    } else {
-      AprevNeg_[i] = -1;
-      HighsInt head = AheadNeg_[col];
-      AheadNeg_[col] = i;
-      AnextNeg_[i] = head;
-
-      if (head != -1) AprevNeg_[head] = i;
-    }
+  // resize already initialized the new suffix. Reset just the reused part.
+  if (start < oldLinkEnd) {
+    const HighsInt stop = std::min(end, oldLinkEnd);
+    std::fill(ARrowindex_.begin() + start, ARrowindex_.begin() + stop, rowindex);
+    std::fill(AprevPos_.begin() + start, AprevPos_.begin() + stop, -1);
   }
-
+  for (HighsInt i = start; i != end; ++i) {
+    const HighsInt col = ARindex_[i];
+    const bool positive = ARvalue_[i] > 0;
+    HighsInt& head = positive ? AheadPos_[col] : AheadNeg_[col];
+    HighsInt& next = positive ? AnextPos_[i] : AnextNeg_[i];
+    next = head;
+    if (head != -1) AprevPos_[head] = i;
+    head = i;
+  }
   return rowindex;
 }
 
@@ -123,12 +134,12 @@ void HighsDynamicRowMatrix::unlinkColumns(HighsInt rowindex) {
         AheadPos_[col] = next;
       }
     } else {
-      HighsInt prev = AprevNeg_[i];
+      HighsInt prev = AprevPos_[i];
       HighsInt next = AnextNeg_[i];
 
       if (next != -1) {
-        assert(AprevNeg_[next] == i);
-        AprevNeg_[next] = prev;
+        assert(AprevPos_[next] == i);
+        AprevPos_[next] = prev;
       }
 
       if (prev != -1) {
@@ -169,12 +180,12 @@ void HighsDynamicRowMatrix::removeRow(HighsInt rowindex) {
           AheadPos_[col] = next;
         }
       } else {
-        HighsInt prev = AprevNeg_[i];
+        HighsInt prev = AprevPos_[i];
         HighsInt next = AnextNeg_[i];
 
         if (next != -1) {
-          assert(AprevNeg_[next] == i);
-          AprevNeg_[next] = prev;
+          assert(AprevPos_[next] == i);
+          AprevPos_[next] = prev;
         }
 
         if (prev != -1) {
