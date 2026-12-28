@@ -1107,19 +1107,76 @@ void HPresolve::shrinkProblem(HighsPostsolveStack& postsolve_stack) {
 }
 
 
+// Signatures are fixed for one dominatedColumns pass. Use the orientation
+// giving a nonnegative coefficient when the row is written as <=.
+// A zero mask is a sentinel: always hand this candidate to the full scan.
+struct DominanceItem {
+  uint64_t bits;
+  double magnitude;
+  HighsInt col;
+  HighsVarType type;
+
+  static uint64_t pack(uint32_t lo, uint32_t hi) {
+    return uint64_t(lo) | (uint64_t(hi) << 32);
+  }
+
+  static DominanceItem make(HighsInt k, HighsVarType type, double a,
+                            bool negate, bool deleted, double lower,
+                            double upper, std::pair<uint32_t,uint32_t> sig) {
+    const bool positive = (a > 0) != negate;
+    const bool finite = positive ? lower != -kHighsInf : upper != kHighsInf;
+    uint64_t bits = 0;
+    if (finite && !deleted && std::isfinite(a))
+      bits = positive ? pack(sig.first, ~sig.second)
+                      : pack(sig.second, ~sig.first);
+    return {bits, std::abs(a), k, type};
+  }
+
+  // Only used with a finite normalized anchor strictly larger than tol.
+  // The opposite sign cannot pass: -magnitude + tol <= tol < anchor.
+  // For a ranged row, abs(anchor - (-magnitude)) >= anchor > tol.
+  bool skip(uint64_t mask, HighsInt j, HighsVarType jtype, bool ranged,
+            double anchor, double tol, bool predictiveOnly, size_t& checks,
+            size_t& predictive) const {
+    if (!(bits & mask) || col == j || type != jtype) return false;
+    if (ranged ? std::abs(anchor - magnitude) > tol : anchor > magnitude + tol)
+      return true;
+    // Same type and finite oriented bound: exactly one failed check.
+    ++checks;
+    predictive += predictiveOnly;
+    return true;
+  }
+};
+
+
 // While checking dominance, findNonzero may rotate a row tree, but its
-// in-order positions are unchanged. Store only these positions, never
-// coefficients, bounds, costs, or the outcome of a dominance check.
+// in-order positions are unchanged. Store the positions first. On repeated scans also keep
+// oriented filters. Discard both before any fixing or bound change.
 class DominanceRows {
   struct Entry {
     HighsInt start = -1;
     HighsInt size = 0;
+    int filter = -1;
   };
   std::vector<Entry> entries;
   std::vector<HighsInt> touched;
   std::vector<HighsInt> positions;
 
  public:
+  std::vector<DominanceItem> filters;
+
+  template <typename Make>
+  int prepare(HighsInt row, size_t count, Make make) {
+    // Only on a hit in the position cache. Bound auxiliary storage even
+    // when a model contains many different long rows.
+    auto& entry = entries[row];
+    if (entry.filter >= 0) return entry.filter;
+    if (count < 32 || count > 262144 - filters.size()) return -1;
+    entry.filter = static_cast<int>(filters.size());
+    for (size_t i = 0; i < count; ++i) filters.push_back(make(i));
+    return entry.filter;
+  }
+
   explicit DominanceRows(HighsInt numRows) : entries(numRows) {}
 
   bool load(HighsInt row, HighsInt size, std::vector<HighsInt>& dest) {
@@ -1148,7 +1205,11 @@ class DominanceRows {
   }
 
   void invalidate() {
-    for (HighsInt row : touched) entries[row].start = -1;
+    for (HighsInt row : touched) {
+      entries[row].start = -1;
+      entries[row].filter = -1;
+    }
+    filters.clear();
     touched.clear();
     positions.clear();
   }
@@ -1245,22 +1306,8 @@ HPresolve::Result HPresolve::dominatedColumns(
         model->integrality_[k] == HighsVarType::kContinuous)
       return false;
 
-    // check the signatures
-    uint32_t sjMinus = signatures[j].first;
-    uint32_t sjPlus = signatures[j].second;
-    if (scalj == -1) std::swap(sjPlus, sjMinus);
-
-    uint32_t skMinus = signatures[k].first;
-    uint32_t skPlus = signatures[k].second;
-    if (scalk == -1) std::swap(skPlus, skMinus);
-
-    // the set of rows with a negative coefficient must be a superset of the
-    // dominated columns set of rows with a negative coefficient
-    if ((~sjMinus & skMinus) != 0) return false;
-
-    // the set of rows with a positive coefficient must be a subset of the
-    // dominated columns set of rows with a positive coefficient
-    if ((sjPlus & ~skPlus) != 0) return false;
+    // checkRow screened this pair before entering checkCols.
+    assert(!DominanceScreen(signatures[j], scalj).reject(signatures[k], scalk));
 
     // the dominating columns cost must be smaller or equal to the dominated
     // columns cost
@@ -1353,7 +1400,7 @@ HPresolve::Result HPresolve::dominatedColumns(
     // lambda for fixing variables
     auto fixCol = [&](HighsInt col, HighsInt direction) {
       // A fixing and its singleton/doubleton cascades can delete or
-      // replace positions in any row. Bound-only changes cannot.
+      // replace positions in any row. Also discard the oriented filters.
       snapshots.invalidate();
       numFixedCols++;
       if (direction > 0) {
@@ -1423,6 +1470,7 @@ HPresolve::Result HPresolve::dominatedColumns(
           HPRESOLVE_CHECKED_CALL(fixCol(col, HighsInt{1}));
         } else if (model->integrality_[col] != HighsVarType::kContinuous) {
           numModifiedBndsPredBndAnalysis++;
+          snapshots.invalidate();
           HPRESOLVE_CHECKED_CALL(changeColLower(col, lowerBound));
         }
       }
@@ -1434,6 +1482,7 @@ HPresolve::Result HPresolve::dominatedColumns(
           HPRESOLVE_CHECKED_CALL(fixCol(col, HighsInt{-1}));
         } else if (model->integrality_[col] != HighsVarType::kContinuous) {
           numModifiedBndsPredBndAnalysis++;
+          snapshots.invalidate();
           HPRESOLVE_CHECKED_CALL(changeColUpper(col, upperBound));
         }
       }
@@ -1515,7 +1564,8 @@ HPresolve::Result HPresolve::dominatedColumns(
     // lambda for finding a domination relationship in the given row
     auto checkRow = [&](HighsInt row, HighsInt col, HighsInt direction,
                         double bestVal, bool boundImplied, bool hasCliques) {
-      if (!snapshots.load(row, rowsize[row], rowpositions)) {
+      const bool reused = snapshots.load(row, rowsize[row], rowpositions);
+      if (!reused) {
         storeRow(row);
         snapshots.remember(row, rowpositions);
       }
@@ -1534,7 +1584,31 @@ HPresolve::Result HPresolve::dominatedColumns(
                                  numDomChecksPredBndAnalysis);
         return true;
       };
+      const bool negate = model->row_upper_[row] == kHighsInf;
+      const double anchor = (negate ? -direction : direction) * bestVal;
+      const double tol = options->small_matrix_value;
+      const bool ranged = isRanged(row);
+      const auto jtype = model->integrality_[col];
+      const uint64_t mask = DominanceItem::pack(screen.missing, screen.forbidden);
+      int filter = -1;
+      if (reused && anchor > tol && std::isfinite(anchor)) {
+        filter = snapshots.prepare(row, rowpositions.size(), [&](size_t i) {
+          const HighsInt pos = rowpositions[i];
+          const HighsInt k = Acol[pos];
+          return DominanceItem::make(k, model->integrality_[k], Avalue[pos],
+                                     negate, colDeleted[k], model->col_lower_[k],
+                                     model->col_upper_[k], signatures[k]);
+        });
+      }
       for (const HighsSliceNonzero& nonz : getStoredRow()) {
+        // A previous detailed check might have changed the model. No
+        // filters can be rebuilt until the next call to checkRow.
+        if (filter >= 0 && !snapshots.filters.empty() &&
+            snapshots.filters[filter++].skip(mask, col, jtype, ranged, anchor,
+                                             tol, onlyPredBndAnalysis,
+                                             numDomChecks,
+                                             numDomChecksPredBndAnalysis))
+          continue;
         // get column index
         HighsInt k = nonz.index();
 
