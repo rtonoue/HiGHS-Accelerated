@@ -169,6 +169,66 @@ static HighsInt filterPossibleAvx2(
   }
   return count;
 }
+
+#include <cstddef>
+#include <type_traits>
+namespace {
+using Candidate264 = std::pair<HighsInt, double>;
+// The packed stores below require the x86-64 ABI: 32-bit column at byte
+// zero, four bytes of padding, then the double at byte eight.
+constexpr bool packedLayout264 =
+    std::is_standard_layout<Candidate264>::value &&
+    sizeof(Candidate264) == 16 && sizeof(HighsInt) == 4 &&
+    sizeof(double) == 8 && offsetof(Candidate264, first) == 0 &&
+    offsetof(Candidate264, second) == 8;
+
+// Unpack-low writes lanes 0 and 2, unpack-high writes 1 and 3.
+// Arrange the stable prefix in this order before interleaving the fields.
+__attribute__((target("avx2,popcnt")))
+static HighsInt filterPossibleAvx2Pairs264(
+    HighsInt n, const HighsInt* ids, const double* values, const int8_t* move,
+    HighsInt move_out, double threshold, std::pair<HighsInt, double>* dst) {
+  static const unsigned char order[16][8] = {
+      {0, 1, 0, 1, 0, 1, 0, 1},
+      {0, 1, 0, 1, 0, 1, 0, 1},
+      {2, 3, 0, 1, 0, 1, 0, 1},
+      {0, 1, 0, 1, 2, 3, 0, 1},
+      {4, 5, 0, 1, 0, 1, 0, 1},
+      {0, 1, 0, 1, 4, 5, 0, 1},
+      {2, 3, 0, 1, 4, 5, 0, 1},
+      {0, 1, 4, 5, 2, 3, 0, 1},
+      {6, 7, 0, 1, 0, 1, 0, 1},
+      {0, 1, 0, 1, 6, 7, 0, 1},
+      {2, 3, 0, 1, 6, 7, 0, 1},
+      {0, 1, 6, 7, 2, 3, 0, 1},
+      {4, 5, 0, 1, 6, 7, 0, 1},
+      {0, 1, 6, 7, 4, 5, 0, 1},
+      {2, 3, 6, 7, 4, 5, 0, 1},
+      {0, 1, 4, 5, 2, 3, 6, 7}};
+  const __m256d direction = _mm256_set1_pd(move_out);
+  const __m256d limit = _mm256_set1_pd(threshold);
+  HighsInt count = 0;
+  for (HighsInt i = 0; i < n; i += 4) {
+    const __m128i side = _mm_setr_epi32(move[ids[i]], move[ids[i+1]],
+                                        move[ids[i+2]], move[ids[i+3]]);
+    const __m256d signed_value = _mm256_mul_pd(_mm256_loadu_pd(values+i), direction);
+    const __m256d alpha = _mm256_mul_pd(signed_value, _mm256_cvtepi32_pd(side));
+    const int mask = _mm256_movemask_pd(_mm256_cmp_pd(alpha, limit, _CMP_GT_OQ));
+    const __m128i lanes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(order[mask]));
+    const __m256i perm = _mm256_cvtepu8_epi32(lanes);
+    const __m128i id = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ids+i));
+    const __m256i col = _mm256_permutevar8x32_epi32(_mm256_cvtepi32_epi64(id), perm);
+    const __m256i val = _mm256_permutevar8x32_epi32(_mm256_castpd_si256(alpha), perm);
+    // count <= i and i+4 <= n, so all four slots are in bounds.
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst+count),
+                        _mm256_unpacklo_epi64(col, val));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst+count+2),
+                        _mm256_unpackhi_epi64(col, val));
+    count += __builtin_popcount(unsigned(mask));
+  }
+  return count;
+}
+}  // namespace
 #endif
 
 void HEkkDualRow::choosePossible() {
@@ -189,8 +249,12 @@ void HEkkDualRow::choosePossible() {
   if (packCount >= 32 && __builtin_cpu_supports("avx2") &&
       __builtin_cpu_supports("popcnt")) {
     first = packCount - packCount % 4;
-    accepted = filterPossibleAvx2(first, packIndex.data(), packValue.data(),
-                                  &workMove[0], move_out, Ta, workData.data());
+    if (packedLayout264)
+      accepted = filterPossibleAvx2Pairs264(first, packIndex.data(), packValue.data(),
+                                           workMove, move_out, Ta, workData.data());
+    else
+      accepted = filterPossibleAvx2(first, packIndex.data(), packValue.data(),
+                                    workMove, move_out, Ta, workData.data());
   }
 #endif
   for (HighsInt i = first; i < packCount; i++) {
