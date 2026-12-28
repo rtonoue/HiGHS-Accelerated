@@ -42,6 +42,11 @@ struct SimplexIterate {
   SimplexBasis basis_;
   InvertibleRepresentation invert_;
   std::vector<double> dual_edge_weight_;
+  // Separate from the weights of the saved iterate. These are the
+  // initial weights computed from its factors for one input density.
+  std::vector<double> initial_dse_weight_;
+  double initial_dse_density_ = 0;
+  double final_dse_density_ = 0;
   void clear();
 };
 
@@ -77,6 +82,7 @@ class HSimplexNla {
       HighsTimerClock* factor_timer_clock_pointer = NULL) const;
   void update(HVector* aq, HVector* ep, HighsInt* iRow, HighsInt* hint);
 
+  bool sameBtranFactors(HighsInt num_row) const;
   void putInvert();
   void getInvert();
 

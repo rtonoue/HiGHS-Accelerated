@@ -19,9 +19,11 @@ void SimplexIterate::clear() {
   this->basis_.clear();
   this->invert_.clear();
   this->dual_edge_weight_.clear();
+  this->initial_dse_weight_.clear();
 }
 
 void HSimplexNla::putInvert() {
+  simplex_iterate_.initial_dse_weight_.clear();
   simplex_iterate_.valid_ = true;
   simplex_iterate_.invert_ = factor_.getInvert();
 }

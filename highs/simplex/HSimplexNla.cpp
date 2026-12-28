@@ -12,6 +12,12 @@
  */
 #include "simplex/HSimplexNla.h"
 
+#include <cfenv>
+#include <cstring>
+#if defined(__SSE__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
+
 #include <stdio.h>
 
 #include "../extern/pdqsort/pdqsort.h"
@@ -105,6 +111,42 @@ void HSimplexNla::ftran(HVector& rhs, const double expected_density,
   applyBasisMatrixRowScale(rhs);
   ftranInScaledSpace(rhs, expected_density, factor_timer_clock_pointer);
   applyBasisMatrixColScale(rhs);
+}
+
+namespace {
+template <typename T>
+bool sameBtranArray(const std::vector<T>& x, const std::vector<T>& y) {
+  return x.size() == y.size() &&
+         (x.empty() || !std::memcmp(x.data(), y.data(), sizeof(T) * x.size()));
+}
+}  // namespace
+
+bool HSimplexNla::sameBtranFactors(HighsInt num_row) const {
+  const auto& a = factor_;
+  const auto& b = simplex_iterate_.invert_;
+  // Restrict this shortcut to an unmodified FT factorization, in the
+  // default arithmetic environment used when the weights were saved.
+  if (num_row <= 0 || a.num_row != num_row || a.update_method != kUpdateMethodFt ||
+      !a.pf_pivot_index.empty() || !b.pf_pivot_index.empty() ||
+      a.u_pivot_index.size() != size_t(num_row) ||
+      a.inv_num_row != 1.0 / num_row || std::fegetround() != FE_TONEAREST)
+    return false;
+#if defined(__SSE__) || defined(_M_X64)
+  // Rounding control, exception masks, flush-to-zero and denormals.
+  if ((_mm_getcsr() & 0xffc0u) != 0x1f80u) return false;
+#endif
+  return sameBtranArray(a.l_pivot_index, b.l_pivot_index) &&
+         sameBtranArray(a.l_pivot_lookup, b.l_pivot_lookup) &&
+         sameBtranArray(a.lr_start, b.lr_start) &&
+         sameBtranArray(a.lr_index, b.lr_index) &&
+         sameBtranArray(a.lr_value, b.lr_value) &&
+         sameBtranArray(a.u_pivot_index, b.u_pivot_index) &&
+         sameBtranArray(a.u_pivot_lookup, b.u_pivot_lookup) &&
+         sameBtranArray(a.u_pivot_value, b.u_pivot_value) &&
+         sameBtranArray(a.ur_start, b.ur_start) &&
+         sameBtranArray(a.ur_lastp, b.ur_lastp) &&
+         sameBtranArray(a.ur_index, b.ur_index) &&
+         sameBtranArray(a.ur_value, b.ur_value);
 }
 
 void HSimplexNla::btranUnitInScaledSpace(

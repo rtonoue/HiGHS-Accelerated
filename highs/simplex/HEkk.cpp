@@ -10,6 +10,9 @@
  */
 #include "simplex/HEkk.h"
 
+#include <algorithm>
+#include <cstring>
+
 #include "lp_data/HighsLpSolverObject.h"
 #include "lp_data/HighsLpUtils.h"
 #include "lp_data/HighsModelUtils.h"
@@ -2105,11 +2108,33 @@ void HEkk::computeDualSteepestEdgeWeights(const bool initial) {
     analysis_.simplexTimerStart(DseIzClock);
   }
   const HighsInt num_row = lp_.num_row_;
+  auto& saved = simplex_nla_.simplex_iterate_;
+  const bool eligible = initial && saved.valid_ && num_row > 0 &&
+      !analysis_.analyse_simplex_time && !analysis_.analyse_factor_time &&
+      !analysis_.analyse_factor_data && !analysis_.pointer_serial_factor_clocks &&
+      !callback_->user_callback && options_->highs_debug_level <= kHighsDebugLevelCheap;
+  // The saved iterate owns the reference factors. Its original weights
+  // remain independent of these freshly computed initial weights.
+  const bool same = eligible && simplex_nla_.sameBtranFactors(num_row);
+  if (same && saved.initial_dse_weight_.size() == size_t(num_row) &&
+      !std::memcmp(&saved.initial_dse_density_, &info_.row_ep_density,
+                   sizeof(double))) {
+    std::copy_n(saved.initial_dse_weight_.begin(), num_row, dual_edge_weight_.begin());
+    info_.row_ep_density = saved.final_dse_density_;
+    return;
+  }
+  const double input_density = info_.row_ep_density;
   HVector row_ep;
   row_ep.setup(num_row);
   assert((HighsInt)dual_edge_weight_.size() >= num_row);
   for (HighsInt iRow = 0; iRow < num_row; iRow++)
     dual_edge_weight_[iRow] = computeDualSteepestEdgeWeight(iRow, row_ep);
+  if (same) {
+    saved.initial_dse_weight_.assign(dual_edge_weight_.begin(),
+                                     dual_edge_weight_.begin() + num_row);
+    saved.initial_dse_density_ = input_density;
+    saved.final_dse_density_ = info_.row_ep_density;
+  }
   if (analysis_.analyse_simplex_time) {
     analysis_.simplexTimerStop(SimplexIzDseWtClock);
     analysis_.simplexTimerStop(DseIzClock);
