@@ -2102,6 +2102,52 @@ HighsInt HEkk::computeFactor() {
   return rank_deficiency;
 }
 
+// Only for consecutive unit right-hand sides in DSE initialization.
+// BTRAN emits each surviving pivot once. Read and square in the same
+// index order, clearing sparse entries while they are still in cache.
+template <bool clear_entries>
+static inline double accumulateDseWeight(HighsInt n, const HighsInt* idx, double* a) {
+  HighsInt k = 0;
+  double sum = 0;
+  for (; n - k >= 4; k += 4) {
+    const HighsInt i = idx[k], j = idx[k + 1], p = idx[k + 2], q = idx[k + 3];
+    const double x = a[i], y = a[j], z = a[p], w = a[q];
+    sum += x * x;
+    sum += y * y;
+    sum += z * z;
+    sum += w * w;
+    if (clear_entries) {
+      a[i] = a[j] = a[p] = a[q] = 0;
+    }
+  }
+  for (; k < n; ++k) {
+    const HighsInt i = idx[k];
+    const double x = a[i];
+    sum += x * x;
+    if (clear_entries) a[i] = 0;
+  }
+  return sum;
+}
+
+static double dseWeightAndClear(HVector& row) {
+  const HighsInt n = row.count;
+  double result = 0;
+  if (n < 0) {
+    result = row.norm2();
+    row.clear();
+    return result;
+  }
+  if (n <= row.size * 0.3) {
+    result = accumulateDseWeight<true>(n, row.index.data(), row.array.data());
+  } else {
+    // Dense clears must also reset any zeros not in the index list.
+    result = accumulateDseWeight<false>(n, row.index.data(), row.array.data());
+    row.array.assign(row.size, 0.);
+  }
+  row.clearScalars();
+  return result;
+}
+
 void HEkk::computeDualSteepestEdgeWeights(const bool initial) {
   if (analysis_.analyse_simplex_time) {
     analysis_.simplexTimerStart(SimplexIzDseWtClock);
@@ -2127,8 +2173,21 @@ void HEkk::computeDualSteepestEdgeWeights(const bool initial) {
   HVector row_ep;
   row_ep.setup(num_row);
   assert((HighsInt)dual_edge_weight_.size() >= num_row);
-  for (HighsInt iRow = 0; iRow < num_row; iRow++)
-    dual_edge_weight_[iRow] = computeDualSteepestEdgeWeight(iRow, row_ep);
+  for (HighsInt iRow = 0; iRow < num_row; iRow++) {
+    row_ep.count = 1;
+    row_ep.index[0] = iRow;
+    row_ep.array[iRow] = 1;
+    row_ep.packFlag = false;
+    simplex_nla_.btranUnitInScaledSpace(row_ep, info_.row_ep_density,
+                                    analysis_.pointer_serial_factor_clocks);
+    const double local_row_ep_density = (1.0 * row_ep.count) / lp_.num_row_;
+    updateOperationResultDensity(local_row_ep_density, info_.row_ep_density);
+    if (iRow == num_row - 1) {
+      dual_edge_weight_[iRow] = row_ep.norm2();
+      break;
+    }
+    dual_edge_weight_[iRow] = dseWeightAndClear(row_ep);
+  }
   if (same) {
     saved.initial_dse_weight_.assign(dual_edge_weight_.begin(),
                                      dual_edge_weight_.begin() + num_row);
