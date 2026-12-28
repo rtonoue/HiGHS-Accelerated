@@ -2753,12 +2753,65 @@ void HEkk::initialiseLpRowCost() {
   }
 }
 
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(__FAST_MATH__)
+#include <immintrin.h>
+#define EARLYMIP_INITIAL_BLOCKS
+// The move is zero on basic, fixed and free columns. Only nonbasic
+// values may be written; a fixed column must retain the lower bound's bits.
+__attribute__((target("avx512f,avx2"), noinline))
+static HighsInt initialBlocks512(
+    const HighsInt n, const int8_t* flag, int8_t* move,
+    const double* lo, const double* hi, double* value) {
+  static_assert(kNonbasicMoveZe == 0, "default move");
+  const __m512d inf = _mm512_set1_pd(kHighsInf);
+  const __m512i sign = _mm512_set1_epi64(-9223372036854775807LL - 1);
+  const HighsInt end = n - n % 8;
+  for (HighsInt i = 0; i < end; i += 8) {
+    const __m128i flags = _mm_loadl_epi64(
+        reinterpret_cast<const __m128i*>(flag + i));
+    const __mmask8 active = ~_mm_movemask_epi8(
+        _mm_cmpeq_epi8(flags, _mm_setzero_si128()));
+    const __m128i moves = _mm_loadl_epi64(
+        reinterpret_cast<const __m128i*>(move + i));
+    const __mmask8 preferUpper = _mm_movemask_epi8(
+        _mm_cmpeq_epi8(moves, _mm_set1_epi8(kNonbasicMoveDn)));
+    const __m512d lower = _mm512_maskz_loadu_pd(active, lo + i);
+    const __m512d upper = _mm512_maskz_loadu_pd(active, hi + i);
+    const __mmask8 fixed = _mm512_mask_cmp_pd_mask(active, lower, upper, _CMP_EQ_OQ);
+    const __mmask8 live = active & ~fixed;
+    const __m512d negLower = _mm512_castsi512_pd(
+        _mm512_xor_si512(_mm512_castpd_si512(lower), sign));
+    const __mmask8 noLower = _mm512_mask_cmp_pd_mask(live, negLower, inf, _CMP_GE_OQ);
+    const __mmask8 noUpper = _mm512_mask_cmp_pd_mask(live, upper, inf, _CMP_GE_OQ);
+    const __mmask8 down = live & ~noUpper & (noLower | preferUpper);
+    const __mmask8 up = live & ~noLower & ~down;
+    const __m512d initial = _mm512_mask_mov_pd(
+        _mm512_maskz_mov_pd(fixed | up, lower), down, upper);
+    _mm512_mask_storeu_pd(value + i, active, initial);
+    const __m512i next = _mm512_mask_set1_epi64(
+        _mm512_maskz_set1_epi64(up, kNonbasicMoveUp), down, kNonbasicMoveDn);
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(move + i),
+                     _mm512_cvtepi64_epi8(next));
+  }
+  return end;
+}
+#endif
+
 void HEkk::initialiseNonbasicValueAndMove() {
   // Initialise workValue and nonbasicMove from nonbasicFlag and
   // bounds, except for boxed variables when nonbasicMove is used to
   // set workValue=workLower/workUpper
   const HighsInt num_tot = lp_.num_col_ + lp_.num_row_;
-  for (HighsInt iVar = 0; iVar < num_tot; iVar++) {
+  HighsInt first = 0;
+#ifdef EARLYMIP_INITIAL_BLOCKS
+  if (num_tot >= 8 && __builtin_cpu_supports("avx512f") &&
+      __builtin_cpu_supports("avx2") && __builtin_cpu_supports("popcnt"))
+    first = initialBlocks512(
+        num_tot, basis_.nonbasicFlag_.data(), basis_.nonbasicMove_.data(),
+        info_.workLower_.data(), info_.workUpper_.data(), info_.workValue_.data());
+#endif
+  for (HighsInt iVar = first; iVar < num_tot; iVar++) {
     if (!basis_.nonbasicFlag_[iVar]) {
       // Basic variable
       basis_.nonbasicMove_[iVar] = kNonbasicMoveZe;
