@@ -1773,6 +1773,46 @@ static bool lowerIndexed(HighsInt n, const HighsInt* row, const HighsInt* start,
   return false;
 }
 
+#ifdef EARLYMIP_LOWER_AVX2
+// L has a fixed row permutation. In the initial run of empty columns,
+// no pivot can affect another, but FT still needs indices in pivot order.
+__attribute__((target("avx512f,avx512vl,avx2,popcnt")))
+static HighsInt forwardLower512(HighsInt n, const HighsInt* row,
+                                const HighsInt* start, HighsInt* index,
+                                double* rhs, HighsInt& count) {
+  const __m512i magnitude = _mm512_set1_epi64(0x7fffffffffffffffLL);
+  const __m512d tiny = _mm512_set1_pd(kHighsTiny);
+  HighsInt i = 0;
+  // Zero-based column offsets never decrease. The end of this block
+  // proves that every column in it is empty, including the last one.
+  for (; i <= n - 16 && start[i + 16] == 0; i += 16) {
+    const __m512i rows = _mm512_loadu_si512(row + i);
+    const __m512d x0 = _mm512_i32gather_pd(_mm512_castsi512_si256(rows), rhs, 8);
+    const __m512d x1 = _mm512_i32gather_pd(_mm512_extracti64x4_epi64(rows, 1), rhs, 8);
+    const __m512i b0 = _mm512_castpd_si512(x0);
+    const __m512i b1 = _mm512_castpd_si512(x1);
+    const unsigned nonzero = _mm512_test_epi64_mask(b0, b0) |
+                             (unsigned(_mm512_test_epi64_mask(b1, b1)) << 8);
+    if (!nonzero) continue;
+    const __m512d a0 = _mm512_castsi512_pd(_mm512_and_si512(b0, magnitude));
+    const __m512d a1 = _mm512_castsi512_pd(_mm512_and_si512(b1, magnitude));
+    const unsigned keep = _mm512_cmp_pd_mask(a0, tiny, _CMP_GT_OQ) |
+                          (unsigned(_mm512_cmp_pd_mask(a1, tiny, _CMP_GT_OQ)) << 8);
+    const __m512i packed = _mm512_maskz_compress_epi32(keep, rows);
+    const unsigned used = __builtin_popcount(keep);
+    _mm512_mask_storeu_epi32(index + count, (1u << used) - 1u, packed);
+    count += used;
+    // Rejected -0, tiny magnitudes and NaNs are all replaced by +0.
+    unsigned clear = nonzero & ~keep;
+    while (clear) {
+      rhs[row[i + __builtin_ctz(clear)]] = 0.0;
+      clear &= clear - 1;
+    }
+  }
+  return i;
+}
+#endif
+
 void HFactor::ftranL(HVector& rhs, const double expected_density,
                      HighsTimerClock* factor_timer_clock_pointer) const {
   FactorTimer factor_timer;
@@ -1803,7 +1843,13 @@ void HFactor::ftranL(HVector& rhs, const double expected_density,
     // Local accumulation of RHS count
     HighsInt rhs_count = 0;
     // Transform
-    for (HighsInt i = 0; i < num_row; i++) {
+    HighsInt first = 0;
+#ifdef EARLYMIP_LOWER_AVX2
+    if (num_row >= 16 && l_start[16] == 0 && canPackLower())
+      first = forwardLower512(num_row, l_pivot_index.data(), l_start,
+                              rhs_index, rhs_array, rhs_count);
+#endif
+    for (HighsInt i = first; i < num_row; i++) {
       HighsInt pivotRow = l_pivot_index[i];
       const double pivot_multiplier = rhs_array[pivotRow];
       if (fabs(pivot_multiplier) > kHighsTiny) {
