@@ -83,34 +83,49 @@ static inline bool fourBoundsAvx(const HighsCDouble& activity, double side,
   const __m256d unit = _mm256_cmp_pd(mag,_mm256_set1_pd(1.),_CMP_EQ_OQ);
   const __m256d safe = _mm256_cmp_pd(_mm256_andnot_pd(sign,num.hi),
       _mm256_set1_pd(std::numeric_limits<double>::max()/268435456.),_CMP_LE_OQ);
-  RowPair4 d, err;
+  const __m256d zero = _mm256_setzero_pd();
+  const __m256d lowZero = _mm256_cmp_pd(num.lo,zero,_CMP_EQ_OQ);
+  const __m256d signedZero = _mm256_and_pd(sign,v);
+  RowPair4 answer;
   if (_mm256_movemask_pd(_mm256_and_pd(unit,safe)) == 15) {
-    // Scaling by +/-1 is exact, including for subnormals. The product
-    // d.hi*v has no low part. Still account for addition of d.lo*v,
-    // followed by the full residual correction (num may be unnormalized).
-    d = {_mm256_mul_pd(num.hi,v),_mm256_mul_pd(num.lo,v)};
-    RowPair4 prod = rowSum4(_mm256_mul_pd(d.lo,v),_mm256_mul_pd(d.hi,v));
-    prod.lo = _mm256_add_pd(_mm256_setzero_pd(),prod.lo);
-    err = rowDiff4(prod,num);
-    err.hi = _mm256_mul_pd(err.hi,v);
-    err.lo = _mm256_mul_pd(err.lo,v);
+    const __m256d q = _mm256_mul_pd(num.hi,v);
+    if (_mm256_movemask_pd(lowZero) == 15) {
+      // Here the rounded product is num.hi and its error is +0.
+      // Retain the old subtraction even when q itself is signed zero.
+      answer = {_mm256_sub_pd(q,signedZero),zero};
+    } else {
+      const RowPair4 d = {q,_mm256_mul_pd(num.lo,v)};
+      RowPair4 prod = rowSum4(_mm256_mul_pd(d.lo,v),_mm256_mul_pd(d.hi,v));
+      prod.lo = _mm256_add_pd(zero,prod.lo);
+      RowPair4 err = rowDiff4(prod,num);
+      err.hi = _mm256_mul_pd(err.hi,v);
+      err.lo = _mm256_mul_pd(err.lo,v);
+      answer = rowDiff4(d,err);
+    }
   } else {
-    d = {_mm256_div_pd(num.hi,v),_mm256_div_pd(num.lo,v)};
-    const RowPair4 a = rowSplit4(d.hi);
+    const __m256d q = _mm256_div_pd(num.hi,v);
+    const RowPair4 a = rowSplit4(q);
     const RowPair4 b = rowSplit4(v);
-    const __m256d p = _mm256_mul_pd(d.hi,v);
+    const __m256d p = _mm256_mul_pd(q,v);
     const __m256d e1 = _mm256_sub_pd(p,_mm256_mul_pd(a.hi,b.hi));
     const __m256d e2 = _mm256_sub_pd(e1,_mm256_mul_pd(a.lo,b.hi));
     const __m256d e3 = _mm256_sub_pd(e2,_mm256_mul_pd(a.hi,b.lo));
     const __m256d e = _mm256_sub_pd(_mm256_mul_pd(a.lo,b.lo),e3);
-    // HighsCDouble::operator+=(double) uses the increment as first operand.
-    RowPair4 prod = rowSum4(_mm256_mul_pd(d.lo,v),p);
-    prod.lo = _mm256_add_pd(e,prod.lo);
-    err = rowDiff4(prod,num);
-    err.hi = _mm256_div_pd(err.hi,v);
-    err.lo = _mm256_div_pd(err.lo,v);
+    const __m256d matches = _mm256_cmp_pd(p,num.hi,_CMP_EQ_OQ);
+    if (_mm256_movemask_pd(_mm256_and_pd(_mm256_and_pd(lowZero,safe),matches)) == 15) {
+      // The product minus the numerator has components (+0,e + 0).
+      // Equality of the rounded product does not imply e == 0.
+      answer = {_mm256_sub_pd(q,signedZero),_mm256_sub_pd(zero,_mm256_div_pd(e,v))};
+    } else {
+      const RowPair4 d = {q,_mm256_div_pd(num.lo,v)};
+      RowPair4 prod = rowSum4(_mm256_mul_pd(d.lo,v),p);
+      prod.lo = _mm256_add_pd(e,prod.lo);
+      RowPair4 err = rowDiff4(prod,num);
+      err.hi = _mm256_div_pd(err.hi,v);
+      err.lo = _mm256_div_pd(err.lo,v);
+      answer = rowDiff4(d,err);
+    }
   }
-  const RowPair4 answer = rowDiff4(d,err);
 
   const __m256d finite = _mm256_set1_pd(std::numeric_limits<double>::max());
   const __m256d ok1 = _mm256_cmp_pd(_mm256_andnot_pd(sign,answer.hi),finite,_CMP_LE_OQ);
