@@ -24,6 +24,9 @@
 #include "simplex/SimplexTimer.h"
 
 using std::fabs;
+namespace cds_async {
+void checkpoint(const HighsOptions*, bool, HighsInt);
+}
 
 HighsStatus HEkkDual::solve(const bool pass_force_phase2) {
   return solveWithInitialDual(pass_force_phase2, nullptr);
@@ -1064,6 +1067,12 @@ void HEkkDual::startPhase2(const HighsInt* first_btran) {
 void HEkkDual::rebuild() { rebuildInitial(nullptr); }
 
 void HEkkDual::rebuildInitial(const HighsInt* first_btran) {
+  const auto& e = ekk_instance_;
+  cds_async::checkpoint(e.options_,
+      !e.status_.is_dualized && e.lp_.sense_ == ObjSense::kMinimize &&
+      e.lp_.offset_ == 0 && e.cost_scale_ == 1 &&
+      !e.options_->cost_scale_factor && !e.options_->user_objective_scale &&
+      !e.options_->user_bound_scale, e.iteration_count_);
   HighsSimplexInfo& info = ekk_instance_.info_;
   HighsSimplexStatus& status = ekk_instance_.status_;
   // Clear taboo flag from any bad basis changes

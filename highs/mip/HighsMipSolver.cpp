@@ -29,6 +29,9 @@
 #include "util/HighsCDouble.h"
 #include "util/HighsIntegers.h"
 
+#include "cds_stage.h"
+#include "live507.h"
+
 using std::fabs;
 
 HighsMipSolver::HighsMipSolver(HighsCallback& callback,
@@ -96,6 +99,7 @@ void HighsMipSolver::runTask(F&& f, highs::parallel::TaskGroup& tg,
 }
 
 void HighsMipSolver::run() {
+  cds_async::Guard cdsGuard;
   modelstatus_ = HighsModelStatus::kNotset;
   max_submip_level = std::max(submip_level, max_submip_level);
   // Start the timer local to HighsMipSolver - independent of the
@@ -210,10 +214,11 @@ restart:
       cleanupSolve();
       return;
     }
+    bool cdsRan = false;
     // Apply the feasibility jump heuristic (if enabled)
     if (options_mip_->mip_heuristic_run_feasibility_jump) {
       profiling_->start(kMipClockFeasibilityJump);
-      HighsModelStatus returned_model_status = mipdata_->feasibilityJump();
+      HighsModelStatus returned_model_status = runWithConflictSearch(*this, cdsRan, cdsGuard);
       profiling_->stop(kMipClockFeasibilityJump);
       if (modelstatus_ == HighsModelStatus::kNotset &&
           returned_model_status == HighsModelStatus::kInfeasible) {
@@ -222,6 +227,11 @@ restart:
         cleanupSolve();
         return;
       }
+    }
+    // Honor an interrupt or limit observed during the auxiliary stage.
+    if (cdsRan && modelstatus_ != HighsModelStatus::kNotset) {
+      cleanupSolve();
+      return;
     }
     // End of pre-root-node heuristics
     if (highs_memory::stopping()) {
@@ -235,6 +245,7 @@ restart:
                    timer_.read());
     profiling_->start(kMipClockEvaluateRootNode);
     mipdata_->evaluateRootNode(master_worker);
+    cds_async::poll(*this, "root_end");
     profiling_->stop(kMipClockEvaluateRootNode);
     if (this->terminate()) {
       modelstatus_ = this->terminationStatus();
@@ -1012,6 +1023,7 @@ restart:
         mipdata_->upper_bound, mipdata_->nodequeue.getBestLowerBound()));
 
     syncSolutions();
+    cds_async::poll(*this, "tree");
 
     limit_reached = mipdata_->checkLimits();
     if (limit_reached) {
@@ -1093,6 +1105,7 @@ void HighsMipSolver::cleanupSolve() {
     }
   }
 
+  cds_async::finish(*this, "exit");
   // Force a final logging line
   mipdata_->printDisplayLine(kSolutionSourceCleanup);
   // Stop the solve clock - which won't be running if presolve
