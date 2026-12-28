@@ -1526,6 +1526,116 @@ void HFactor::zeroCol(const HighsInt jCol) {
   mc_count_n[jCol] = 0;
 }
 
+#include <cmath>
+namespace {
+using std::fabs;
+template <bool Backward>
+static inline void lowerOld(HighsInt num_row, const HighsInt* l_pivot_index,
+    const HighsInt* l_start, const HighsInt* l_index, const double* l_value,
+    HighsInt* rhs_index, double* rhs_array, HighsInt& rhs_count) {
+  if (Backward) {
+    for (HighsInt i = num_row - 1; i >= 0; i--) {
+      HighsInt pivotRow = l_pivot_index[i];
+      const double pivot_multiplier = rhs_array[pivotRow];
+      if (fabs(pivot_multiplier) > kHighsTiny) {
+        rhs_index[rhs_count++] = pivotRow;
+        rhs_array[pivotRow] = pivot_multiplier;
+        const HighsInt start = l_start[i];
+        const HighsInt end = l_start[i + 1];
+        for (HighsInt k = start; k < end; k++)
+          rhs_array[l_index[k]] -= pivot_multiplier * l_value[k];
+      } else
+        rhs_array[pivotRow] = 0;
+    }
+  } else {
+    for (HighsInt i = 0; i < num_row; i++) {
+      HighsInt pivotRow = l_pivot_index[i];
+      const double pivot_multiplier = rhs_array[pivotRow];
+      if (fabs(pivot_multiplier) > kHighsTiny) {
+        rhs_index[rhs_count++] = pivotRow;
+        const HighsInt start = l_start[i];
+        const HighsInt end = l_start[i + 1];
+        for (HighsInt k = start; k < end; k++)
+          rhs_array[l_index[k]] -= pivot_multiplier * l_value[k];
+      } else
+        rhs_array[pivotRow] = 0;
+    }
+  }
+}
+}  // namespace
+// Included after lowerOld<Backward>, extracted from HFactor::[fb]tranL.
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(HIGHSINT64) && \
+    !defined(__FAST_MATH__) && !defined(__FMA__)
+#include <immintrin.h>
+#define EARLYMIP_LOWER_AVX2
+#endif
+
+namespace {
+#ifdef EARLYMIP_LOWER_AVX2
+// A group containing only positive zeros needs neither index stores
+// nor normalization. Sign bits matter: -0 must take the original path.
+#ifdef EARLYMIP_LOWER_TEST
+static unsigned lowerSkipped[2] = {}, lowerChecked[2] = {};
+#endif
+
+template <bool Backward>
+__attribute__((target("avx2")))
+static HighsInt lowerAvx2(HighsInt n, const HighsInt* row,
+                          const HighsInt* start, const HighsInt* target,
+                          const double* value, HighsInt* index, double* rhs,
+                          HighsInt count) {
+  HighsInt remaining = n;
+  while (remaining >= 8) {
+    const HighsInt i = Backward ? remaining - 8 : n - remaining;
+    const __m256i rows = _mm256_loadu_si256(
+        reinterpret_cast<const __m256i*>(row + i));
+    const __m256d lo = _mm256_i32gather_pd(rhs, _mm256_castsi256_si128(rows), 8);
+    const __m256d hi = _mm256_i32gather_pd(rhs, _mm256_extracti128_si256(rows,1), 8);
+    const __m256i bits = _mm256_castpd_si256(_mm256_or_pd(lo,hi));
+#ifdef EARLYMIP_LOWER_TEST
+    ++lowerChecked[Backward];
+#endif
+    if (_mm256_testz_si256(bits,bits)) {
+#ifdef EARLYMIP_LOWER_TEST
+      ++lowerSkipped[Backward];
+#endif
+      remaining -= 8;
+      continue;
+    }
+    // A miss may be part of a long active region. Do two groups in
+    // original order before probing again. Re-read all dependent pivots.
+    const HighsInt len = remaining < 16 ? remaining : 16;
+    const HighsInt begin = Backward ? remaining - len : i;
+    lowerOld<Backward>(len, row+begin, start+begin, target, value, index, rhs, count);
+    remaining -= len;
+  }
+  if (remaining) {
+    const HighsInt i = Backward ? 0 : n - remaining;
+    lowerOld<Backward>(remaining, row+i, start+i, target, value, index, rhs, count);
+  }
+  return count;
+}
+#endif
+
+template <bool Backward>
+static void lowerFast(HighsInt num_row, const HighsInt* l_pivot_index,
+                      const HighsInt* l_start, const HighsInt* l_index,
+                      const double* l_value, HighsInt* rhs_index,
+                      double* rhs_array, HighsInt& rhs_count) {
+#ifdef EARLYMIP_LOWER_AVX2
+  if (num_row >= 8 && __builtin_cpu_supports("avx2")) {
+    rhs_count = lowerAvx2<Backward>(num_row, l_pivot_index, l_start, l_index,
+                                   l_value, rhs_index, rhs_array, rhs_count);
+    return;
+  }
+#endif
+  lowerOld<Backward>(num_row, l_pivot_index, l_start, l_index, l_value,
+                     rhs_index, rhs_array, rhs_count);
+}
+}  // namespace
+
+
 void HFactor::ftranL(HVector& rhs, const double expected_density,
                      HighsTimerClock* factor_timer_clock_pointer) const {
   FactorTimer factor_timer;
@@ -1604,19 +1714,8 @@ void HFactor::btranL(HVector& rhs, const double expected_density,
     // Local accumulation of RHS count
     HighsInt rhs_count = 0;
     // Transform
-    for (HighsInt i = num_row - 1; i >= 0; i--) {
-      HighsInt pivotRow = l_pivot_index[i];
-      const double pivot_multiplier = rhs_array[pivotRow];
-      if (fabs(pivot_multiplier) > kHighsTiny) {
-        rhs_index[rhs_count++] = pivotRow;
-        rhs_array[pivotRow] = pivot_multiplier;
-        const HighsInt start = lr_start[i];
-        const HighsInt end = lr_start[i + 1];
-        for (HighsInt k = start; k < end; k++)
-          rhs_array[lr_index[k]] -= pivot_multiplier * lr_value[k];
-      } else
-        rhs_array[pivotRow] = 0;
-    }
+    lowerFast<true>(num_row, l_pivot_index.data(), lr_start,
+                     lr_index, lr_value, rhs_index, rhs_array, rhs_count);
     // Save the count
     rhs.count = rhs_count;
     factor_timer.stop(FactorBtranLowerSps, factor_timer_clock_pointer);
