@@ -7,6 +7,8 @@
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 #include "mip/HighsMipSolver.h"
 
+#include <atomic>
+
 #include "lp_data/HighsLpUtils.h"
 #include "lp_data/HighsModelUtils.h"
 #include "mip/HighsCliqueTable.h"
@@ -800,6 +802,9 @@ restart:
     return worker.getGlobalDomain().infeasible();
   };
 
+  // One flag per run (including a fresh search after restart). Only the
+  // owner reads it after the worker tasks have joined.
+  std::atomic<bool> open_dive{false};
   auto dive = [&](HighsInt i, HighsInt nodeLim) -> bool {
     HighsMipWorker& worker = mipdata_->workers[i];
     const int64_t diveNodeLim = nodeLim == kHighsIInf
@@ -810,6 +815,12 @@ restart:
       const HighsSearch::NodeResult search_dive_result =
           worker.search_ptr_->dive(diveNodeLim);
       if (!mipdata_->parallelLockActive()) profiling_->stop(kMipClockTheDive);
+      if (search_dive_result == HighsSearch::NodeResult::kOpen) {
+        // A limit interrupted this dive or all fixed-node retries failed.
+        // Neither proves the node is a leaf. Do not backtrack over it.
+        open_dive.store(true, std::memory_order_relaxed);
+        return true;
+      }
       if (search_dive_result == HighsSearch::NodeResult::kSubOptimal) {
         return true;
       }
@@ -948,6 +959,17 @@ restart:
       worker.search_ptr_->flushStatistics(*this);
       syncSepaStats(worker);
       mipdata_->heuristics.flushStatistics(*this, worker);
+    }
+
+    if (open_dive.load(std::memory_order_relaxed)) {
+      // Worker statistics and outstanding nodes have been collected.
+      // Preserve the previous global dual bound, even if the queue is
+      // empty. Do not turn an unresolved stop into a proof in cleanup.
+      syncSolutions();
+      mipdata_->checkLimits();
+      if (modelstatus_ == HighsModelStatus::kNotset)
+        modelstatus_ = HighsModelStatus::kUnknown;
+      break;
     }
 
     if (infeasible) {

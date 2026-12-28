@@ -1468,11 +1468,11 @@ HighsSearch::NodeResult HighsSearch::branch() {
         if (result == NodeResult::kOpen) {
           highsLogUser(mipsolver.options_mip_->log_options,
                        HighsLogType::kWarning,
-                       "Failed to solve node with all integer columns "
-                       "fixed. Declaring node infeasible.\n");
-          // LP still not solved, give up and declare as infeasible
-          currnode.opensubtrees = 0;
-          result = NodeResult::kLpInfeasible;
+                       "Unresolved node with all integer columns fixed. "
+                       "Leaving the node open.\n");
+          // There is no proof of infeasibility. Keep kOpen and the live
+          // subtree. The original LP is restored before leaving branch().
+          assert(currnode.opensubtrees == 2);
         }
       }
     }
