@@ -2324,8 +2324,13 @@ void HFactor::btranU(HVector& rhs, const double expected_density,
   if (update_method == kUpdateMethodFt) {
     factor_timer.start(FactorBtranUpperFT, factor_timer_clock_pointer);
     compactForUpdate(rhs);
-    btranFT(rhs);
-    rhs.tight();
+    if (pf_pivot_index.empty()) {
+      // Nothing can have changed since compaction. Preserve the FT tick.
+      rhs.synthetic_tick += 0.0;
+    } else {
+      btranFT(rhs);
+      rhs.tight();
+    }
     factor_timer.stop(FactorBtranUpperFT, factor_timer_clock_pointer);
   }
   if (update_method == kUpdateMethodMpf) {
