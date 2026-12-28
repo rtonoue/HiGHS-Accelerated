@@ -34,6 +34,66 @@ void HEkkDualRHS::setup() {
   analysis = &ekk_instance_.analysis_;
 }
 
+#define EARLYMIP_CHOOSE_DENSE
+#define EARLYMIP_CHOOSE_SPARSE
+// Never reduce four quotients to a maximum. Test against the current
+// incumbent and consume only through the first successful comparison.
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(__FMA__) && !defined(__FAST_MATH__)
+#include <immintrin.h>
+#define EARLYMIP_CHOOSE_AVX
+namespace {
+__attribute__((target("avx")))
+static inline unsigned rowImprovements(__m256d f, __m256d w, double best) {
+  const __m256d valid = _mm256_cmp_pd(f,_mm256_set1_pd(kHighsZero),_CMP_GT_OQ);
+  const __m256d safe_w = _mm256_blendv_pd(_mm256_set1_pd(1.),w,valid);
+  const __m256d threshold = _mm256_mul_pd(_mm256_set1_pd(best),safe_w);
+  return _mm256_movemask_pd(_mm256_and_pd(valid,_mm256_cmp_pd(threshold,f,_CMP_LT_OQ)));
+}
+
+#ifdef EARLYMIP_CHOOSE_DENSE
+__attribute__((target("avx")))
+static HighsInt chooseDenseAvx(HighsInt i, HighsInt end, const double* f,
+                                const double* w, double& best, HighsInt& winner) {
+  while (end-i >= 4) {
+    const unsigned mask = rowImprovements(_mm256_loadu_pd(f+i),_mm256_loadu_pd(w+i),best);
+    if (!mask) {
+      i += 4;
+      continue;
+    }
+    i += __builtin_ctz(mask);
+    winner = i;
+    best = f[i]/w[i];
+    ++i;
+  }
+  return i;
+}
+#endif
+
+#if defined(EARLYMIP_CHOOSE_SPARSE) && !defined(HIGHSINT64)
+__attribute__((target("avx2,popcnt")))
+static HighsInt chooseSparseAvx2(HighsInt i, HighsInt end, const HighsInt* ids,
+                                  const double* f, const double* w,
+                                  double& best, HighsInt& winner) {
+  while (end-i >= 4) {
+    const __m128i ix = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ids+i));
+    const unsigned mask = rowImprovements(_mm256_i32gather_pd(f,ix,8),
+                                          _mm256_i32gather_pd(w,ix,8),best);
+    if (!mask) {
+      i += 4;
+      continue;
+    }
+    i += __builtin_ctz(mask);
+    winner = ids[i++];
+    best = f[winner]/w[winner];
+  }
+  return i;
+}
+#endif
+}  // namespace
+#endif
+
+
 void HEkkDualRHS::chooseNormal(HighsInt* chIndex) {
   // Moved the following to the top to avoid starting the clock for a trivial
   // call. NB Must still call HighsInt to maintain sequence of random numbers
@@ -61,8 +121,13 @@ void HEkkDualRHS::chooseNormal(HighsInt* chIndex) {
     double bestMerit = 0;
     HighsInt bestIndex = -1;
     for (HighsInt section = 0; section < 2; section++) {
-      const HighsInt start = (section == 0) ? randomStart : 0;
+      HighsInt start = (section == 0) ? randomStart : 0;
       const HighsInt end = (section == 0) ? numRow : randomStart;
+#if defined(EARLYMIP_CHOOSE_AVX)
+      if (end-start >= 4 && __builtin_cpu_supports("avx"))
+        start = chooseDenseAvx(start,end,work_infeasibility.data(),
+                                edge_weight.data(),bestMerit,bestIndex);
+#endif
       for (HighsInt iRow = start; iRow < end; iRow++) {
         if (work_infeasibility[iRow] > kHighsZero) {
           const double myInfeas = work_infeasibility[iRow];
@@ -84,8 +149,13 @@ void HEkkDualRHS::chooseNormal(HighsInt* chIndex) {
     HighsInt bestIndex = -1;
     std::vector<double>& edge_weight = ekk_instance_.dual_edge_weight_;
     for (HighsInt section = 0; section < 2; section++) {
-      const HighsInt start = (section == 0) ? randomStart : 0;
+      HighsInt start = (section == 0) ? randomStart : 0;
       const HighsInt end = (section == 0) ? workCount : randomStart;
+#if defined(EARLYMIP_CHOOSE_AVX) && !defined(HIGHSINT64)
+      if (end-start >= 4 && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("popcnt"))
+        start = chooseSparseAvx2(start,end,workIndex.data(),work_infeasibility.data(),
+                                edge_weight.data(),bestMerit,bestIndex);
+#endif
       for (HighsInt i = start; i < end; i++) {
         HighsInt iRow = workIndex[i];
         if (work_infeasibility[iRow] > kHighsZero) {
