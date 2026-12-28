@@ -1558,6 +1558,65 @@ bool HEkkDual::newDevexFramework(const double updated_edge_weight) {
   return return_new_devex_framework;
 }
 
+#include "util/HighsUtils.h"
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(HIGHSINT64) && \
+    !defined(__FAST_MATH__) && !defined(__FMA__)
+#include <immintrin.h>
+#define EARLYMIP_PACK_SCALE_AVX2
+namespace {
+// Both source vectors are independent of the output buffers. The two
+// segments retain their order and offsets. Avoid a second read of values.
+__attribute__((target("avx2")))
+static double packScaleAvx2(const HVector& ap, const HVector& ep,
+                             HighsInt offset, HighsInt* out, double* values) {
+  const __m256d sign = _mm256_set1_pd(-0.0);
+  __m256d peak0 = _mm256_setzero_pd(), peak1 = peak0, invalid = peak0;
+  double tail = 0.0;
+  bool finite = true;
+  for (int part = 0; part < 2; ++part) {
+    const HVector& row = part ? ep : ap;
+    const HighsInt n = row.count;
+    const HighsInt* ids = row.index.data();
+    const double* x = row.array.data();
+    const HighsInt base = part ? offset : 0;
+    const __m256i shift = _mm256_set1_epi32(base);
+    HighsInt i = 0;
+    for (; i <= n - 8; i += 8) {
+      const __m256i rows = _mm256_loadu_si256(
+          reinterpret_cast<const __m256i*>(ids+i));
+      const __m256d a = _mm256_i32gather_pd(x, _mm256_castsi256_si128(rows), 8);
+      const __m256d b = _mm256_i32gather_pd(x, _mm256_extracti128_si256(rows,1), 8);
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(out+i),
+                          _mm256_add_epi32(rows,shift));
+      _mm256_storeu_pd(values+i,a);
+      _mm256_storeu_pd(values+i+4,b);
+      invalid = _mm256_or_pd(invalid, _mm256_cmp_pd(a,b,_CMP_UNORD_Q));
+      peak0 = _mm256_max_pd(peak0, _mm256_andnot_pd(sign,a));
+      peak1 = _mm256_max_pd(peak1, _mm256_andnot_pd(sign,b));
+    }
+    for (; i < n; ++i) {
+      const HighsInt id = ids[i];
+      const double x_i = x[id];
+      out[i] = id + base;
+      values[i] = x_i;
+      finite &= std::isfinite(x_i);
+      tail = std::max(std::fabs(x_i),tail);
+    }
+    out += n;
+    values += n;
+  }
+  // A NaN anywhere can change the result of the ordered scalar maximum.
+  // Signal that the original reduction is needed, even if max discarded it.
+  if (!finite || _mm256_movemask_pd(invalid)) return -1.0;
+  alignas(32) double maxima[4];
+  _mm256_store_pd(maxima, _mm256_max_pd(peak0,peak1));
+  for (double v : maxima) tail = std::max(tail,v);
+  return std::isfinite(tail) ? tail : -1.0;
+}
+}  // namespace
+#endif
+
 void HEkkDual::chooseColumn(HVector* row_ep) {
   // Compute pivot row (PRICE) and choose the index of a column to enter the
   // basis (CHUZC)
@@ -1606,12 +1665,24 @@ void HEkkDual::chooseColumn(HVector* row_ep) {
   //
   // Section 1: Pack row_ap and row_ep
   analysis->simplexTimerStart(Chuzc1Clock);
-  // Pack row_ap into the packIndex/Value of HEkkDualRow
-  dualRow.chooseMakepack(&row_ap, 0);
-  // Pack row_ep into the packIndex/Value of HEkkDualRow
-  dualRow.chooseMakepack(row_ep, solver_num_col);
-  const double row_ep_scale =
-      ekk_instance_.getValueScale(dualRow.packCount, dualRow.packValue);
+  double row_ep_scale;
+#ifdef EARLYMIP_PACK_SCALE_AVX2
+  if (dualRow.packCount == 0 && row_ap.count >= 0 && row_ep->count >= 0 &&
+      row_ap.count + row_ep->count >= 32 && __builtin_cpu_supports("avx2")) {
+    const double peak = packScaleAvx2(row_ap, *row_ep, solver_num_col,
+                                      dualRow.packIndex.data(), dualRow.packValue.data());
+    dualRow.packCount = row_ap.count + row_ep->count;
+    row_ep_scale = peak >= 0 ? nearestPowerOfTwoScale(peak)
+                             : ekk_instance_.getValueScale(dualRow.packCount,
+                                                           dualRow.packValue);
+  } else
+#endif
+  {
+    dualRow.chooseMakepack(&row_ap, 0);
+    dualRow.chooseMakepack(row_ep, solver_num_col);
+    row_ep_scale = ekk_instance_.getValueScale(dualRow.packCount, dualRow.packValue);
+  }
+
   analysis->simplexTimerStop(Chuzc1Clock);
   // Loop until an acceptable pivot is found. Each pass either finds a
   // pivot, identifies possible unboundedness, or reduced the number
