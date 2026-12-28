@@ -9,9 +9,13 @@
 #include <cassert>
 #include <climits>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <limits>
 #include <numeric>
 #include <random>
+#include <utility>
 #include <vector>
 
 #include "io/HighsIO.h"
@@ -72,13 +76,20 @@ struct Constraint {
   // Computes the constraint's contribution to the feasibility score:
   // If the constraint is satisfied by the given LHS value, returns 0.
   // If the constraint is violated by the given LHS value, returns -|lhs-rhs|.
-  double score(double lhs) {
-    if (sense == RowType::Equal)
+  template <RowType Sense>
+  double scoreFor(double lhs) const {
+    if (Sense == RowType::Equal)
       return -fabs(lhs - rhs);
-    else if (sense == RowType::Lte)
+    else if (Sense == RowType::Lte)
       return -(std::max(0., lhs - rhs));
     else
       return -(std::max(0., rhs - lhs));
+  }
+
+  double score(double lhs) {
+    if (sense == RowType::Equal) return scoreFor<RowType::Equal>(lhs);
+    if (sense == RowType::Lte) return scoreFor<RowType::Lte>(lhs);
+    return scoreFor<RowType::Gte>(lhs);
   }
 };
 
@@ -93,17 +104,6 @@ struct Move {
     move.score = -std::numeric_limits<double>::infinity();
     return move;
   }
-};
-
-// Represents a modification of the LHS in a constraint, for a specific
-// variable/constraint combination.The `modifyMove` function below is used to
-// update the score of a `Move` to reflect the LHS modification.
-struct LhsModification {
-  uint32_t varIdx;
-  uint32_t constraintIdx;
-  double coeff;
-  double oldLhs;
-  double newLhs;
 };
 
 // Stores the MIP problem, an incumbent assignment, and the set of constraints
@@ -156,6 +156,7 @@ class Problem {
       }
 
     std::vector<IdxCoeff> coeffs;
+    if (!relax_continuous && numCoeffs > 0) coeffs.reserve(numCoeffs);
     for (int i = 0; i < numCoeffs; i += 1) {
       if (relax_continuous > 0 &&
           vars[rowVarIdxs[i]].vartype == VarType::Continuous) {
@@ -194,14 +195,14 @@ class Problem {
 
     nNonzeros += coeffs.size();
     Constraint newConstraint;
-    newConstraint.coeffs = coeffs;
+    newConstraint.coeffs = std::move(coeffs);
     newConstraint.incumbentLhs = NAN;
     newConstraint.violatedIdx = -1;
     newConstraint.rhs = rhs;
     newConstraint.sense = sense;
     newConstraint.weight = 1.0;
 
-    constraints.push_back(newConstraint);
+    constraints.push_back(std::move(newConstraint));
     return newConstraintIdx;
   }
 
@@ -237,9 +238,7 @@ class Problem {
   }
 
   // Updates a variable assignment for `varIdx` to `newValue`.
-  // Takes a function parameter f that receives a LhsModification
-  // for every variable/constraint combination (except for `varIdx` itself)
-  // where the LHS of the constraint has changed.
+  // Report each affected row with its previous activity and new score.
   template <typename F>
   size_t setValue(uint32_t varIdx, double newValue, F f) {
     size_t dt = 0;
@@ -277,36 +276,14 @@ class Problem {
         violatedConstraints.pop_back();
       }
 
-      // Now, report the changes in LHS for other variables.
-      dt += constraints[cstrCoeff.idx].coeffs.size();
-      for (auto& varCoeff : constraints[cstrCoeff.idx].coeffs) {
-        if (varCoeff.idx != varIdx) {
-          LhsModification m;
-          m.varIdx = varCoeff.idx;
-          m.constraintIdx = cstrCoeff.idx;
-          m.coeff = varCoeff.coeff;
-          m.oldLhs = oldLhs;
-          m.newLhs = newLhs;
-          f(m);
-        }
-      }
+      const Constraint& row = constraints[cstrCoeff.idx];
+      dt += row.coeffs.size();
+      f(row, oldLhs, newCost);
     }
 
     return dt;
   }
 };
-
-static void modifyMove(LhsModification mod, Problem& problem, Move& move) {
-  Constraint& c = problem.constraints[mod.constraintIdx];
-  auto incumbent = problem.incumbentAssignment[mod.varIdx];
-  double oldModifiedLhs = mod.oldLhs + mod.coeff * (move.value - incumbent);
-  double oldScoreTerm =
-      c.weight * (c.score(oldModifiedLhs) - c.score(mod.oldLhs));
-  double newModifiedLhs = mod.newLhs + mod.coeff * (move.value - incumbent);
-  double newScoreTerm =
-      c.weight * (c.score(newModifiedLhs) - c.score(mod.newLhs));
-  move.score += newScoreTerm - oldScoreTerm;
-}
 
 // Stores current moves and computes updated jump values for
 // the "Jump" move type.
@@ -329,6 +306,17 @@ class JumpMove {
     auto varIncumbentValue = problem.incumbentAssignment[varIdx];
     double lower = problem.vars[varIdx].lb;
     double upper = problem.vars[varIdx].ub;
+    // Rounded breakpoints must lie strictly between the bounds. With two
+    // consecutive integers the only move from an endpoint is to the other.
+    if (problem.vars[varIdx].vartype == VarType::Integer &&
+        equalityTolerance > 0.0 && equalityTolerance <= 1.0 &&
+        (varIncumbentValue == lower || varIncumbentValue == upper) &&
+        std::isfinite(lower) && std::isfinite(upper) && upper - lower == 1.0 &&
+        std::trunc(lower) == lower && std::trunc(upper) == upper) {
+      moves[varIdx].value = varIncumbentValue == lower ? upper : lower;
+      return;
+    }
+
     double currentValue = lower;  // can be -inf!
 
     double currentSlope = 0.0;
@@ -340,22 +328,22 @@ class JumpMove {
     for (auto& cell : problem.vars[varIdx].coeffs) {
       auto& constraint = problem.constraints[cell.idx];
 
-      std::vector<std::pair<double, double>> constraintBounds;
+      // An equality contributes three intervals in this order.
+      const double inf = std::numeric_limits<double>::infinity();
+      std::pair<double, double> constraintBounds[3];
+      int count = 0;
       if (constraint.sense == RowType::Lte)
-        constraintBounds.emplace_back(-std::numeric_limits<double>::infinity(),
-                                      constraint.rhs);
+        constraintBounds[count++] = {-inf, constraint.rhs};
       else if (constraint.sense == RowType::Gte)
-        constraintBounds.emplace_back(constraint.rhs,
-                                      std::numeric_limits<double>::infinity());
+        constraintBounds[count++] = {constraint.rhs, inf};
       else {
-        constraintBounds.emplace_back(-std::numeric_limits<double>::infinity(),
-                                      constraint.rhs);
-        constraintBounds.emplace_back(constraint.rhs, constraint.rhs);
-        constraintBounds.emplace_back(constraint.rhs,
-                                      std::numeric_limits<double>::infinity());
+        constraintBounds[count++] = {-inf, constraint.rhs};
+        constraintBounds[count++] = {constraint.rhs, constraint.rhs};
+        constraintBounds[count++] = {constraint.rhs, inf};
       }
 
-      for (auto& bound : constraintBounds) {
+      for (int i = 0; i < count; ++i) {
+        const auto& bound = constraintBounds[i];
         double residualIncumbent =
             constraint.incumbentLhs - cell.coeff * varIncumbentValue;
 
@@ -702,6 +690,31 @@ class FeasibilityJumpSolver {
     return best;
   }
 
+  // The row's weight and baseline scores are shared by all its neighbours.
+  // Keep the coefficient order since it also determines the good-variable set.
+  template <RowType Sense>
+  void updateNeighbours(uint32_t varIdx, const Constraint& row, double oldLhs,
+                        double newCost) {
+    const double oldCost = row.scoreFor<Sense>(oldLhs);
+    const double newLhs = row.incumbentLhs;
+    for (const auto& cell : row.coeffs) {
+      if (cell.idx == varIdx) continue;
+      const double incumbent = problem.incumbentAssignment[cell.idx];
+      forEachMove(cell.idx, [&](Move& move) {
+        const double oldModified =
+            oldLhs + cell.coeff * (move.value - incumbent);
+        const double oldTerm =
+            row.weight * (row.scoreFor<Sense>(oldModified) - oldCost);
+        const double newModified =
+            newLhs + cell.coeff * (move.value - incumbent);
+        const double newTerm =
+            row.weight * (row.scoreFor<Sense>(newModified) - newCost);
+        move.score += newTerm - oldTerm;
+      });
+      updateGoodMoves(cell.idx);
+    }
+  }
+
   void doVariableMove(uint32_t varIdx) {
     // First, we get the best move for the variable;
     auto m = bestMove(varIdx);
@@ -712,10 +725,17 @@ class FeasibilityJumpSolver {
     // printf("Setting var %d from %g to %g for a score of %g\n", varIdx,
     // oldValue, newValue, m.score);
 
-    totalEffort += problem.setValue(varIdx, newValue, [&](LhsModification mod) {
-      forEachMove(mod.varIdx, [&](Move& m) { modifyMove(mod, problem, m); });
-      updateGoodMoves(mod.varIdx);
-    });
+    totalEffort += problem.setValue(
+        varIdx, newValue,
+        [&](const Constraint& row, double oldLhs, double newCost) {
+          if (row.coeffs.size() <= 1) return;
+          if (row.sense == RowType::Equal)
+            updateNeighbours<RowType::Equal>(varIdx, row, oldLhs, newCost);
+          else if (row.sense == RowType::Lte)
+            updateNeighbours<RowType::Lte>(varIdx, row, oldLhs, newCost);
+          else
+            updateNeighbours<RowType::Gte>(varIdx, row, oldLhs, newCost);
+        });
 
     resetMoves(varIdx);
   }
