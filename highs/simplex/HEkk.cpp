@@ -3151,6 +3151,61 @@ static inline void setupSolveColumn(HVector& col, const HighsInt size,
   col.next = 0;
 }
 
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(__FAST_MATH__)
+#include <immintrin.h>
+#define EARLYMIP_PRIMAL_MASKS
+// Each bit marks a nonbasic variable with nonzero value. Use an unordered
+// comparison for !=, skip inactive lanes, and leave all sums to the caller.
+__attribute__((target("avx512f,avx2"), noinline))
+static void primalMasks512(HighsInt n, const int8_t* flag,
+                           const double* value, unsigned* masks) {
+  const __m512d zero = _mm512_setzero_pd();
+  for (HighsInt k = 0; k < n; k += 16) {
+    const __m128i f = _mm_loadu_si128(
+        reinterpret_cast<const __m128i*>(flag + k));
+    const unsigned active =
+        ~_mm_movemask_epi8(_mm_cmpeq_epi8(f, _mm_setzero_si128()));
+    const unsigned lo = _mm512_mask_cmp_pd_mask(
+        __mmask8(active), _mm512_loadu_pd(value + k), zero, _CMP_NEQ_UQ);
+    const unsigned hi = _mm512_mask_cmp_pd_mask(
+        __mmask8(active >> 8), _mm512_loadu_pd(value + k + 8), zero,
+        _CMP_NEQ_UQ);
+    masks[k / 16] = lo | (hi << 8);
+  }
+}
+#endif
+
+template <typename Apply>
+static inline void visitPrimalColumns(const int8_t* flag, const double* values,
+                                      HighsInt first, HighsInt size,
+                                      const Apply& apply) {
+  HighsInt i = 0;
+#ifdef EARLYMIP_PRIMAL_MASKS
+  if (size >= 16 && __builtin_cpu_supports("avx512f") &&
+      __builtin_cpu_supports("avx2") && __builtin_cpu_supports("popcnt")) {
+    unsigned masks[16];
+    const HighsInt end = size - size % 16;
+    while (i < end) {
+      const HighsInt n = std::min<HighsInt>(end - i, 256);
+      primalMasks512(n, flag + first + i, values + first + i, masks);
+      for (HighsInt k = 0; k < n; k += 16) {
+        unsigned bits = masks[k / 16];
+        while (bits) {
+          apply(first + i + k + __builtin_ctz(bits));
+          bits &= bits - 1;
+        }
+      }
+      i += n;
+    }
+  }
+#endif
+  for (; i < size; ++i) {
+    const HighsInt j = first + i;
+    if (flag[j] && values[j] != 0) apply(j);
+  }
+}
+
 void HEkk::computePrimal() {
   analysis_.simplexTimerStart(ComputePrimalClock);
   const HighsInt num_row = lp_.num_row_;
@@ -3177,17 +3232,13 @@ void HEkk::computePrimal() {
     if (before == 0) index[count++] = row;
     rhs[row] = (fabs(value) < kHighsTiny) ? kHighsZero : value;
   };
-  for (HighsInt j = 0; j < num_col; ++j) {
-    if (!flag[j] || values[j] == 0) continue;
+  visitPrimalColumns(flag, values, 0, num_col, [&](HighsInt j) {
     const double multiplier = values[j];
     const HighsInt end = start[j + 1];
     for (HighsInt i = start[j]; i < end; ++i)
       add(rows[i], multiplier * coeff[i]);
-  }
-  for (HighsInt i = 0; i < num_row; ++i) {
-    const HighsInt j = num_col + i;
-    if (flag[j] && values[j] != 0) add(i, values[j]);
-  }
+  });
+  visitPrimalColumns(flag, values, num_col, num_row, [&](HighsInt j) { add(j - num_col, values[j]); });
   primal_col.count = count;
   // It's possible that the buffer has no nonzeros, so performing
   // FTRAN is unnecessary. Not much of a saving, but the zero density
