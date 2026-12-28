@@ -2858,6 +2858,46 @@ HighsDomainChange HighsDomain::backtrack() {
   return backtrackboundchg;
 }
 
+#include "mip/HighsDomainChange.h"
+#include <algorithm>
+#include <cstddef>
+#include <memory>
+
+namespace {
+// One scratch array per propagate() call. Only a completed prefix of the
+// current batch survives growth. No pointers are retained between row sides.
+class ChangeBuffer136 {
+  HighsDomainChange local_[256];
+  std::unique_ptr<HighsDomainChange[]> heap_;
+  HighsDomainChange* data_ = local_;
+  size_t capacity_ = 256, attempted_ = 0;
+  const size_t limit_;
+
+  void grow(size_t used, size_t need) {
+    // Dense rows can fill the original matrix-sized workspace. Avoid copying
+    // a long prefix through a succession of intermediate allocations.
+    const bool dense = used >= 128 && used >= attempted_ / 2;
+    const size_t next = std::max(need, dense ? limit_ :
+                         std::min(limit_, std::max(size_t(1024), 2 * capacity_)));
+    std::unique_ptr<HighsDomainChange[]> copy(new HighsDomainChange[next]);
+    if (used) std::copy_n(data_, used, copy.get());
+    heap_.swap(copy);
+    data_ = heap_.get();
+    capacity_ = next;
+  }
+
+ public:
+  explicit ChangeBuffer136(size_t limit) : limit_(limit) {}
+  HighsDomainChange* data() { return data_; }
+  size_t capacity() const { return capacity_; }
+  HighsDomainChange* reserve(size_t used, size_t len) {
+    if (len > capacity_ - used) grow(used, used + len);
+    attempted_ += len;
+    return data_ + used;
+  }
+};
+}  // namespace
+
 bool HighsDomain::propagate() {
   std::vector<HighsInt> propagateinds;
 
@@ -2885,8 +2925,7 @@ bool HighsDomain::propagate() {
     changedboundsize = std::max(
         changedboundsize, cutpoolprop.cutpool->getMatrix().nonzeroCapacity());
 
-  std::unique_ptr<HighsDomainChange[]> changedbounds(
-      new HighsDomainChange[changedboundsize]);
+  ChangeBuffer136 changedbounds(changedboundsize);
 
   while (havePropagationRows()) {
     if (objProp_.isActive()) objProp_.propagate();
@@ -2918,6 +2957,7 @@ bool HighsDomain::propagate() {
         propRowNumChangedBounds_.assign(
             numproprows, std::make_pair(HighsInt{0}, HighsInt{0}));
 
+        size_t written = 0, readPos = 0;
         auto propagateIndex = [&](HighsInt k) {
           // for (HighsInt k = 0; k != numproprows; ++k) {
           HighsInt i = propagateinds[k];
@@ -2938,7 +2978,8 @@ bool HighsDomain::propagate() {
             activitymin_[i].renormalize();
             propRowNumChangedBounds_[k].first = propagateRowUpper(
                 Rindex, Rvalue, Rlen, mipsolver->rowUpper(i), activitymin_[i],
-                activitymininf_[i], &changedbounds[2 * start]);
+                activitymininf_[i], changedbounds.reserve(written, Rlen));
+            written += propRowNumChangedBounds_[k].first;
 
             recomputeCapThreshold = true;
           }
@@ -2954,7 +2995,8 @@ bool HighsDomain::propagate() {
             propRowNumChangedBounds_[k].second = propagateRowLower(
                 Rindex, Rvalue, Rlen, mipsolver->rowLower(i), activitymax_[i],
                 activitymaxinf_[i],
-                &changedbounds[2 * start + propRowNumChangedBounds_[k].first]);
+                changedbounds.reserve(written, Rlen));
+            written += propRowNumChangedBounds_[k].second;
 
             recomputeCapThreshold = true;
           }
@@ -2970,19 +3012,16 @@ bool HighsDomain::propagate() {
           HighsInt i = propagateinds[k];
 
           if (propRowNumChangedBounds_[k].first != 0) {
-            HighsInt start = 2 * mipsolver->mipdata_->ARstart_[i];
-            HighsInt end = start + propRowNumChangedBounds_[k].first;
-            for (HighsInt j = start; j != end && !infeasible_; ++j)
-              changeBound(changedbounds[j], Reason::modelRowUpper(i));
+            const size_t end = readPos + propRowNumChangedBounds_[k].first;
+            while (readPos != end && !infeasible_)
+              changeBound(changedbounds.data()[readPos++], Reason::modelRowUpper(i));
 
             if (infeasible_) break;
           }
           if (propRowNumChangedBounds_[k].second != 0) {
-            HighsInt start = 2 * mipsolver->mipdata_->ARstart_[i] +
-                             propRowNumChangedBounds_[k].first;
-            HighsInt end = start + propRowNumChangedBounds_[k].second;
-            for (HighsInt j = start; j != end && !infeasible_; ++j)
-              changeBound(changedbounds[j], Reason::modelRowLower(i));
+            const size_t end = readPos + propRowNumChangedBounds_[k].second;
+            while (readPos != end && !infeasible_)
+              changeBound(changedbounds.data()[readPos++], Reason::modelRowLower(i));
 
             if (infeasible_) break;
           }
@@ -3008,6 +3047,7 @@ bool HighsDomain::propagate() {
           propRowNumChangedBounds_.assign(
               numproprows, std::make_pair(HighsInt{0}, HighsInt{0}));
 
+          size_t written = 0, readPos = 0;
           auto propagateIndex = [&](HighsInt k) {
             HighsInt i = propagateinds[k];
             // first check if cut is marked as deleted
@@ -3022,8 +3062,8 @@ bool HighsDomain::propagate() {
             propRowNumChangedBounds_[k].first = propagateRowUpper(
                 Rindex, Rvalue, Rlen, cutpoolprop.cutpool->getRhs()[i],
                 cutpoolprop.activitycuts_[i], cutpoolprop.activitycutsinf_[i],
-                &changedbounds[cutpoolprop.cutpool->getMatrix().getRowStart(
-                    i)]);
+                changedbounds.reserve(written, Rlen));
+            written += propRowNumChangedBounds_[k].first;
 
             cutpoolprop.recomputeCapacityThreshold(i);
           };
@@ -3037,10 +3077,9 @@ bool HighsDomain::propagate() {
             if (propRowNumChangedBounds_[k].first != 0) {
               cutpoolprop.cutpool->resetAge(
                   i, mipsolver->mipdata_->parallelLockActive());
-              HighsInt start = cutpoolprop.cutpool->getMatrix().getRowStart(i);
-              HighsInt end = start + propRowNumChangedBounds_[k].first;
-              for (HighsInt j = start; j != end && !infeasible_; ++j)
-                changeBound(changedbounds[j], Reason::cut(cutpool, i));
+              const size_t end = readPos + propRowNumChangedBounds_[k].first;
+              while (readPos != end && !infeasible_)
+                changeBound(changedbounds.data()[readPos++], Reason::cut(cutpool, i));
             }
 
             if (infeasible_) break;
