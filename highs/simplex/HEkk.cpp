@@ -2091,6 +2091,37 @@ double HEkk::computeDualSteepestEdgeWeight(const HighsInt iRow,
 }
 
 // Update the DSE weights
+// Update only the dense, already scaled branch. Preserve even a negative
+// zero or a NaN payload in a weight if its column coefficient is zero.
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(__FMA__) && !defined(__FAST_MATH__)
+#include <immintrin.h>
+#define EARLYMIP_EDGE_AVX
+namespace {
+__attribute__((target("avx")))
+static void edgeAvx(HighsInt end, const double* col, const double* dse,
+                    double* weight, double pivot, double kai) {
+  const __m256d p = _mm256_set1_pd(pivot);
+  const __m256d q = _mm256_set1_pd(kai);
+  const __m256d floor = _mm256_set1_pd(kMinDualSteepestEdgeWeight);
+  for (HighsInt i = 0; i < end; i += 4) {
+    const __m256d a = _mm256_loadu_pd(col+i);
+    const __m256d active = _mm256_cmp_pd(a, _mm256_setzero_pd(), _CMP_NEQ_UQ);
+    const __m256d old = _mm256_loadu_pd(weight+i);
+    const __m256d t = _mm256_mul_pd(_mm256_and_pd(active, p), a);
+    const __m256d v = _mm256_and_pd(active, _mm256_loadu_pd(dse+i));
+    const __m256d u = _mm256_mul_pd(_mm256_and_pd(active, q), v);
+    const __m256d inc = _mm256_mul_pd(a, _mm256_add_pd(t, u));
+    const __m256d next = _mm256_add_pd(_mm256_and_pd(active, old), inc);
+    // std::max(floor, next) returns the floor on a tie or an unordered pair.
+    const __m256d clipped = _mm256_max_pd(next, floor);
+    _mm256_storeu_pd(weight+i, _mm256_or_pd(_mm256_and_pd(active, clipped),
+                                            _mm256_andnot_pd(active, old)));
+  }
+}
+}  // namespace
+#endif
+
 void HEkk::updateDualSteepestEdgeWeights(
     const HighsInt row_out, const HighsInt variable_in, const HVector* column,
     const double new_pivotal_edge_weight, const double Kai,
@@ -2206,7 +2237,16 @@ void HEkk::updateDualSteepestEdgeWeights(
   const bool use_row_indices =
       simplex_nla_.sparseLoopStyle(column_count, num_row, to_entry);
   const bool convert_to_scaled_space = !simplex_in_scaled_space_;
-  for (HighsInt iEntry = 0; iEntry < to_entry; iEntry++) {
+  HighsInt first_entry = 0;
+#ifdef EARLYMIP_EDGE_AVX
+  if (!DSE_check && !use_row_indices && !convert_to_scaled_space &&
+      to_entry >= 4 && __builtin_cpu_supports("avx")) {
+    first_entry = to_entry - to_entry % 4;
+    edgeAvx(first_entry,column_array,dual_steepest_edge_array,dual_edge_weight_.data(),
+            new_pivotal_edge_weight,Kai);
+  }
+#endif
+  for (HighsInt iEntry = first_entry; iEntry < to_entry; iEntry++) {
     const HighsInt iRow = use_row_indices ? variable_index[iEntry] : iEntry;
     double aa_iRow = column_array[iRow];
     if (!aa_iRow) continue;
