@@ -3373,6 +3373,50 @@ void HEkk::computeSimplexInfeasible() {
   computeSimplexDualInfeasible();
 }
 
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(__FAST_MATH__)
+#include <immintrin.h>
+#define EARLYMIP_PRIMAL_BLOCKS
+// Examine eight bounds at a time. Only use the masks to select work:
+// the scalar differences, strict tests and sums keep the original order.
+__attribute__((target("avx512f"), noinline))
+static HighsInt primalBlocks512(
+    const HighsInt n, const int8_t* flag, const double* x,
+    const double* lo, const double* hi, const double tol,
+    HighsInt& count, double& maximum, double& sum) {
+  const __m512d tolerance = _mm512_set1_pd(tol);
+  const HighsInt end = n - n % 8;
+  for (HighsInt i = 0; i < end; i += 8) {
+    __mmask8 active = 0xff;
+    if (flag) {
+      const __m128i flags = _mm_loadl_epi64(
+          reinterpret_cast<const __m128i*>(flag + i));
+      active = ~_mm_movemask_epi8(_mm_cmpeq_epi8(flags, _mm_setzero_si128()));
+      if (!active) continue;
+    }
+    const __m512d values = _mm512_maskz_loadu_pd(active, x + i);
+    const __m512d lower = _mm512_maskz_loadu_pd(active, lo + i);
+    const __m512d below = _mm512_maskz_sub_pd(active, lower, tolerance);
+    const __mmask8 low = _mm512_mask_cmp_pd_mask(active, values, below, _CMP_LT_OQ);
+    const __mmask8 remaining = active & ~low;
+    const __m512d upper = _mm512_maskz_loadu_pd(remaining, hi + i);
+    const __m512d above = _mm512_maskz_add_pd(remaining, upper, tolerance);
+    const __mmask8 high = _mm512_mask_cmp_pd_mask(remaining, values, above, _CMP_GT_OQ);
+    for (unsigned mask = low | high; mask; mask &= mask - 1) {
+      const unsigned lane = __builtin_ctz(mask);
+      const HighsInt j = i + lane;
+      const double d = (low & (1u << lane)) ? lo[j] - x[j] : x[j] - hi[j];
+      if (d > 0) {
+        if (d > tol) ++count;
+        maximum = std::max(d, maximum);
+        sum += d;
+      }
+    }
+  }
+  return end;
+}
+#endif
+
 void HEkk::computeSimplexPrimalInfeasible() {
   // Computes num/max/sum of primal infeasibilities according to the
   // simplex bounds. This is used to determine optimality in dual
@@ -3388,7 +3432,21 @@ void HEkk::computeSimplexPrimalInfeasible() {
   max_primal_infeasibility = 0;
   sum_primal_infeasibility = 0;
 
-  for (HighsInt i = 0; i < lp_.num_col_ + lp_.num_row_; i++) {
+  HighsInt first_nonbasic = 0;
+  HighsInt first_basic = 0;
+#ifdef EARLYMIP_PRIMAL_BLOCKS
+  const bool blocks = lp_.num_col_ + lp_.num_row_ >= 8 &&
+                      __builtin_cpu_supports("avx512f") &&
+                      __builtin_cpu_supports("avx2") &&
+                      __builtin_cpu_supports("popcnt");
+  if (blocks)
+    first_nonbasic = primalBlocks512(
+        lp_.num_col_ + lp_.num_row_, basis_.nonbasicFlag_.data(),
+        info_.workValue_.data(), info_.workLower_.data(), info_.workUpper_.data(),
+        scaled_primal_feasibility_tolerance, num_primal_infeasibility,
+        max_primal_infeasibility, sum_primal_infeasibility);
+#endif
+  for (HighsInt i = first_nonbasic; i < lp_.num_col_ + lp_.num_row_; i++) {
     if (basis_.nonbasicFlag_[i]) {
       // Nonbasic column
       double value = info_.workValue_[i];
@@ -3410,7 +3468,15 @@ void HEkk::computeSimplexPrimalInfeasible() {
       }
     }
   }
-  for (HighsInt i = 0; i < lp_.num_row_; i++) {
+#ifdef EARLYMIP_PRIMAL_BLOCKS
+  if (blocks && lp_.num_row_ >= 8)
+    first_basic = primalBlocks512(
+        lp_.num_row_, nullptr, info_.baseValue_.data(), info_.baseLower_.data(),
+        info_.baseUpper_.data(), scaled_primal_feasibility_tolerance,
+        num_primal_infeasibility, max_primal_infeasibility,
+        sum_primal_infeasibility);
+#endif
+  for (HighsInt i = first_basic; i < lp_.num_row_; i++) {
     // Basic variable
     double value = info_.baseValue_[i];
     double lower = info_.baseLower_[i];
