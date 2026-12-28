@@ -22,12 +22,7 @@
 #include "util/HighsIntegers.h"
 
 #include "activation507.h"
-namespace cds_async {
-HighsLpRelaxation::Status resolve(HighsMipSolver&);
-void poll(HighsMipSolver&, const char*);
-void beforeLp(HighsMipSolver&);
-void finish(HighsMipSolver&, const char*);
-}
+#include "cds_async.h"
 
 HighsMipSolverData::HighsMipSolverData(HighsMipSolver& mipsolver)
     : mipsolver(mipsolver),

@@ -2,6 +2,8 @@
 // No global lock, callback, or polling inside the simplex pivot loop.
 #pragma once
 #include "activation507.h"
+#include "cds_async.h"
+#include "cds_checkpoint.h"
 
 namespace cds_async {
 struct RootSolve;

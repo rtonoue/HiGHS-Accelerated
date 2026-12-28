@@ -18,15 +18,13 @@
 #include <iostream>
 #include <set>
 
+#include "cds_checkpoint.h"
 #include "lp_data/HighsLpUtils.h"
 #include "parallel/HighsParallel.h"
 #include "simplex/HEkkPrimal.h"
 #include "simplex/SimplexTimer.h"
 
 using std::fabs;
-namespace cds_async {
-void checkpoint(const HighsOptions*, bool, HighsInt);
-}
 
 HighsStatus HEkkDual::solve(const bool pass_force_phase2) {
   return solveWithInitialDual(pass_force_phase2, nullptr);

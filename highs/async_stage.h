@@ -1,6 +1,7 @@
 // R507. Only the owner thread may use HiGHS. The helper owns its entire input.
 #pragma once
 #include "cds/cds.h"
+#include "cds_async.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
