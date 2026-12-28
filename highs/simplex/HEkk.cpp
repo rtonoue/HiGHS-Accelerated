@@ -2981,13 +2981,38 @@ void HEkk::computePrimal() {
   const HighsInt num_col = lp_.num_col_;
   // Setup a local buffer for the values of basic variables
   HVector primal_col;
+  // setup already clears a fresh vector. Accumulate structural columns
+  // followed by logical columns, preserving the order and tiny-value rule
+  // of HighsSparseMatrix::collectAj across the entire right-hand side.
   primal_col.setup(num_row);
-  primal_col.clear();
-  for (HighsInt i = 0; i < num_col + num_row; i++) {
-    if (basis_.nonbasicFlag_[i] && info_.workValue_[i] != 0) {
-      lp_.a_matrix_.collectAj(primal_col, i, info_.workValue_[i]);
-    }
+  const HighsSparseMatrix& matrix = lp_.a_matrix_;
+  assert(matrix.isColwise() && matrix.num_col_ == num_col);
+  const auto* flag = basis_.nonbasicFlag_.data();
+  const double* values = info_.workValue_.data();
+  const HighsInt* start = matrix.start_.data();
+  const HighsInt* rows = matrix.index_.data();
+  const double* coeff = matrix.value_.data();
+  double* rhs = primal_col.array.data();
+  HighsInt* index = primal_col.index.data();
+  HighsInt count = 0;
+  auto add = [&](HighsInt row, double term) {
+    const double before = rhs[row];
+    const double value = before + term;
+    if (before == 0) index[count++] = row;
+    rhs[row] = (fabs(value) < kHighsTiny) ? kHighsZero : value;
+  };
+  for (HighsInt j = 0; j < num_col; ++j) {
+    if (!flag[j] || values[j] == 0) continue;
+    const double multiplier = values[j];
+    const HighsInt end = start[j + 1];
+    for (HighsInt i = start[j]; i < end; ++i)
+      add(rows[i], multiplier * coeff[i]);
   }
+  for (HighsInt i = 0; i < num_row; ++i) {
+    const HighsInt j = num_col + i;
+    if (flag[j] && values[j] != 0) add(i, values[j]);
+  }
+  primal_col.count = count;
   // It's possible that the buffer has no nonzeros, so performing
   // FTRAN is unnecessary. Not much of a saving, but the zero density
   // looks odd in the analysis!
