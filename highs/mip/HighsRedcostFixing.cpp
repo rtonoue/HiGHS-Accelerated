@@ -261,30 +261,31 @@ void HighsRedcostFixing::addRootRedcost(const HighsMipSolver& mipsolver,
               mipsolver.mipdata_->lower_bound + mipsolver.mipdata_->feastol)
             continue;
 
-          // check if we already have a better lurking bound stored
-          bool useful = true;
+          // In cutoff order, bounds strictly increase for upper bounds
+          // and strictly decrease for lower bounds. Only the first
+          // successor can give the tightest test, even for equal cutoffs.
           auto pos = lurkingBounds.lower_bound(requiredCutoffBound);
-          for (auto it = pos; it != lurkingBounds.end(); ++it) {
-            useful =
-                direction * it->second >= direction * (lurkingBound + step);
-            if (!useful) break;
-          }
+          const bool useful =
+              pos == lurkingBounds.end() ||
+              (direction > 0 ? pos->second >= lurkingBound + step
+                             : pos->second <= lurkingBound + step);
           if (!useful) continue;
 
-          // we have no better lurking bound stored; store this lurking bound
-          // and check if it dominates one that is already stored
+          // Insert just before pos. The nonzero step guarantees strict
+          // separation from pos. Delete the contiguous dominated tail
+          // of the prefix to restore the ordering on the other side.
           auto it = lurkingBounds.emplace_hint(pos, requiredCutoffBound,
                                                lurkingBound);
-
-          auto i = lurkingBounds.begin();
-          while (i != it) {
-            if (direction * i->second >= direction * lurkingBound) {
-              auto del = i++;
-              lurkingBounds.erase(del);
-            } else {
-              ++i;
-            }
+          auto first = it;
+          while (first != lurkingBounds.begin()) {
+            auto prev = first;
+            --prev;
+            if (direction > 0 ? prev->second < lurkingBound
+                              : prev->second > lurkingBound)
+              break;
+            first = prev;
           }
+          if (first != it) lurkingBounds.erase(first, it);
         }
       };
 
