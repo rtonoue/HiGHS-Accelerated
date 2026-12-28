@@ -10,6 +10,9 @@
  */
 #include "util/HFactor.h"
 
+#include <algorithm>
+#include <cmath>
+
 #include <cassert>
 #include <iostream>
 
@@ -1876,7 +1879,15 @@ void HFactor::ftranU(HVector& rhs, const double expected_density,
     HighsInt rhs_count = 0;
     // Transform
     HighsInt u_pivot_count = u_pivot_index.size();
-    for (HighsInt i_logic = u_pivot_count - 1; i_logic >= 0; i_logic--) {
+    // Original U column ranges are ordered and disjoint. Deletions
+    // can only shorten them. Keep appended update columns in the full loop.
+    const HighsInt n = std::min(num_row, u_pivot_count);
+    // Only search for the split if the first half is diagonal and
+    // the prefix is large enough to amortize a second loop.
+    const HighsInt diagonal = n >= 256 && u_end[n / 2 - 1] == 0
+        ? HighsInt(std::upper_bound(u_end + n / 2, u_end + n, HighsInt(0)) - u_end)
+        : 0;
+    for (HighsInt i_logic = u_pivot_count - 1; i_logic >= diagonal; i_logic--) {
       // Skip void
       if (u_pivot_index[i_logic] == -1) continue;
       // Normal part
@@ -1896,6 +1907,27 @@ void HFactor::ftranU(HVector& rhs, const double expected_density,
       } else
         rhs_array[pivotRow] = 0;
     }
+    // No off-diagonal updates remain. A positive zero already has
+    // the required bit pattern, and division by +1 leaves x unchanged.
+    const auto finishPivot = [&](HighsInt k) {
+      const HighsInt row = u_pivot_index[k];
+      if (row == -1) return;
+      const double x = rhs_array[row];
+      if (fabs(x) > kHighsTiny) {
+        rhs_index[rhs_count++] = row;
+        const double d = u_pivot_value[k];
+        if (d != 1.0) rhs_array[row] = x / d;
+      } else if (x != 0.0 || std::signbit(x)) {
+        rhs_array[row] = 0.0;
+      }
+    };
+    HighsInt remaining = diagonal;
+    while (remaining >= 2) {
+      finishPivot(remaining - 1);
+      finishPivot(remaining - 2);
+      remaining -= 2;
+    }
+    if (remaining) finishPivot(0);
     // Save the count
     rhs.count = rhs_count;
     rhs.synthetic_tick +=
