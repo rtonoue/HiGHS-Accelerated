@@ -1,3 +1,4 @@
+#include "util/HFactorConst.h"
 #include "HighsSoftMemory.h"
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 /*                                                                       */
@@ -914,7 +915,19 @@ void HighsMipSolverData::runSetup() {
     addIncumbent(std::vector<double>(), 0, kSolutionSourceEmptyMip);
 
   // Warm starts and offsets have now been applied.
-  if (numRestarts == 0 && stopForMemory(mipsolver)) return;
+  if (highs_memory::active() && numRestarts == 0) {
+    // First transpose and the up/down locks. Do not count these fresh
+    // arrays again on restarts, where they can reuse the old capacities.
+    using namespace highs_memory;
+    const Bytes storage = addBytes(
+        multiplyBytes(mipsolver.numNonzero(), sizeof(HighsInt) + sizeof(double)),
+        addBytes(multiplyBytes(Bytes(mipsolver.numRow()) + 1, sizeof(HighsInt)),
+                 multiplyBytes(mipsolver.numCol(), 2 * sizeof(HighsInt))));
+    if (wouldStop(storage) || (!storage && stopping())) {
+      mipsolver.modelstatus_ = HighsModelStatus::kHighsInterrupt;
+      return;
+    }
+  }
   redcostfixing = HighsRedcostFixing();
   getPseudoCost() = HighsPseudocost(mipsolver);
   nodequeue.setNumCol(mipsolver.numCol());
@@ -1861,6 +1874,7 @@ bool HighsMipSolverData::rootSeparationRound(
   avgrootlpiters = getLp().getAvgSolveIters();
   total_lp_iterations += tmpLpIters;
   sepa_lp_iterations += tmpLpIters;
+  if (stopForMemory(mipsolver)) return true;
 
   status = evaluateRootLp(worker);
   if (status == HighsLpRelaxation::Status::kInfeasible) return true;
@@ -2043,7 +2057,25 @@ restart:
         mipsolver.solution_objective_,
         kExternalMipSolutionQueryOriginEvaluateRootNode0);
 
-  if (stopForMemory(mipsolver)) return clockOff(profiling);
+  if (highs_memory::active() && mipsolver.submip && firstrootbasis.valid &&
+      numRestarts == 0) {
+    // First child basis import can allocate HFactor before the next LP
+    // check. Bound the entry count by nnz + rows, without scanning A.
+    using namespace highs_memory;
+    const Bytes pairs = 1 + kMCExtraEntriesMultiplier +
+        2 * kLFactorExtraEntriesMultiplier + 2 * kUFactorExtraEntriesMultiplier +
+        kPFEntriesMultiplier;
+    const Bytes per = pairs * (sizeof(HighsInt) + sizeof(double)) +
+                      kMRExtraEntriesMultiplier * sizeof(HighsInt);
+    const Bytes estimate = multiplyBytes(
+        addBytes(mipsolver.numNonzero(), mipsolver.numRow()), per);
+    if (wouldStop(estimate)) {
+      mipsolver.modelstatus_ = HighsModelStatus::kHighsInterrupt;
+      return clockOff(profiling);
+    }
+  } else if (stopForMemory(mipsolver)) {
+    return clockOff(profiling);
+  }
 
   // check if only root presolve is allowed
   if (firstrootbasis.valid)

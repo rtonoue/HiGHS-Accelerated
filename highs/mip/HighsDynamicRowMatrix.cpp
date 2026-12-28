@@ -1,3 +1,4 @@
+#include "HighsSoftMemory.h"
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 /*                                                                       */
 /*    This file is part of the HiGHS linear optimization suite           */
@@ -28,6 +29,25 @@ HighsInt HighsDynamicRowMatrix::addRow(HighsInt* Rindex, double* Rvalue,
   std::set<std::pair<HighsInt, HighsInt>>::iterator it;
   if (freespaces_.empty() || (it = freespaces_.lower_bound(std::make_pair(
                                   Rlen, HighsInt{-1}))) == freespaces_.end()) {
+    // Reusing a deleted row or spare capacity needs no growth check.
+    // Refuse before changing any vector, linked list or row index.
+    if (highs_memory::active()) {
+      highs_memory::Growth growth;
+      growth.append(ARindex_, Rlen);
+      growth.append(ARvalue_, Rlen);
+      growth.append(ARrowindex_, Rlen);
+      growth.append(AprevPos_, Rlen);
+      growth.append(AnextPos_, Rlen);
+      growth.append(AprevNeg_, Rlen);
+      growth.append(AnextNeg_, Rlen);
+      const auto additional = growth.peakIncrease();
+      if (additional) {
+        bool deny = false;
+        if (highs_memory::active()->sample(true, additional, &deny) ==
+                highs_memory::stop || deny)
+          return -1;
+      }
+    }
     start = ARindex_.size();
     end = start + Rlen;
 

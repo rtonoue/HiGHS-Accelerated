@@ -866,6 +866,10 @@ restart:
           if (worker.search_ptr_->checkLocalLimits()) return;
         }
         if (separateAndStoreBasis(i)) return;
+        if (highs_memory::stopping(false)) {
+          open_dive.store(true, std::memory_order_relaxed);
+          return;
+        }
       }
       worker.getConflictPool().performAging();
       HighsInt iterlimit = 10 * std::max(avgiter, mipdata_->avgrootlpiters);
@@ -877,6 +881,10 @@ restart:
         if (considerHeuristics && (skip_separation || nodeLim == kHighsIInf) &&
             worker.getAllowHeuristics() && mipdata_->moreHeuristicsAllowed()) {
           if (runHeuristics(i)) break;
+          if (highs_memory::stopping(false)) {
+            open_dive.store(true, std::memory_order_relaxed);
+            return;
+          }
         }
         considerHeuristics = false;
         if (worker.getGlobalDomain().infeasible()) break;
@@ -981,7 +989,8 @@ restart:
       mipdata_->heuristics.flushStatistics(*this, worker);
     }
 
-    if (open_dive.load(std::memory_order_relaxed)) {
+    if (open_dive.load(std::memory_order_relaxed) ||
+        highs_memory::stopping(false)) {
       // Worker statistics and outstanding nodes have been collected.
       // Preserve the previous global dual bound, even if the queue is
       // empty. Do not turn an unresolved stop into a proof in cleanup.

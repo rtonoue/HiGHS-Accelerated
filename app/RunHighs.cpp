@@ -162,6 +162,12 @@ int main(int argc, char** argv) {
                  "samples %u, nested skips %u, child skips %u\n",
                  memory_mib, (unsigned long long)budget.peak, budget.samples,
                  budget.nested_skips.load(), budget.child_skips.load());
+    highsLogUser(log_options, HighsLogType::kInfo,
+                 "MIP cut growth refusals %u\n", budget.denied_cuts);
+    if (budget.forecast)
+      highsLogUser(log_options, HighsLogType::kInfo,
+                   "MIP memory forecast %llu bytes\n",
+                   (unsigned long long)budget.forecast);
     if (interrupted) {
       const char* reason = budget.failed ? "MIP memory sampling failed"
                                          : "MIP soft memory limit reached";

@@ -112,16 +112,16 @@ bool suppressRootChild(const HighsMipSolver& solver) {
 static bool solveSubMipImpl(HighsPrimalHeuristics& heuristics,
     const HighsMipSolver& mipsolver, ChildSource source,
     HighsMipWorker& worker, const HighsLp& lp, const HighsBasis& basis,
-    double fixingRate, std::vector<double> colLower,
-    std::vector<double> colUpper, HighsInt maxleaves, HighsInt maxnodes,
+    double fixingRate, const std::vector<double>& colLower,
+    const std::vector<double>& colUpper, HighsInt maxleaves, HighsInt maxnodes,
     HighsInt stallnodes) {
   if (highs_memory::skipChild(mipsolver.submip)) return true;
   ChildOptions submipoptions(*mipsolver.options_mip_, source);
   HighsLp submip = lp;
 
   // set bounds and restore integrality of the lp relaxation copy
-  submip.col_lower_ = std::move(colLower);
-  submip.col_upper_ = std::move(colUpper);
+  submip.col_lower_ = colLower;
+  submip.col_upper_ = colUpper;
   submip.integrality_ = mipsolver.model_->integrality_;
   submip.offset_ = 0;
 

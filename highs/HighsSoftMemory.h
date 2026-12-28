@@ -11,6 +11,33 @@
 namespace highs_memory {
 using Bytes = std::uint64_t;
 constexpr Bytes MiB = 1ULL << 20;
+inline Bytes addBytes(Bytes a, Bytes b) {
+  return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+}
+inline Bytes multiplyBytes(Bytes count, Bytes width) {
+  return width && count > UINT64_MAX / width ? UINT64_MAX : count * width;
+}
+// The seven arrays grow one at a time, in the order used by addRow.
+// Each step temporarily owns old + new, then releases the old allocation.
+class Growth {
+  Bytes retained_ = 0;
+  Bytes peak_ = 0;
+ public:
+  void append(Bytes size, Bytes capacity, Bytes count, Bytes width) {
+    const Bytes end = addBytes(size, count);
+    if (end <= capacity) return;
+    const Bytes next = addBytes(size, size > count ? size : count);
+    const Bytes transient = addBytes(retained_, multiplyBytes(next, width));
+    if (transient > peak_) peak_ = transient;
+    retained_ = addBytes(retained_, multiplyBytes(next - capacity, width));
+  }
+  template<class V>
+  void append(const V& vec, Bytes count) {
+    append(vec.size(), vec.capacity(), count, sizeof(typename V::value_type));
+  }
+  Bytes peakIncrease() const { return peak_; }
+};
+
 enum Stage { normal, no_recursion, no_children, stop };
 class Budget;
 inline Budget*& active() {
@@ -34,6 +61,8 @@ class Budget {
   const Bytes limit;
   // Read from main after solve only. No per-sample logging.
   Bytes peak = 0;
+  unsigned denied_cuts = 0;
+  Bytes forecast = 0;  // Additional bytes triggering a predictive stop.
   unsigned samples = 0;
   bool failed = false;
   std::atomic<unsigned> nested_skips{0}, child_skips{0};
@@ -41,17 +70,27 @@ class Budget {
       : read_(read), recurse_(fraction(MiB * mib, 80)),
         child_(fraction(MiB * mib, 90)), stop_(fraction(MiB * mib, 95)),
         limit(MiB * mib) {}
-  Stage sample(bool force) {
+  Stage sample(bool force, Bytes request = 0, bool* deny = nullptr) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (current_ == stop) return stop;
     const auto now = Clock::now();
-    if (!force && now < next_) return current_;
+    if (!force && !request && now < next_) return current_;
     next_ = now + std::chrono::milliseconds(10);
     const Bytes bytes = read_();
     ++samples;
     if (bytes > peak) peak = bytes;
     failed = bytes == 0;
-    current_ = failed || bytes >= stop_ ? stop
+    if (!failed && bytes < stop_ && request >= stop_ - bytes) {
+      // Unlike mandatory storage, optional cut growth can be declined
+      // locally. A real 95% observation still stops the entire solve.
+      if (deny) {
+        *deny = true;
+        ++denied_cuts;
+      } else {
+        forecast = request;
+      }
+    }
+    current_ = failed || bytes >= stop_ || forecast ? stop
                : bytes >= child_       ? no_children
                : bytes >= recurse_     ? no_recursion : normal;
     return current_;
@@ -74,6 +113,9 @@ class Budget {
 inline bool skipChild(bool nested) {
   Budget* b = active();
   return b && b->skip(nested);
+}
+inline bool wouldStop(Bytes request) {
+  return request && active() && active()->sample(true, request) == stop;
 }
 inline bool stopping(bool force = true) {
   Budget* b = active();

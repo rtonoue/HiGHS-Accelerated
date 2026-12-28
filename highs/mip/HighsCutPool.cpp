@@ -553,20 +553,23 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
       // for conflicts we allow an increased average propagation density
       if (newAvgPropNzs > std::max(alpha * avgModelNzs, minDensityLim)) {
         propagate = false;
-      } else {
-        ++numPropRows;
-        numPropNzs = newPropNzs;
       }
     } else {
       // for cuts we do not want to accept any dense cuts and don't use the
       // average but its actual length
       if (Rlen >= std::max(alpha * avgModelNzs, minDensityLim)) {
         propagate = false;
-      } else {
-        ++numPropRows;
-        numPropNzs = newPropNzs;
       }
     }
+  }
+
+  // addRow can decline a growth before touching the matrix. Use the
+  // duplicate-cut return convention and leave all bookkeeping untouched.
+  HighsInt rowindex = matrix_.addRow(Rindex, Rvalue, Rlen, propagate);
+  if (rowindex < 0) return -1;
+  if (propagate) {
+    ++numPropRows;
+    numPropNzs += Rlen;
   }
 
   // if we have more than twice the number of nonzeros of the model in use for
@@ -594,8 +597,6 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
     propRows.erase(it.base(), propRows.end());
   }
 
-  // if no such cut exists we append the new cut
-  HighsInt rowindex = matrix_.addRow(Rindex, Rvalue, Rlen, propagate);
   hashToCutMap.emplace(h, rowindex);
 
   if (rowindex == int(rhs_.size())) {
