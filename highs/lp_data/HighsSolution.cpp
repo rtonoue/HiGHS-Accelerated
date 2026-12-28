@@ -1062,8 +1062,11 @@ void lpKktCheck(HighsModelStatus& model_status, HighsInfo& info,
   info.objective_function_value = lp.objectiveValue(solution.col_value);
   HighsPrimalDualErrors primal_dual_errors;
   const bool get_residuals = !basis.valid;
-  getLpKktFailures(options, lp, solution, basis, info, primal_dual_errors,
-                   get_residuals);
+  // Keep the LP residuals and basis diagnostics. This caller never
+  // reads the additional GLPSOL report from getLpKktFailures.
+  getKktFailures(options, false, lp, lp.col_cost_, solution, info,
+                 get_residuals);
+  getPrimalDualBasisErrors(options, lp, solution, basis, primal_dual_errors);
   if (model_status == HighsModelStatus::kOptimal)
     reportKktFailures(lp, options, info, message);
   // get_residuals is false when there is a valid basis, since
