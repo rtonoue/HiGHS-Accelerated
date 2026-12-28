@@ -665,9 +665,9 @@ class FeasibilityJumpSolver {
     size_t dt = 0;
 
     if (problem.violatedConstraints.empty()) {
-      // Objective updates do not refresh the good-variable list.
-      // Force a full visit to each row after each such update.
-      ++objectiveGeneration;
+      // Called at a local minimum, with an empty good-variable list.
+      // A weight bump only makes that list stale if a move becomes good.
+      bool needsRefresh = !goodVarsSet.empty();
       objectiveWeight += weightUpdateIncrement;
       if (objectiveWeight > 1.0e20) rescaleAllWeights = true;
 
@@ -677,7 +677,10 @@ class FeasibilityJumpSolver {
           move.score += weightUpdateIncrement *
                         problem.vars[varIdx].objectiveCoeff *
                         (move.value - problem.incumbentAssignment[varIdx]);
+          needsRefresh |= !(move.score <= 0.);
         });
+      // Keep the usual row feasibility and step checks in either case.
+      if (needsRefresh) ++objectiveGeneration;
     } else {
       for (auto& cIdx : problem.violatedConstraints) {
         auto& constraint = problem.constraints[cIdx];
