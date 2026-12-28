@@ -1409,6 +1409,81 @@ bool HighsSparseMatrix::debugPartitionOk(const int8_t* in_partition) const {
   return ok;
 }
 
+#include <cmath>
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(HIGHSINT64) && \
+    !defined(__FAST_MATH__) && !defined(__FMA__)
+#include <immintrin.h>
+#define EARLYMIP_SCAN_AVX2
+#endif
+static HighsInt scanOld(HighsInt n, double* a, HighsInt* out) {
+  HighsInt count = 0;
+  for (HighsInt i = 0; i < n; ++i) {
+    if (std::fabs(a[i]) < kHighsTiny)
+      a[i] = 0;
+    else
+      out[count++] = i;
+  }
+  return count;
+}
+
+#ifdef EARLYMIP_SCAN_AVX2
+// Stable offsets for each possible set of eight retained entries.
+struct PriceOffsets {
+  signed char lane[256][8];
+  PriceOffsets() {
+    for (unsigned m = 0; m < 256; ++m) {
+      int j = 0;
+      for (int i = 0; i < 8; ++i)
+        if ((m >> i) & 1) lane[m][j++] = i;
+      while (j < 8) lane[m][j++] = -1;
+    }
+  }
+};
+__attribute__((target("avx2,popcnt")))
+static HighsInt scanAvx2(HighsInt n, double* a, HighsInt* out) {
+  static const PriceOffsets offsets;
+  const __m256d tiny = _mm256_set1_pd(kHighsTiny);
+  const __m256d sign = _mm256_set1_pd(-0.);
+  HighsInt count = 0, i = 0;
+  for (; i <= n - 8; i += 8) {
+    const __m256d x = _mm256_loadu_pd(a + i);
+    const __m256d y = _mm256_loadu_pd(a + i + 4);
+    // A failed ordered '<' keeps the original value, including NaNs.
+    const __m256d dx = _mm256_cmp_pd(_mm256_andnot_pd(sign,x),tiny,_CMP_LT_OQ);
+    const __m256d dy = _mm256_cmp_pd(_mm256_andnot_pd(sign,y),tiny,_CMP_LT_OQ);
+    _mm256_storeu_pd(a+i, _mm256_andnot_pd(dx,x));
+    _mm256_storeu_pd(a+i+4, _mm256_andnot_pd(dy,y));
+    const unsigned mask = 255 ^ (_mm256_movemask_pd(dx) |
+                                 (_mm256_movemask_pd(dy) << 4));
+    if (!mask) continue;
+    const __m128i row = _mm_loadl_epi64(
+        reinterpret_cast<const __m128i*>(offsets.lane[mask]));
+    const __m256i pos = _mm256_cvtepi8_epi32(row);
+    _mm256_maskstore_epi32(out + count,
+                           _mm256_cmpgt_epi32(pos, _mm256_set1_epi32(-1)),
+                           _mm256_add_epi32(_mm256_set1_epi32(i), pos));
+    count += __builtin_popcount(mask);
+  }
+  for (; i < n; ++i) {
+    if (std::fabs(a[i]) < kHighsTiny)
+      a[i] = 0;
+    else
+      out[count++] = i;
+  }
+  return count;
+}
+#endif
+
+static HighsInt scanFast(HighsInt n, double* a, HighsInt* out) {
+#ifdef EARLYMIP_SCAN_AVX2
+  if (n >= 8 && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("popcnt"))
+    return scanAvx2(n, a, out);
+#endif
+  return scanOld(n, a, out);
+}
+
+
 void HighsSparseMatrix::priceByColumn(const bool quad_precision,
                                       HVector& result, const HVector& column,
                                       const HighsInt debug_report) const {
@@ -1537,15 +1612,7 @@ void HighsSparseMatrix::priceByRowWithSwitch(
     } else {
       this->priceByRowDenseResult(result.array, column, next_index);
       // Determine indices of nonzeros in result
-      result.count = 0;
-      for (HighsInt iCol = 0; iCol < this->num_col_; iCol++) {
-        double value1 = result.array[iCol];
-        if (fabs(value1) < kHighsTiny) {
-          result.array[iCol] = 0;
-        } else {
-          result.index[result.count++] = iCol;
-        }
-      }
+      result.count = scanFast(num_col_, result.array.data(), result.index.data());
     }
   } else {
     if (quad_precision) {
