@@ -120,6 +120,57 @@ void HEkkDualRow::chooseMakepack(const HVector* row, const HighsInt offset) {
   packCount += rowCount;
 }
 
+#ifdef EARLYMIP_PACK_AVX2
+// Four candidates at a time. Keep both 32-bit words of each double
+// together. Only the accepted prefix of workData is used by CHUZC.
+__attribute__((target("avx2,popcnt")))
+static HighsInt filterPossibleAvx2(
+    HighsInt n, const HighsInt* ids, const double* values, const int8_t* move,
+    HighsInt move_out, double threshold, std::pair<HighsInt, double>* dst) {
+  static const unsigned char order[16][8] = {
+      {0, 1, 0, 1, 0, 1, 0, 1},
+      {0, 1, 0, 1, 0, 1, 0, 1},
+      {2, 3, 0, 1, 0, 1, 0, 1},
+      {0, 1, 2, 3, 0, 1, 0, 1},
+      {4, 5, 0, 1, 0, 1, 0, 1},
+      {0, 1, 4, 5, 0, 1, 0, 1},
+      {2, 3, 4, 5, 0, 1, 0, 1},
+      {0, 1, 2, 3, 4, 5, 0, 1},
+      {6, 7, 0, 1, 0, 1, 0, 1},
+      {0, 1, 6, 7, 0, 1, 0, 1},
+      {2, 3, 6, 7, 0, 1, 0, 1},
+      {0, 1, 2, 3, 6, 7, 0, 1},
+      {4, 5, 6, 7, 0, 1, 0, 1},
+      {0, 1, 4, 5, 6, 7, 0, 1},
+      {2, 3, 4, 5, 6, 7, 0, 1},
+      {0, 1, 2, 3, 4, 5, 6, 7}};
+  const __m256d direction = _mm256_set1_pd(move_out);
+  const __m256d limit = _mm256_set1_pd(threshold);
+  HighsInt count = 0;
+  for (HighsInt i = 0; i < n; i += 4) {
+    const __m128i side = _mm_setr_epi32(move[ids[i]], move[ids[i+1]],
+                                        move[ids[i+2]], move[ids[i+3]]);
+    const __m256d signed_value = _mm256_mul_pd(_mm256_loadu_pd(values+i), direction);
+    const __m256d alpha = _mm256_mul_pd(signed_value, _mm256_cvtepi32_pd(side));
+    const int mask = _mm256_movemask_pd(_mm256_cmp_pd(alpha, limit, _CMP_GT_OQ));
+    const __m128i lanes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(order[mask]));
+    const __m256i perm = _mm256_cvtepu8_epi32(lanes);
+    const __m128i id = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ids+i));
+    const __m256i col = _mm256_permutevar8x32_epi32(_mm256_cvtepi32_epi64(id), perm);
+    const __m256i val = _mm256_permutevar8x32_epi32(_mm256_castpd_si256(alpha), perm);
+    // count <= i and i+4 <= n, so all four slots are in bounds.
+    alignas(32) long long columns[4];
+    alignas(32) double a[4];
+    _mm256_store_si256(reinterpret_cast<__m256i*>(columns), col);
+    _mm256_store_pd(a, _mm256_castsi256_pd(val));
+    for (int k = 0; k < 4; ++k)
+      dst[count+k] = std::make_pair(HighsInt(columns[k]), a[k]);
+    count += __builtin_popcount(unsigned(mask));
+  }
+  return count;
+}
+#endif
+
 void HEkkDualRow::choosePossible() {
   /**
    * Determine the possible variables - candidates for CHUZC
@@ -133,7 +184,16 @@ void HEkkDualRow::choosePossible() {
   // Stable compaction. The next slot is at most i, and workData has
   // room for all packed entries. Only the accepted prefix is consumed.
   HighsInt accepted = 0;
-  for (HighsInt i = 0; i < packCount; i++) {
+  HighsInt first = 0;
+#ifdef EARLYMIP_PACK_AVX2
+  if (packCount >= 32 && __builtin_cpu_supports("avx2") &&
+      __builtin_cpu_supports("popcnt")) {
+    first = packCount - packCount % 4;
+    accepted = filterPossibleAvx2(first, packIndex.data(), packValue.data(),
+                                  &workMove[0], move_out, Ta, workData.data());
+  }
+#endif
+  for (HighsInt i = first; i < packCount; i++) {
     const HighsInt iCol = packIndex[i];
     const double alpha = packValue[i] * move_out * workMove[iCol];
     workData[accepted] = make_pair(iCol, alpha);
