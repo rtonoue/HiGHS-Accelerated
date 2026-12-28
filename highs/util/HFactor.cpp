@@ -2255,12 +2255,28 @@ void HFactor::ftranPair(HVector& rhs, double density_a, HVector& rhs2,
         if (appended) rhs2_synthetic_tick += end - start;
       }
       if (a && b) {
+#if defined(__x86_64__) && defined(__SSE2__) && defined(__GNUC__) && \
+    !defined(_MSC_VER) && !defined(EARLYMIP_DISABLE_SIMD) && \
+    !defined(HIGHSINT64) && !defined(__FAST_MATH__) && !defined(__FMA__)
+        // Keep the scatter in column order, even for repeated row indices.
+        // The two independent right hand sides occupy separate lanes.
+        const __m128d scale = _mm_set_pd(y, x);
+        for (HighsInt k = start; k < end; ++k) {
+          const HighsInt j = u_index[k];
+          const __m128d z = _mm_set_pd(rhs2_array[j], rhs_array[j]);
+          const __m128d delta = _mm_mul_pd(scale, _mm_set1_pd(u_value[k]));
+          const __m128d updated = _mm_sub_pd(z, delta);
+          _mm_store_sd(rhs_array + j, updated);
+          _mm_storeh_pd(rhs2_array + j, updated);
+        }
+#else
         for (HighsInt k = start; k < end; ++k) {
           const HighsInt j = u_index[k];
           const double v = u_value[k];
           rhs_array[j] -= x * v;
           rhs2_array[j] -= y * v;
         }
+#endif
       } else {
         double* out = a ? rhs_array : rhs2_array;
         const double multiplier = a ? x : y;
