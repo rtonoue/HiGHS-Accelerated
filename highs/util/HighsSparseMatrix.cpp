@@ -1490,6 +1490,30 @@ void HighsSparseMatrix::priceByColumn(const bool quad_precision,
   assert(this->isColwise());
   if (debug_report >= kDebugReportAll)
     printf("\nHighsSparseMatrix::priceByColumn:\n");
+  if (!quad_precision && &column != &result) {
+    // Keep the column bounds, arrays and output count local across columns.
+    const HighsInt n = this->num_col_;
+    const HighsInt* starts = this->start_.data();
+    const HighsInt* rows = this->index_.data();
+    const double* coeff = this->value_.data();
+    const double* x = column.array.data();
+    double* values = result.array.data();
+    HighsInt* indices = result.index.data();
+    HighsInt count = 0;
+    HighsInt col = 0;
+    for (; col < n; ++col) {
+      double value = 0.0;
+      HighsInt i = starts[col];
+      const HighsInt end = starts[col + 1];
+      for (; i < end; ++i) value += x[rows[i]] * coeff[i];
+      if (fabs(value) > kHighsTiny) {
+        values[col] = value;
+        indices[count++] = col;
+      }
+    }
+    result.count = count;
+    return;
+  }
   result.count = 0;
   for (HighsInt iCol = 0; iCol < this->num_col_; iCol++) {
     double value = 0;
