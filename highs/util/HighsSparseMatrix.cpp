@@ -1761,14 +1761,20 @@ void HighsSparseMatrix::collectAj(HVector& column, const HighsInt use_col,
                                   const double multiplier) const {
   assert(this->isColwise());
   if (use_col < this->num_col_) {
-    for (HighsInt iEl = this->start_[use_col]; iEl < this->start_[use_col + 1];
-         iEl++) {
-      HighsInt iRow = this->index_[iEl];
-      double value0 = column.array[iRow];
-      double value1 = value0 + multiplier * this->value_[iEl];
-      if (value0 == 0) column.index[column.count++] = iRow;
-      column.array[iRow] = (fabs(value1) < kHighsTiny) ? kHighsZero : value1;
+    const HighsInt end = this->start_[use_col + 1];
+    const HighsInt* rows = this->index_.data();
+    const double* coeff = this->value_.data();
+    HighsInt* indices = column.index.data();
+    double* values = column.array.data();
+    HighsInt count = column.count;
+    for (HighsInt i = this->start_[use_col]; i < end; ++i) {
+      const HighsInt row = rows[i];
+      const double before = values[row];
+      const double value = before + multiplier * coeff[i];
+      if (before == 0) indices[count++] = row;
+      values[row] = (fabs(value) < kHighsTiny) ? kHighsZero : value;
     }
+    column.count = count;
   } else {
     HighsInt iRow = use_col - this->num_col_;
     double value0 = column.array[iRow];
