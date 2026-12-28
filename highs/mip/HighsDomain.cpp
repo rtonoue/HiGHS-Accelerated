@@ -167,6 +167,34 @@ static inline double rowRound115(const HighsCDouble& x) {
   return Down ? double(floor(x)) : double(ceil(x));
 }
 
+#include <type_traits>
+
+// Only the row kernels may discard an unused return value. Keep the public
+// adjustedUb/Lb behaviour, including the value for a rejected bound.
+template <bool Upper>
+static inline bool rowScreen117(const HighsCDouble& value, double current,
+                                double tol) {
+#if !defined(__FAST_MATH__) && !defined(_M_FP_FAST)
+  static_assert(std::is_standard_layout<HighsCDouble>::value &&
+                    std::is_trivially_copyable<HighsCDouble>::value &&
+                    sizeof(HighsCDouble) == 2 * sizeof(double),
+                "Expected HighsCDouble hi,lo components");
+  if (std::numeric_limits<double>::is_iec559 &&
+      std::numeric_limits<double>::digits == 53 &&
+      std::numeric_limits<double>::round_style == std::round_to_nearest) {
+    double part[2];
+    std::memcpy(part, &value, sizeof(part));
+    // The low component and tolerance can each shift hi by at most
+    // 1/8 before rounding to an integer (at most one more unit).
+    // Below 2^29 the remaining 1/4 margin dominates roundoff.
+    const double gap = Upper ? part[0] - current : current - part[0];
+    return gap > 1.5 && std::fabs(part[0]) < 536870912.0 &&
+           std::fabs(part[1]) <= 0.125 && std::fabs(tol) <= 0.125;
+  }
+#endif
+  return false;
+}
+
 static double activityContributionMin(double coef, const double& lb,
                                       const double& ub) {
   if (coef < 0) {
@@ -1643,18 +1671,26 @@ HighsInt HighsDomain::propagateRowUpper(const HighsInt* Rindex,
       continue;
 
     if (Rvalue[i] > 0) {
-      bool accept;
+      if (!(mipsolver->isColIntegral(Rindex[i]) &&
+            rowScreen117<true>(boundVal, col_upper_[Rindex[i]],
+                               mipsolver->mipdata_->feastol))) {
+        bool accept;
 
-      double bound = adjustedUb(Rindex[i], boundVal, accept);
-      if (accept)
-        boundchgs[numchgs++] = {bound, Rindex[i], HighsBoundType::kUpper};
+        double bound = adjustedUb(Rindex[i], boundVal, accept);
+        if (accept)
+          boundchgs[numchgs++] = {bound, Rindex[i], HighsBoundType::kUpper};
+      }
 
     } else {
-      bool accept;
+      if (!(mipsolver->isColIntegral(Rindex[i]) &&
+            rowScreen117<false>(boundVal, col_lower_[Rindex[i]],
+                               mipsolver->mipdata_->feastol))) {
+        bool accept;
 
-      double bound = adjustedLb(Rindex[i], boundVal, accept);
-      if (accept)
-        boundchgs[numchgs++] = {bound, Rindex[i], HighsBoundType::kLower};
+        double bound = adjustedLb(Rindex[i], boundVal, accept);
+        if (accept)
+          boundchgs[numchgs++] = {bound, Rindex[i], HighsBoundType::kLower};
+      }
     }
 
     // The row side, activity and tolerances are constant in this call.
@@ -1739,17 +1775,25 @@ HighsInt HighsDomain::propagateRowLower(const HighsInt* Rindex,
       continue;
 
     if (Rvalue[i] < 0) {
-      bool accept;
+      if (!(mipsolver->isColIntegral(Rindex[i]) &&
+            rowScreen117<true>(boundVal, col_upper_[Rindex[i]],
+                               mipsolver->mipdata_->feastol))) {
+        bool accept;
 
-      double bound = adjustedUb(Rindex[i], boundVal, accept);
-      if (accept)
-        boundchgs[numchgs++] = {bound, Rindex[i], HighsBoundType::kUpper};
+        double bound = adjustedUb(Rindex[i], boundVal, accept);
+        if (accept)
+          boundchgs[numchgs++] = {bound, Rindex[i], HighsBoundType::kUpper};
+      }
     } else {
-      bool accept;
+      if (!(mipsolver->isColIntegral(Rindex[i]) &&
+            rowScreen117<false>(boundVal, col_lower_[Rindex[i]],
+                               mipsolver->mipdata_->feastol))) {
+        bool accept;
 
-      double bound = adjustedLb(Rindex[i], boundVal, accept);
-      if (accept)
-        boundchgs[numchgs++] = {bound, Rindex[i], HighsBoundType::kLower};
+        double bound = adjustedLb(Rindex[i], boundVal, accept);
+        if (accept)
+          boundchgs[numchgs++] = {bound, Rindex[i], HighsBoundType::kLower};
+      }
     }
 
     // The row side, activity and tolerances are constant in this call.
