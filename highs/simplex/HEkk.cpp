@@ -2882,6 +2882,20 @@ void HEkk::choosePriceTechnique(const HighsInt price_strategy,
       price_strategy == kSimplexPriceStrategyRowSwitchColSwitch;
 }
 
+
+static void maskBN(HVector& result, const int8_t* flag, const HighsInt* basic,
+                   HighsInt m, HighsInt n) {
+  // At most one structural basic per row. Budget one cache line per visit.
+  if (basic && m <= n / 8) {
+    for (HighsInt k = 0; k < m; ++k) {
+      const HighsInt j = basic[k];
+      if (j >= 0 && j < n) result.array[j] *= flag[j];
+    }
+    return;
+  }
+  for (HighsInt i = 0; i < n; ++i) result.array[i] *= flag[i];
+}
+
 void HEkk::tableauRowPrice(const bool quad_precision, const HVector& row_ep,
                            HVector& row_ap, const HighsInt debug_report) {
   analysis_.simplexTimerStart(PriceClock);
@@ -2928,8 +2942,15 @@ void HEkk::tableauRowPrice(const bool quad_precision, const HVector& row_ep,
     // variables, so zero these by exploiting the fact that, for basic
     // variables, nonbasicFlag[*]=0
     const int8_t* nonbasicFlag = basis_.nonbasicFlag_.data();
-    for (HighsInt iCol = 0; iCol < solver_num_col; iCol++)
-      row_ap.array[iCol] *= nonbasicFlag[iCol];
+    if (!quad_precision && debug_report < kDebugReportAll && &row_ap != &row_ep) {
+      const HighsInt* basic =
+          status_.has_basis && basis_.basicIndex_.size() == static_cast<size_t>(solver_num_row)
+              ? basis_.basicIndex_.data() : nullptr;
+      maskBN(row_ap, nonbasicFlag, basic, solver_num_row, solver_num_col);
+    } else {
+      for (HighsInt iCol = 0; iCol < solver_num_col; iCol++)
+        row_ap.array[iCol] *= nonbasicFlag[iCol];
+    }
   }
   // Update the record of average row_ap density
   const double local_row_ap_density = (double)row_ap.count / solver_num_col;
