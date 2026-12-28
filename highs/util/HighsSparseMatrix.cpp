@@ -1798,6 +1798,35 @@ void HighsSparseMatrix::priceByRowDenseResult(
   // Assumes that result is zeroed beforehand - in case continuing
   // priceByRow after switch from sparse
   assert(this->isRowwise());
+  if (debug_report < kDebugReportAll && &result != &column.array &&
+      &result != &this->value_ && from_index < column.count) {
+    const HighsInt* starts = this->start_.data();
+    const HighsInt* ends = this->format_ == MatrixFormat::kRowwisePartitioned
+                               ? this->p_end_.data() : starts + 1;
+    const HighsInt* cols = this->index_.data();
+    const double* coeff = this->value_.data();
+    double* out = result.data();
+    for (HighsInt ix = from_index; ix < column.count; ++ix) {
+      const HighsInt row = column.index[ix];
+      const double multiplier = column.array[row];
+      HighsInt i = starts[row];
+      const HighsInt end = ends[row];
+      auto add = [&](HighsInt j) {
+        const HighsInt col = cols[j];
+        const double v = out[col] + multiplier * coeff[j];
+        out[col] = fabs(v) < kHighsTiny ? kHighsZero : v;
+      };
+      // Keep the original accumulation order even with repeated columns.
+      for (; end - i >= 4; i += 4) {
+        add(i);
+        add(i + 1);
+        add(i + 2);
+        add(i + 3);
+      }
+      for (; i < end; ++i) add(i);
+    }
+    return;
+  }
   for (HighsInt ix = from_index; ix < column.count; ix++) {
     HighsInt iRow = column.index[ix];
     double multiplier = column.array[iRow];
