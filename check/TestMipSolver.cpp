@@ -1,9 +1,12 @@
+#include <cfenv>
+
 #include "HCheckConfig.h"
 #include "Highs.h"
 #include "SpecialLps.h"
 #include "catch.hpp"
 #include "mip/HighsCliqueTable.h"
 #include "mip/HighsConflictPool.h"
+#include "mip/HighsCutPool.h"
 #include "mip/HighsImplications.h"
 #include "mip/HighsMipSolver.h"
 #include "mip/HighsMipSolverData.h"
@@ -1668,6 +1671,221 @@ TEST_CASE("issue-3118a", "[highs_test_mip_solver]") {
   }
 
   highs.resetThreadScheduler(true);
+}
+
+TEST_CASE("MIP-cut-pool-zero-active-terms",
+          "[highs_test_mip_solver][cut_pool_score]") {
+  // For binary variables, rounding down each row's RHS gives a valid cut.
+  HighsLp lp;
+  lp.num_col_ = 7;
+  lp.num_row_ = 3;
+  lp.col_lower_.assign(7, 0.0);
+  lp.col_upper_.assign(7, 1.0);
+  lp.col_cost_.assign(7, -1.0);
+  lp.integrality_.assign(7, HighsVarType::kInteger);
+  lp.row_lower_.assign(3, -kHighsInf);
+  lp.row_upper_ = {1.5e-6, 1.8, 1.2};
+  lp.a_matrix_.num_col_ = 7;
+  lp.a_matrix_.num_row_ = 3;
+  lp.a_matrix_.start_ = {0, 1, 2, 3, 4, 5, 6, 7};
+  lp.a_matrix_.index_ = {0, 0, 0, 1, 1, 2, 2};
+  lp.a_matrix_.value_.assign(7, 1.0);
+
+  for (bool thread_safe : {false, true}) {
+    CAPTURE(thread_safe);
+    HighsOptions options;
+    HighsCallback callback(nullptr);
+    HighsSolution initial;
+    HighsMipSolver mip(callback, options, lp, initial);
+    mip.mipdata_.reset(new HighsMipSolverData(mip));
+    HighsMipSolverData& data = *mip.mipdata_;
+    data.feastol = 1e-6;
+    data.epsilon = 1e-9;
+    HighsCutPool& pool = data.getCutPool();
+    HighsCutSet selected;
+
+    // The sum violates the cut by 1.5e-6, but each term is within
+    // feasibility tolerance of its lower bound.
+    HighsInt first[] = {0, 1, 2};
+    double values[] = {1, 1, 1};
+    REQUIRE(pool.addCut(mip, first, values, 3, 0, true, false, false) >= 0);
+    std::vector<double> x = {5e-7, 5e-7, 5e-7, 0.9, 0.9, 0.6, 0.6};
+#if defined(FE_DIVBYZERO) && defined(FE_INVALID)
+    std::feclearexcept(FE_DIVBYZERO | FE_INVALID);
+#endif
+    pool.separate(x, data.getDomain(), selected, data.feastol, data.cutpools,
+                  thread_safe);
+#if defined(FE_DIVBYZERO) && defined(FE_INVALID)
+    CHECK(std::fetestexcept(FE_DIVBYZERO | FE_INVALID) == 0);
+#endif
+    REQUIRE(selected.numCuts() == 1);
+
+    // A NaN in the score history would admit both disjoint cuts despite
+    // the first having four times the violation of the second.
+    selected.clear();
+    x[0] = x[1] = x[2] = 0;
+    HighsInt strong[] = {3, 4};
+    HighsInt weak[] = {5, 6};
+    const HighsInt id =
+        pool.addCut(mip, strong, values, 2, 1, true, false, false);
+    REQUIRE(id >= 0);
+    REQUIRE(pool.addCut(mip, weak, values, 2, 1, true, false, false) >= 0);
+    pool.separate(x, data.getDomain(), selected, data.feastol, data.cutpools,
+                  thread_safe);
+    REQUIRE(selected.numCuts() == 1);
+    REQUIRE(selected.cutindices.front() == id);
+  }
+}
+
+TEST_CASE("MIP-line-rounding-down", "[highs_test_mip_solver][line_round_down]") {
+  // Binary x, y, z with 0 <= 2x + 3y <= 4, 0 <= 2x + 3z <= 4, y + z >= 1.
+  // Both endpoints are LP feasible. Fixing x = 1 forces y = z = 0, so
+  // propagation cannot repair the first rounded point into a feasible one.
+  HighsLp lp;
+  lp.num_col_ = lp.num_row_ = 3;
+  lp.col_cost_.assign(3, 0.0);
+  lp.col_lower_.assign(3, 0.0);
+  lp.col_upper_.assign(3, 1.0);
+  lp.integrality_.assign(3, HighsVarType::kInteger);
+  lp.row_lower_ = {0, 0, 1};
+  lp.row_upper_ = {4, 4, kHighsInf};
+  lp.a_matrix_.num_col_ = lp.a_matrix_.num_row_ = 3;
+  lp.a_matrix_.start_ = {0, 2, 4, 6};
+  lp.a_matrix_.index_ = {0, 1, 0, 2, 1, 2};
+  lp.a_matrix_.value_ = {2, 2, 3, 1, 3, 1};
+
+  HighsOptions options;
+  HighsCallback callback(nullptr);
+  HighsSolution initial;
+  HighsMipSolver mip(callback, options, lp, initial);
+  mip.mipdata_.reset(new HighsMipSolverData(mip));
+  HighsMipSolverData& data = *mip.mipdata_;
+  data.feastol = 1e-6;
+  data.epsilon = 1e-9;
+  data.setupDomainPropagation();
+  // Conflict analysis of the first candidate reads per-column node counts.
+  data.nodequeue.setNumCol(lp.num_col_);
+  data.uplocks = {2, 1, 1};
+  data.downlocks = {2, 2, 2};
+  data.integer_cols = {0, 1, 2};
+  data.numintegercols = 3;
+  data.heuristics.setupIntCols();
+  // The objective is identically zero. Accept a feasible point without
+  // invoking postsolve or updating a cutoff in this isolated MIP fixture.
+  data.upper_bound = 0.0;
+  data.workers.emplace_back(mip, &data.getLp(), &data.getDomain(),
+                            &data.getCutPool(), &data.getConflictPool(),
+                            &data.getPseudoCost());
+
+  // Only x changes rounding, crossing 0.5 about 7.4% along the segment.
+  const std::vector<double> target = {0, 1, 1};
+  REQUIRE(data.heuristics.linesearchRounding(
+      data.workers.front(), {0.54, 0.7, 0.7}, target,
+      kSolutionSourceCentralRounding));
+  REQUIRE(data.incumbent == target);
+}
+
+TEST_CASE("MIP-ZI-round-distance", "[highs_test_mip_solver][zi_distance]") {
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 0;
+  lp.col_cost_ = {0, 1};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {1, 1};
+  lp.integrality_.assign(2, HighsVarType::kInteger);
+  lp.a_matrix_.num_col_ = 2;
+  lp.a_matrix_.num_row_ = 0;
+  lp.a_matrix_.start_ = {0, 0, 0};
+
+  HighsOptions options;
+  HighsCallback callback(nullptr);
+  HighsSolution initial;
+  HighsMipSolver mip(callback, options, lp, initial);
+  mip.mipdata_.reset(new HighsMipSolverData(mip));
+  HighsMipSolverData& data = *mip.mipdata_;
+  data.feastol = 1e-6;
+  data.epsilon = 1e-9;
+  data.setupDomainPropagation();
+  data.nodequeue.setNumCol(lp.num_col_);
+  data.uplocks = data.downlocks = {0, 0};
+  data.integer_cols = {0, 1};
+  data.numintegercols = 2;
+  data.heuristics.setupIntCols();
+  data.upper_bound = 0.0;
+  data.workers.emplace_back(mip, &data.getLp(), &data.getDomain(),
+                            &data.getCutPool(), &data.getConflictPool(),
+                            &data.getPseudoCost());
+  auto& worker = data.workers.front();
+
+  // Two columns already integral within tolerance do not require a move.
+  const double near_one = 1.0 - 0.75 * data.feastol;
+  data.heuristics.ziRound(worker, {near_one, 0.75 * data.feastol});
+  REQUIRE(data.incumbent.empty());
+
+  // The first column must not cancel the second column's violation.
+  data.heuristics.ziRound(worker, {near_one, 1.5 * data.feastol});
+  REQUIRE(data.incumbent.size() == 2);
+  CHECK(data.incumbent[0] == near_one);
+  CHECK(data.incumbent[1] == 0.0);
+}
+
+TEST_CASE("MIP-shifting-cost-sense", "[highs_test_mip_solver][shift_cost]") {
+  // Rounding z from 0.5 violates the lower or upper side of the row.
+  // Equivalent max and min formulations must repair the same column.
+  for (bool down : {false, true}) {
+    for (bool maximize : {false, true}) {
+      CAPTURE(down, maximize);
+      HighsLp work;
+      work.num_col_ = 3;
+      work.num_row_ = 1;
+      work.col_cost_ = {-5, -1, down ? -1.0 : 0.0};
+      work.col_lower_ = {0, 0, 0};
+      work.col_upper_ = {2, 2, 1};
+      work.integrality_ = {HighsVarType::kContinuous, HighsVarType::kContinuous,
+                           HighsVarType::kInteger};
+      work.row_lower_ = {1};
+      work.row_upper_ = {down ? 3.0 : 2.0};
+      work.a_matrix_.num_col_ = 3;
+      work.a_matrix_.num_row_ = 1;
+      work.a_matrix_.start_ = {0, 1, 2, 3};
+      work.a_matrix_.index_ = {0, 0, 0};
+      work.a_matrix_.value_ = {1, 1, 2};
+      HighsLp original = work;
+      if (maximize) {
+        original.sense_ = ObjSense::kMaximize;
+        for (double& cost : original.col_cost_) cost = -cost;
+      }
+
+      HighsOptions options;
+      HighsCallback callback(nullptr);
+      HighsSolution initial;
+      HighsProfiling profiling;
+      HighsMipSolver mip(callback, options, original, initial);
+      mip.setModel(work);
+      mip.setProfiling(&profiling);
+      mip.mipdata_.reset(new HighsMipSolverData(mip));
+      HighsMipSolverData& data = *mip.mipdata_;
+      data.feastol = 1e-6;
+      data.epsilon = 1e-9;
+      data.setupDomainPropagation();
+      data.nodequeue.setNumCol(work.num_col_);
+      data.uplocks = data.downlocks = {1, 1, 1};
+      data.integer_cols = {2};
+      data.numintegercols = 1;
+      data.heuristics.setupIntCols();
+      // Capture a feasible candidate without invoking postsolve.
+      data.upper_bound = down ? -6.0 : -5.0;
+      data.getLp().loadModel();
+      data.getLp().getFractionalIntegers().emplace_back(2, 0.5);
+      data.workers.emplace_back(mip, &data.getLp(), &data.getDomain(),
+                                &data.getCutPool(), &data.getConflictPool(),
+                                &data.getPseudoCost());
+      const double start = down ? 1.0 : 0.0;
+      data.heuristics.shifting(data.workers.front(), {start, start, 0.5});
+      const std::vector<double> expected = {1, 0, down ? 1.0 : 0.0};
+      CHECK(data.incumbent == expected);
+    }
+  }
 }
 
 TEST_CASE("MIP-equality-clique-fixing", "[highs_test_mip_solver]") {

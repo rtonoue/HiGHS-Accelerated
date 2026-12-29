@@ -133,6 +133,10 @@ class HighsIntegers {
         [](double a, double b) { return std::abs(a) < std::abs(b); });
     const double minval = *minmax.first;
     const double maxval = *minmax.second;
+    constexpr int64_t maxExact = int64_t{1} << 53;
+    if (!std::isfinite(minval) || !(std::abs(maxval) <= maxExact) ||
+        maxval == 0.0)
+      return 0.0;
 
     int expshift = 0;
 
@@ -149,58 +153,63 @@ class HighsIntegers {
     expMaxVal = std::min(expMaxVal, 32);
     if (expMaxVal + expshift > 32) expshift = 32 - expMaxVal;
 
-    uint64_t denom = uint64_t{75} << expshift;
+    // Keep denominators and rounded numerators exactly representable on
+    // conversion to double. Decline the inference if that cannot be done.
+    if (expshift > 53 - 7) return 0.0;  // 75 needs seven bits
+    int64_t denom = int64_t{75} << expshift;
     int64_t startdenom = denom;
-    // now check if the values are integral and if not compute a common
-    // denominator for their remaining fraction
-    HighsCDouble val = startdenom * HighsCDouble(vals[0]);
-    HighsCDouble downval = floor(val + deltaup);
-    HighsCDouble fraction = val - downval;
-
-    if (fraction > deltadown) {
-      // use a continued fraction algorithm to compute small missing
-      // denominators for the remaining fraction
-      denom *= denominator(double(fraction), deltaup, 1000);
-      val = denom * HighsCDouble(vals[0]);
-      downval = floor(val + deltaup);
-      fraction = val - downval;
-
-      // if this is not sufficient for reaching integrality, we stop here
-      if (fraction > deltadown) return 0.0;
-    }
-
-    uint64_t currgcd = (uint64_t)std::abs(double(downval));
-
-    for (HighsInt i = 1; i != numVals; ++i) {
-      val = denom * HighsCDouble(vals[i]);
-      downval = floor(val + deltaup);
-      fraction = val - downval;
-
-      if (fraction > deltadown) {
+    int64_t currgcd = 0;
+    bool recheck = false;
+    for (HighsInt i = 0; i < numVals; ++i) {
+      HighsCDouble val = denom * HighsCDouble(vals[i]);
+      HighsCDouble downval = floor(val + deltaup);
+      if (val - downval > deltadown) {
+        // Extending the common denominator multiplies every previous
+        // numerator and its rounding error by the same factor.
         val = startdenom * HighsCDouble(vals[i]);
-        fraction = val - floor(val);
-        denom *= denominator(double(fraction), deltaup, 1000);
+        const int64_t factor =
+            denominator(double(val - floor(val)), deltaup, 1000);
+        if (factor <= 1 || denom > maxExact / factor) return 0.0;
+        denom *= factor;
+        // currgcd <= 2^53 and factor <= 1000, so this fits in int64_t.
+        currgcd *= factor;
+        recheck = true;
         val = denom * HighsCDouble(vals[i]);
-        downval = floor(val + deltaup);
-        fraction = val - downval;
-
-        if (fraction > deltadown) return 0.0;
+        // The intermediate denominator may still have large common
+        // factors. Use the nearest numerator for the GCD and test the
+        // residual at the final (possibly much smaller) scale below.
+        downval = round(val);
       }
 
-      if (currgcd != 1) {
-        currgcd = gcd(currgcd, (int64_t) double(downval));
-
-        // if the denominator is large, divide by the current gcd to prevent
-        // unnecessary overflows
-        if (denom > std::numeric_limits<unsigned int>::max()) {
-          denom /= currgcd;
-          if (startdenom != 1) startdenom /= gcd(currgcd, startdenom);
-          currgcd = 1;
-        }
+      const double numerator = double(downval);
+      if (!(std::abs(numerator) < maxExact)) return 0.0;
+      if (currgcd == 1) continue;
+      currgcd = gcd(currgcd, static_cast<int64_t>(numerator));
+      if (currgcd > maxExact) return 0.0;
+      if (denom > std::numeric_limits<unsigned int>::max() && currgcd > 1) {
+        // Only cancel factors shared with the denominator. The scale
+        // denom / currgcd can be fractional, even for integral variables.
+        const int64_t common = gcd(denom, currgcd);
+        denom /= common;
+        currgcd /= common;
+        startdenom /= gcd(common, startdenom);
       }
     }
 
-    return static_cast<double>(denom) / static_cast<double>(currgcd);
+    if (currgcd == 0) return 0.0;
+    const double scale = double(denom) / double(currgcd);
+    // Exact integer division alone can only shrink prior residuals. After
+    // denominator growth or an inexact division, check the returned scale
+    // against the original coefficients, respecting asymmetric tolerances.
+    if (recheck || denom % currgcd != 0) {
+      for (HighsInt i = 0; i < numVals; ++i) {
+        const HighsCDouble v = scale * HighsCDouble(vals[i]);
+        if (!(std::abs(double(v)) <= maxExact)) return 0.0;
+        const HighsCDouble residual = v - std::round(double(v));
+        if (residual < -deltaup || residual > deltadown) return 0.0;
+      }
+    }
+    return scale;
   }
 
   static double integralScale(const std::vector<double>& vals, double deltadown,

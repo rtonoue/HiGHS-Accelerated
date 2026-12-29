@@ -4148,6 +4148,71 @@ HPresolve::Result HPresolve::presolve(HighsPostsolveStack& postsolve_stack) {
   // Result::kPrimalInfeasible
   HPRESOLVE_CHECKED_CALL(checkOriginalModelBounds());
 
+  // The feasibility tolerance can disappear on a displaced integer
+  // interval. Translate x = z + lower before building any MIP rows.
+  // Only change coordinates when every stored constant remains exact.
+  if (mipsolver && !mipsolver->submip && !mipsolver->mipdata_->numRestarts &&
+      model->a_matrix_.isColwise() &&
+      !(mipsolver->callback_->user_callback &&
+        mipsolver->callback_->callbackActive(kCallbackMipGetCutPool))) {
+    const auto& a = model->a_matrix_;
+    const double infBound = std::min(
+        options->infinite_bound,
+        mipsolver->mipdata_->getLp().getLpSolver().getOptions().infinite_bound);
+    const double consecutive = std::ldexp(1., std::numeric_limits<double>::digits);
+    for (HighsInt j = 0; j < model->num_col_; ++j) {
+      if (postsolve_stack.numReductions() >= reductionLimit) break;
+      if (model->integrality_[j] != HighsVarType::kInteger) continue;
+      const double l = model->col_lower_[j], u = model->col_upper_[j];
+      if (!(l < u && (l > 0 || u < 0))) continue;
+      if (l + primal_feastol != l && u - primal_feastol != u) continue;
+      if (l < -consecutive || u > consecutive) continue;
+      // A wide range can still lose the tolerance in shifted coordinates.
+      const double width = u - l;
+      if (width >= infBound || width - primal_feastol == width ||
+          width + primal_feastol == width)
+        continue;
+
+      // l is integral. Verify the product and the addition separately.
+      // TwoSum recovers the rounding error even under cancellation.
+      auto exactUpdate = [l](double old, double coef) {
+        const double p = coef * l;
+        if (!std::isfinite(p) || std::fma(coef, l, -p) != 0) return false;
+        const double s = old + p;
+        if (!std::isfinite(s)) return false;
+        const double v = s - old;
+        return (old - (s - v)) + (p - v) == 0;
+      };
+      if (!exactUpdate(model->offset_, model->col_cost_[j])) continue;
+      bool exact = true;
+      for (HighsInt k = a.start_[j]; k < a.start_[j + 1]; ++k) {
+        const HighsInt i = a.index_[k];
+        const double lo = model->row_lower_[i], hi = model->row_upper_[i];
+        const double delta = a.value_[k] * l;
+        if ((lo != -kHighsInf && (!exactUpdate(lo, -a.value_[k]) ||
+                                 std::abs(lo - delta) >= infBound)) ||
+            (hi != kHighsInf && (!exactUpdate(hi, -a.value_[k]) ||
+                                std::abs(hi - delta) >= infBound))) {
+          exact = false;
+          break;
+        }
+      }
+      if (!exact) continue;
+      mipsolver->mipdata_->implications.columnTransformed(j, 1.0, l);
+      postsolve_stack.linearTransform(j, 1.0, l);
+      model->col_lower_[j] = 0;
+      model->col_upper_[j] = u - l;
+      model->offset_ += model->col_cost_[j] * l;
+      for (HighsInt k = a.start_[j]; k < a.start_[j + 1]; ++k) {
+        const HighsInt i = a.index_[k];
+        if (model->row_lower_[i] != -kHighsInf)
+          model->row_lower_[i] -= a.value_[k] * l;
+        if (model->row_upper_[i] != kHighsInf)
+          model->row_upper_[i] -= a.value_[k] * l;
+      }
+    }
+  }
+
   if (options->presolve != kHighsOffString && mipsolver == nullptr &&
       !options->presolve_rule_test &&
       this->allow_rule_[kPresolveRuleInitialSweep]) {

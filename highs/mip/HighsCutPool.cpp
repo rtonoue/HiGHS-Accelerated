@@ -9,6 +9,7 @@
 #include "mip/HighsCutPool.h"
 
 #include <cassert>
+#include <cmath>
 #include <numeric>
 
 #include "../extern/pdqsort/pdqsort.h"
@@ -290,6 +291,40 @@ void HighsCutPool::performAging() {
   assert((HighsInt)propRows.size() == numPropRows);
 }
 
+// Both pool selection and the tableau stopping rule use the same efficacy.
+// A zero return value means the row cannot be scored.
+static double cutScore(const std::vector<double>& sol, const HighsDomain& domain,
+                       double feastol, double viol, const HighsInt* index,
+                       const double* value, HighsInt start, HighsInt end,
+                       double fullRowInvNorm) {
+  // Ignore terms at minimum activity so that strengthening a clique with
+  // extra zero-valued variables does not lower its score.
+  HighsCDouble rownorm = 0.0;
+  HighsInt numActiveNzs = 0;
+  for (HighsInt j = start; j != end; ++j) {
+    const HighsInt col = index[j];
+    if (value[j] > 0 ? sol[col] > domain.col_lower_[col] + feastol
+                     : sol[col] < domain.col_upper_[col] - feastol) {
+      rownorm += value[j] * value[j];
+      ++numActiveNzs;
+    }
+  }
+
+  // Many individually negligible terms can sum to a genuine violation.
+  // In that case use the whole row's support and cached inverse norm.
+  const double norm2 = double(rownorm);
+  double score;
+  if (numActiveNzs > 0 && norm2 > 0.0 && std::isfinite(norm2))
+    score = viol / (numActiveNzs * std::sqrt(norm2));
+  else if (end > start && fullRowInvNorm > 0.0 && std::isfinite(fullRowInvNorm))
+    score = (viol / (end - start)) * fullRowInvNorm;
+  else
+    return 0.0;
+
+  // Only finite, positive scores can enter sorting and the history ratios.
+  return std::isfinite(score) && score > 0.0 ? score : 0.0;
+}
+
 void HighsCutPool::separate(const std::vector<double>& sol,
                             const HighsDomain& domain, HighsCutSet& cutset,
                             double feastol,
@@ -368,7 +403,7 @@ void HighsCutPool::separate(const std::vector<double>& sol,
         propRows.erase(std::make_pair(ages_[i], i));
       }
     }
-    if (double(viol) <= feastol) {
+    if (!std::isfinite(viol) || viol <= feastol) {
       if (thread_safe) continue;
       ++ages_[i];
       if (ages_[i] >= agelim) {
@@ -405,39 +440,14 @@ void HighsCutPool::separate(const std::vector<double>& sol,
       continue;
     }
 
-    // compute the norm only for those entries that do not sit at their minimal
-    // activity in the current solution this avoids the phenomenon that the
-    // traditional efficacy gets weaker for stronger cuts E.g. when considering
-    // a clique cut which has additional entries whose value in the current
-    // solution is 0 then the efficacy gets lower for each such entry even
-    // though the cut dominates the clique cut where all those entries are
-    // relaxed out.
-    HighsCDouble rownorm = 0.0;
-    HighsInt numActiveNzs = 0;
-    for (HighsInt j = start; j != end; ++j) {
-      HighsInt col = ARindex[j];
-      double solval = sol[col];
-      if (ARvalue[j] > 0) {
-        if (solval > domain.col_lower_[col] + feastol) {
-          rownorm += ARvalue[j] * ARvalue[j];
-          numActiveNzs += 1;
-        }
-      } else {
-        if (solval < domain.col_upper_[col] - feastol) {
-          rownorm += ARvalue[j] * ARvalue[j];
-          numActiveNzs += 1;
-        }
-      }
-    }
-
     if (!thread_safe) {
       ages_[i] = 0;
       ++ageDistribution[0];
       if (isPropagated) propRows.emplace(ages_[i], i);
     }
-    double score = viol / (numActiveNzs * sqrt(double(rownorm)));
-
-    efficacious_cuts.emplace_back(score, i);
+    const double score = cutScore(sol, domain, feastol, viol, ARindex, ARvalue,
+                                  start, end, rownormalization_[i]);
+    if (score > 0.0) efficacious_cuts.emplace_back(score, i);
   }
   assert((HighsInt)propRows.size() == numPropRows);
   if (efficacious_cuts.empty()) return;
@@ -614,6 +624,8 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
     sortBuffer[i].first = Rindex[i];
     sortBuffer[i].second = Rvalue[i];
   }
+  // Hashing and normalization both require a nonzero, finite row.
+  if (!std::isfinite(norm) || norm <= 0.0 || !std::isfinite(rhs)) return -1;
   if (Rlen < 64 ||
       !scatterCut189(sortBuffer, mipsolver.numCol(), Rindex, Rvalue)) {
     pdqsort_branchless(
@@ -742,29 +754,12 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
         double viol=-rhs_[rowindex];
         for (HighsInt j=start; j!=end; ++j)
           viol+=ARvalue[j]*sol[ARindex[j]];
-        if (!(viol>feastol)) return false;
-        HighsCDouble rownorm = 0.0;
-        HighsInt numActiveNzs = 0;
-        for (HighsInt j = start; j != end; ++j) {
-          HighsInt col = ARindex[j];
-          double solval = sol[col];
-          if (ARvalue[j] > 0) {
-            if (solval > domain.col_lower_[col] + feastol) {
-              rownorm += ARvalue[j] * ARvalue[j];
-              numActiveNzs += 1;
-            }
-          } else {
-            if (solval < domain.col_upper_[col] - feastol) {
-              rownorm += ARvalue[j] * ARvalue[j];
-              numActiveNzs += 1;
-            }
-          }
-        }
-
-        if (!numActiveNzs || !(double(rownorm)>0.0)) return false;
-        double score = viol / (numActiveNzs * sqrt(double(rownorm)));
-        const double threshold=minScoreFactor*std::max(score,bestObservedScore);
-        return std::isfinite(score) && score>=threshold;
+        if (!std::isfinite(viol) || viol <= feastol) return false;
+        const double score = cutScore(sol, domain, feastol, viol, ARindex,
+                                      ARvalue, start, end,
+                                      rownormalization_[rowindex]);
+        if (score == 0.0) return false;
+        return score >= minScoreFactor * std::max(score, bestObservedScore);
       }();
     }
   }
