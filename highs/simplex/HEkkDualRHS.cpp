@@ -44,8 +44,15 @@ void HEkkDualRHS::setup() {
 #include <immintrin.h>
 #define EARLYMIP_CHOOSE_AVX
 namespace {
-__attribute__((target("avx"))) static inline unsigned rowImprovements(
-    __m256d f, __m256d w, double best) {
+// MinGW can pass __m256d arguments via 16-byte aligned temporaries at -O0.
+// Keep the vectors local to the dense and sparse callers on Windows.
+#if defined(_WIN32)
+#define HIGHS_RHS_HELPER __attribute__((target("avx"), always_inline))
+#else
+#define HIGHS_RHS_HELPER __attribute__((target("avx")))
+#endif
+HIGHS_RHS_HELPER static inline unsigned rowImprovements(__m256d f, __m256d w,
+                                                        double best) {
   const __m256d valid =
       _mm256_cmp_pd(f, _mm256_set1_pd(kHighsZero), _CMP_GT_OQ);
   const __m256d safe_w = _mm256_blendv_pd(_mm256_set1_pd(1.), w, valid);
@@ -53,6 +60,7 @@ __attribute__((target("avx"))) static inline unsigned rowImprovements(
   return _mm256_movemask_pd(
       _mm256_and_pd(valid, _mm256_cmp_pd(threshold, f, _CMP_LT_OQ)));
 }
+#undef HIGHS_RHS_HELPER
 
 #ifdef EARLYMIP_CHOOSE_DENSE
 __attribute__((target("avx"))) static HighsInt chooseDenseAvx(
