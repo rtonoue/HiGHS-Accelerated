@@ -155,7 +155,8 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
                                    std::vector<double>& upper,
                                    std::vector<double>& solval,
                                    std::vector<HighsInt>& inds, double& rhs,
-                                   bool& integersPositive, bool preferVbds) {
+                                   bool& integersPositive, bool preferVbds,
+                                   bool enforceSameBds) {
   // vector sum should be empty
   assert(vectorsum.getNonzeros().empty());
 
@@ -195,13 +196,9 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
     boundTypes[col] = lower ? BoundType::kSimpleLb : BoundType::kSimpleUb;
   };
 
-  // A failed transformation or a column lost to cancellation must leave
-  // the same provisional direction as before, even for later untransform.
-  auto restoreSimple = [&](HighsInt col, double value) {
-    if (simpleRule[col] < SimpleRule::kInteger ||
-        boundTypes[col] == BoundType::kVariableLb ||
-        boundTypes[col] == BoundType::kVariableUb)
-      return;
+  // For stacked transformations this first choice must persist across
+  // all rows so that untransform can use one common bound per column.
+  auto setProvisional = [&](HighsInt col, double value) {
     if (simpleLbDist[col] < simpleUbDist[col] - mip.mipdata_->feastol) {
       boundTypes[col] = BoundType::kSimpleLb;
     } else if (simpleUbDist[col] <
@@ -212,6 +209,15 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
     } else {
       boundTypes[col] = BoundType::kSimpleUb;
     }
+  };
+
+  // A failed single-row transformation or a column lost to cancellation
+  // must also leave its original provisional direction in place.
+  auto restoreSimple = [&](HighsInt col, double value) {
+    if (!enforceSameBds && simpleRule[col] >= SimpleRule::kInteger &&
+        boundTypes[col] != BoundType::kVariableLb &&
+        boundTypes[col] != BoundType::kVariableUb)
+      setProvisional(col, value);
   };
 
   HighsInt i = 0;
@@ -234,12 +240,13 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
     }
 
     const SimpleRule rule = simpleRule[col];
-    if (rule == SimpleRule::kInteger) {
+    if (!enforceSameBds && rule == SimpleRule::kInteger) {
       chooseSimple(col, vals[i], lb, ub);
       ++i;
       continue;
     }
-    if (rule >= SimpleRule::kLower && rule <= SimpleRule::kTie) {
+    if (!enforceSameBds && rule >= SimpleRule::kLower &&
+        rule <= SimpleRule::kTie) {
       const bool lower = rule == SimpleRule::kLower ||
                          (rule == SimpleRule::kTie && vals[i] > 0);
       if (lower ? vals[i] > 0 : vals[i] < 0) {
@@ -265,6 +272,11 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
       mip.mipdata_->implications.cleanupVub(col, bestVub[col].first,
                                             bestVub[col].second, ub, redundant,
                                             infeasible, false);
+      if (redundant) {
+        bestVub[col].first = -1;
+        ubDist[col] = simpleUbDist[col];
+        boundDist[col] = std::min(lbDist[col], ubDist[col]);
+      }
     }
 
     // the code below uses the difference between the column upper and lower
@@ -280,6 +292,11 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
       mip.mipdata_->implications.cleanupVlb(col, bestVlb[col].first,
                                             bestVlb[col].second, lb, redundant,
                                             infeasible, false);
+      if (redundant) {
+        bestVlb[col].first = -1;
+        lbDist[col] = simpleLbDist[col];
+        boundDist[col] = std::min(lbDist[col], ubDist[col]);
+      }
     }
 
     // store the old bound type so that we can restore it if the continuous
@@ -293,12 +310,33 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
     // column.
     BoundType oldBoundType = boundTypes[col];
 
-    if (rule == SimpleRule::kGeneralInteger) {
+    if (enforceSameBds && oldBoundType != BoundType::kUnused) {
+      // Don't allow different bound types to be used in stacked
+      // transformations unless they're going to be relaxed out
+      // This ensures that a single call to untransform remains valid
+      if (lprelaxation.isColIntegral(col) &&
+          (ub - lb <= 1.5 || boundDist[col] != 0.0 || simpleLbDist[col] == 0 ||
+           simpleUbDist[col] == 0)) {
+        i++;
+        continue;
+      }
+      if (oldBoundType == BoundType::kSimpleLb ||
+          oldBoundType == BoundType::kSimpleUb) {
+        if (lbDist[col] < ubDist[col] && vals[i] > 0) {
+          boundTypes[col] = BoundType::kSimpleLb;
+        } else if (ubDist[col] < lbDist[col] && vals[i] < 0) {
+          boundTypes[col] = BoundType::kSimpleUb;
+        }
+      }
+    } else if (lprelaxation.isColIntegral(col)) {
       if (ub - lb <= 1.5 || boundDist[col] != 0.0 || simpleLbDist[col] == 0 ||
           simpleUbDist[col] == 0) {
         // Visit retained entries in final order. If the same integer occurs
         // more than once, the last occurrence determines all of its shifts.
-        chooseSimple(col, vals[i], lb, ub);
+        if (enforceSameBds)
+          setProvisional(col, vals[i]);
+        else
+          chooseSimple(col, vals[i], lb, ub);
         i++;
         continue;
       }
@@ -388,6 +426,11 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
           remove(i);
           continue;
         }
+        break;
+      case BoundType::kUnused:
+        assert(false);
+        vectorsum.clear();
+        return false;
     }
     // move to next element
     i++;
@@ -402,7 +445,8 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
 
     double maxError = 0.0;
     auto IsZero = [&](HighsInt col, double val) {
-      if (std::abs(val) <= mip.options_mip_->small_matrix_value) return true;
+      if (termIsZero(val, getLb(col), getUb(col), mip.mipdata_->epsilon))
+        return true;
       return false;
     };
 
@@ -461,8 +505,10 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
     const bool integral = simpleRule[col] >= SimpleRule::kInteger;
     // Aggregation can introduce columns or change signs. The sparse sum
     // gives each surviving column one entry, so its shift can follow here.
-    if (aggregated && integral && boundTypes[col] != BoundType::kVariableLb &&
-        boundTypes[col] != BoundType::kVariableUb)
+    if (boundTypes[col] == BoundType::kUnused ||
+        (!enforceSameBds && aggregated && integral &&
+         boundTypes[col] != BoundType::kVariableLb &&
+         boundTypes[col] != BoundType::kVariableUb))
       chooseSimple(col, vals[j], lb, ub);
 
     upper[j] = ub - lb;
@@ -490,6 +536,10 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
       case BoundType::kVariableUb: {
         solval[j] = ubDist[col];
         break;
+      }
+      case BoundType::kUnused: {
+        assert(false);
+        return false;
       }
     }
 
@@ -566,6 +616,12 @@ bool HighsTransformedLp::untransform(std::vector<double>& vals,
           for (HighsInt j = 0; j != rowlen; ++j)
             vectorsum.add(rowinds[j], vals[i] * rowvals[j]);
         }
+        break;
+      }
+      case BoundType::kUnused: {
+        assert(false);
+        vectorsum.clear();
+        return false;
       }
     }
   }
@@ -586,8 +642,10 @@ bool HighsTransformedLp::untransform(std::vector<double>& vals,
     bool abort = false;
     auto IsZero = [&](HighsInt col, double val) {
       assert(col < mip.numCol());
+      if (termIsZero(val, globaldom_.col_lower_[col],
+                     globaldom_.col_upper_[col], mip.mipdata_->epsilon))
+        return true;
       double absval = std::abs(val);
-      if (absval <= mip.options_mip_->small_matrix_value) return true;
 
       if (absval <= mip.mipdata_->feastol) {
         if (val > 0) {

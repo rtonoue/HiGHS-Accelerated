@@ -10,10 +10,10 @@ namespace hipo {
 
 // Factorisation with "hybrid formats".
 
-Int denseFactFH(char format, Int n, Int k, Int nb, double* A, double* B,
-                const Int* pivot_sign, double thresh, const Regul& regval,
-                double* totalreg, Int* swaps, double* pivot_2x2, bool parnode,
-                DataCollector& data) {
+Int denseFactFH(char format, Int n, Int k, double* A, double* B,
+                const Int* pivot_sign, double thresh, double* totalreg,
+                Int* swaps, double* pivot_2x2, DataCollector& data,
+                const FHoptions& options) {
   // ===========================================================================
   // Partial blocked factorisation
   // Matrix A is in format FH
@@ -29,6 +29,8 @@ Int denseFactFH(char format, Int n, Int k, Int nb, double* A, double* B,
 
   // quick return
   if (n == 0) return kRetOk;
+
+  const Int nb = options.nb;
 
   // number of blocks of columns
   const Int n_blocks = (k - 1) / nb + 1;
@@ -58,6 +60,9 @@ Int denseFactFH(char format, Int n, Int k, Int nb, double* A, double* B,
   // LOOP OVER BLOCKS
   // ===========================================================================
   for (Int j = 0; j < n_blocks; ++j) {
+    // Check every 8 blocks, skipping single-block fronts, to keep it cheap
+    if (j % 8 == 1 && options.stopRequested()) return kRetGeneric;
+
     // j is the index of the block column
 
     HIPO_CLOCK_START(2);
@@ -93,18 +98,18 @@ Int denseFactFH(char format, Int n, Int k, Int nb, double* A, double* B,
                                         &pivot_sign[j * nb] + jb);
     Int* swaps_current = &swaps[j * nb];
     double* pivot_2x2_current = &pivot_2x2[j * nb];
-    Int info =
-        denseFactK('U', jb, D, jb, pivot_sign_current.data(), thresh, regval,
-                   regul_current, swaps_current, pivot_2x2_current, data);
+    Int info = denseFactK('U', jb, D, jb, pivot_sign_current.data(), thresh,
+                          regul_current, swaps_current, pivot_2x2_current, data,
+                          options);
     if (info != 0) return info;
 
-#ifdef HIPO_PIVOTING
-    // swap columns in R
-    applySwaps(swaps_current, M, jb, R, data);
+    if (options.pivoting) {
+      // swap columns in R
+      applySwaps(swaps_current, M, jb, R, data);
 
-    // unswap regularisation, to keep it with original ordering
-    permuteWithSwaps(regul_current, swaps_current, jb, true);
-#endif
+      // unswap regularisation, to keep it with original ordering
+      permuteWithSwaps(regul_current, swaps_current, jb, true);
+    }
 
     if (M > 0) {
       // ===========================================================================
@@ -173,7 +178,7 @@ Int denseFactFH(char format, Int n, Int k, Int nb, double* A, double* B,
         const double* Rjj = &R[offset];
 
         // perform gemm (potentially) in parallel
-        if (parnode)
+        if (options.parallel_node)
           dgemmParallel(P, Rjj, Q, col_jj, jb, row_jj, nb, 1.0, data);
         else
           callAndTime_dgemm('T', 'N', col_jj, row_jj, jb, -1.0, P, jb, Rjj, jb,
@@ -182,7 +187,7 @@ Int denseFactFH(char format, Int n, Int k, Int nb, double* A, double* B,
         offset += jb * col_jj;
       }
       HIPO_CLOCK_STOP(2, data, kTimeDenseFact_main);
-      
+
       // ===========================================================================
       // UPDATE SCHUR COMPLEMENT
       // ===========================================================================
@@ -206,7 +211,7 @@ Int denseFactFH(char format, Int n, Int k, Int nb, double* A, double* B,
           double beta = format == 'P' ? 0.0 : 1.0;
 
           // perform gemm (potentially) in parallel
-          if (parnode)
+          if (options.parallel_node)
             dgemmParallel(P, Rjj, Q, ncol, jb, nrow, nb, beta, data);
           else
             callAndTime_dgemm('T', 'N', ncol, nrow, jb, -1.0, P, jb, Rjj, jb,

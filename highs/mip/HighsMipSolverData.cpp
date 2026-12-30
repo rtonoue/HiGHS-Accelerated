@@ -13,6 +13,7 @@
 #include <sstream>
 
 #include "../extern/pdqsort/pdqsort.h"
+#include "lp_data/HighsLpUtils.h"
 #include "lp_data/HighsModelUtils.h"
 #include "mip/HighsPseudocost.h"
 #include "mip/HighsRedcostFixing.h"
@@ -26,8 +27,6 @@
 
 HighsMipSolverData::HighsMipSolverData(HighsMipSolver& mipsolver)
     : mipsolver(mipsolver),
-      lps(1, HighsLpRelaxation(mipsolver)),
-      domains(1, HighsDomain(mipsolver)),
       pseudocosts(1),
       parallel_lock(false),
       heuristics(mipsolver),
@@ -79,6 +78,8 @@ HighsMipSolverData::HighsMipSolverData(HighsMipSolver& mipsolver)
       upper_limit(kHighsInf),
       optimality_limit(kHighsInf),
       debugSolution(mipsolver) {
+  lps.emplace_back(mipsolver);
+  domains.emplace_back(mipsolver);
   conflictpools.emplace_back(5 * mipsolver.options_mip_->mip_pool_age_limit,
                              mipsolver.options_mip_->mip_pool_soft_limit);
   cutpools.emplace_back(mipsolver.numCol(),
@@ -87,6 +88,8 @@ HighsMipSolverData::HighsMipSolverData(HighsMipSolver& mipsolver)
   getDomain().addCutpool(getCutPool());
   getDomain().addConflictPool(getConflictPool());
   cliquetable.setAllowParallel(!mipsolver.submip);
+  worker_lp_iterations_stop.store(std::numeric_limits<int64_t>::max(),
+                                  std::memory_order_relaxed);
 }
 
 std::string HighsMipSolverData::solutionSourceToString(
@@ -229,7 +232,7 @@ bool HighsMipSolverData::trySolution(const std::vector<double>& solution,
     if (mipsolver.isColInteger(i) && fractionality(solution[i]) > feastol)
       return false;
 
-    obj += mipsolver.colCost(i) * solution[i];
+    obj += static_cast<HighsCDouble>(mipsolver.colCost(i)) * solution[i];
   }
 
   for (HighsInt i = 0; i != mipsolver.numRow(); ++i) {
@@ -392,8 +395,9 @@ HighsModelStatus HighsMipSolverData::trivialHeuristics() {
 
     HighsCDouble cdouble_obj = 0.0;
     for (HighsInt iCol = 0; iCol < mipsolver.numCol(); iCol++)
-      cdouble_obj += mipsolver.colCost(iCol) * solution[iCol];
-    double obj = double(cdouble_obj);
+      cdouble_obj +=
+          static_cast<HighsCDouble>(mipsolver.colCost(iCol)) * solution[iCol];
+    double obj = static_cast<double>(cdouble_obj);
     const double save_upper_bound = upper_bound;
     const bool new_incumbent =
         addIncumbent(solution, obj, heuristic_source[try_heuristic]);
@@ -429,18 +433,8 @@ void HighsMipSolverData::startAnalyticCenterComputation(
     ipm.setOptionValue("presolve", kHighsOffString);
     // Determine the solver
     const std::string mip_ipm_solver = mipsolver.options_mip_->mip_ipm_solver;
-    // Currently use IPX by default and take action on failure here if
-    // using HiPO.
-    bool use_hipo =
-        /*
-  #ifdef HIPO
-        // Later use HiPO by default
-        mip_ipm_solver == kHighsChooseString ||
-  #endif
-        */
-        mip_ipm_solver == kHipoString;
-    // Later still, pass mip_ipm_solver and take action on failure in
-    // solveLp
+    // HiPO does not have centring yet, so use IPX
+    const bool use_hipo = false;
     const std::string ipm_solver = use_hipo ? kHipoString : kIpxString;
     ipm.setOptionValue("solver", ipm_solver);
     ipm.setOptionValue("ipm_iteration_limit", 200);
@@ -487,6 +481,12 @@ void HighsMipSolverData::startAnalyticCenterComputation(
     }
     if (HighsInt(sol.size()) != mipsolver.numCol()) return;
     analyticCenterStatus = ipm.getModelStatus();
+    // The model status only indicates that the LP is solved, which is
+    // true for any feasible point since the costs are zero. Fixing
+    // variables in finishAnalyticCenterComputation requires the point to
+    // be centred, so only accept an optimal status if centring succeeded
+    if (ipm.getInfo().centring_status != kCentringStatusSuccess)
+      analyticCenterStatus = HighsModelStatus::kUnknown;
     analyticCenter = sol;
   });
 }
@@ -507,7 +507,11 @@ void HighsMipSolverData::finishAnalyticCenterComputation(
     fflush(stdout);
   }
   analyticCenterComputed = true;
-  if (analyticCenterStatus == HighsModelStatus::kOptimal) {
+  // Disable fixings if presolve=off as it possible to produce valid analytic
+  // centers close to a bound when adding sets of equalities and redundant
+  // constraints
+  if (analyticCenterStatus == HighsModelStatus::kOptimal &&
+      mipsolver.options_mip_->presolve != kHighsOffString) {
     HighsInt nfixed = 0;
     HighsInt nintfixed = 0;
     for (HighsInt i = 0; i != mipsolver.numCol(); ++i) {
@@ -515,8 +519,8 @@ void HighsMipSolverData::finishAnalyticCenterComputation(
                           mipsolver.mipdata_->getDomain().col_lower_[i];
       if (boundRange == 0.0) continue;
 
-      double tolerance =
-          mipsolver.mipdata_->feastol * std::min(boundRange, 1.0);
+      const double tolerance =
+          (mipsolver.mipdata_->feastol / 10) * std::min(boundRange, 1.0);
 
       if (analyticCenter[i] <= mipsolver.model_->col_lower_[i] + tolerance) {
         mipsolver.mipdata_->getDomain().changeBound(
@@ -557,7 +561,8 @@ void HighsMipSolverData::startSymmetryDetection(
   if (detectSymmetries) {
     taskGroup.spawn([&]() {
       double startTime = mipsolver.timer_.getWallTime();
-      symData->symDetection.run(symData->symmetries);
+      symData->symDetection.run(symData->symmetries, &mipsolver.timer_,
+                                mipsolver.options_mip_->time_limit);
       symData->detectionTime = mipsolver.timer_.getWallTime() - startTime;
     });
   } else
@@ -803,7 +808,11 @@ void HighsMipSolverData::init() {
   upper_bound = kHighsInf;
   upper_limit = mipsolver.options_mip_->objective_bound;
   optimality_limit = mipsolver.options_mip_->objective_bound;
+  worker_lp_iterations_stop.store(std::numeric_limits<int64_t>::max(),
+                                  std::memory_order_relaxed);
   primal_dual_integral.initialise();
+  // The P-D integral is measured from the start of the MIP solver
+  primal_dual_integral.prev_time = mipsolver.timer_.read();
 
   if (mipsolver.options_mip_->mip_report_level == 0)
     dispfreq = 0;
@@ -817,20 +826,226 @@ void HighsMipSolverData::runMipPresolve(
     const HighsInt presolve_reduction_limit) {
   mipsolver.timer_.start(mipsolver.timer_.presolve_clock);
   presolve::HPresolve presolve;
-  if (!presolve.okSetInput(mipsolver, presolve_reduction_limit)) {
-    mipsolver.modelstatus_ = HighsModelStatus::kMemoryLimit;
-    presolve_status = HighsPresolveStatus::kOutOfMemory;
-  } else {
-    mipsolver.modelstatus_ = presolve.run(postSolveStack);
-    presolve_status = presolve.getPresolveStatus();
-  }
+  presolve.setInput(mipsolver, presolve_reduction_limit);
+  mipsolver.modelstatus_ = presolve.run(postSolveStack);
+  presolve_status = presolve.getPresolveStatus();
   mipsolver.timer_.stop(mipsolver.timer_.presolve_clock);
 
+  if (presolve.failed()) return;
   // Report the final presolve reductions unless this is a restart
   if (mipsolver.options_mip_->presolve != kHighsOffString && numRestarts == 0)
     reportPresolveReductions(mipsolver.options_mip_->log_options,
                              presolve_status, *mipsolver.orig_model_,
                              *mipsolver.model_);
+}
+
+void HighsMipSolverData::checkAddSolution(const bool from_cleanup_solve) {
+  // Run when (re-)starting the MIP solver, or in cleanupSolve
+  //
+  // The call in cleanupSolve is for cases such as #3118(a) when the
+  // MIP is found infeasible in presolve, but a start solution is
+  // feasible within the tolerances. Hence the solution in the reduced
+  // space cannot be expected to be feasible. Indeed, in #3118 the MIP
+  // after presolve is trivially infeasible.
+  if (mipsolver.solution_objective_ == kHighsInf) return;
+  // Assigning new incumbent
+  incumbent = postSolveStack.getReducedPrimalSolution(mipsolver.solution_);
+  const bool reduced = postSolveStack.numReductions() > 0;
+  // Determine the corresponding objective used by the MIP solver in
+  // the reduced space - being the objective for the reduced problem
+  // scaled by the sense (since the MIP solver only minimizes) less
+  // the offset for the reduced problem - which can be deduced from
+  // the objective for the problem in the original space
+  double solobj =
+      mipsolver.solution_objective_ * (int)mipsolver.orig_model_->sense_ -
+      mipsolver.model_->offset_;
+  const bool saved_solution_feasible =
+      mipsolver.bound_violation_ <=
+          mipsolver.options_mip_->mip_feasibility_tolerance &&
+      mipsolver.integrality_violation_ <=
+          mipsolver.options_mip_->mip_feasibility_tolerance &&
+      mipsolver.row_violation_ <=
+          mipsolver.options_mip_->mip_feasibility_tolerance;
+  if (numRestarts == 0 && !from_cleanup_solve) {
+    auto compareSolutionAndObjective = [&](const std::vector<double>& s0,
+                                           const double& v0,
+                                           const std::vector<double>& s1,
+                                           const double& v1) {
+      HighsInt num_col = s0.size();
+      HighsInt num_col1 = s1.size();
+      if (num_col1 != num_col) {
+        printf(
+            "\nERROR: compareSolutionAndObjective: s0 and s1 have sizes %d and "
+            "%d\n",
+            int(num_col), int(num_col1));
+        assert(num_col1 == num_col);
+      }
+      HighsInt num_differences = 0;
+      double max_difference = 0;
+      double sum_differences = 0;
+      const HighsInt max_logged_differences = 3;
+      bool logged_header = false;
+
+      auto logHeader = [&]() {
+        highsLogUser(
+            mipsolver.options_mip_->log_options, HighsLogType::kInfo,
+            "MIP start solution and its postsolved reduced space image differ\n"
+            "   Col   start solution   postsolved image       |diff|\n");
+        logged_header = true;
+      };
+
+      double abs_difference = std::fabs(v0 - v1);
+      double rel_difference =
+          abs_difference / (1 + 0.5 * (std::fabs(v0) + fabs(v1)));
+      if (rel_difference > 1e-6) {
+        logHeader();
+        highsLogUser(mipsolver.options_mip_->log_options, HighsLogType::kInfo,
+                     "   Obj     %12.6g       %12.6g     %8.2g\n", v0, v1,
+                     abs_difference);
+      }
+      for (HighsInt iCol = 0; iCol < num_col; iCol++) {
+        double abs_difference = std::fabs(s0[iCol] - s1[iCol]);
+        double rel_difference =
+            abs_difference /
+            (1 + 0.5 * (std::fabs(s0[iCol]) + std::fabs(s1[iCol])));
+        if (rel_difference > 1e-6) {
+          num_differences++;
+          max_difference = std::max(abs_difference, max_difference);
+          sum_differences += abs_difference;
+          if (!logged_header) logHeader();
+          if (num_differences <= max_logged_differences)
+            highsLogUser(mipsolver.options_mip_->log_options,
+                         HighsLogType::kInfo,
+                         "   %3d     %12.6g       %12.6g     %8.2g\n",
+                         int(iCol), s0[iCol], s1[iCol], abs_difference);
+        }
+      }
+      HighsInt num_unlogged_differences =
+          num_differences - max_logged_differences;
+      if (num_unlogged_differences > 0)
+        highsLogUser(mipsolver.options_mip_->log_options, HighsLogType::kInfo,
+                     "   Further %d unlogged difference%s\n",
+                     int(num_unlogged_differences),
+                     highsIntToPlural(num_unlogged_differences).c_str());
+      highsLogUser(mipsolver.options_mip_->log_options, HighsLogType::kInfo,
+                   "   Num / max / sum differences of %d / %.4g / %.4g\n",
+                   int(num_differences), max_difference, sum_differences);
+    };
+
+    if (!saved_solution_feasible) {
+      // The current MIP solution should be feasible in the original
+      // space, since it's already been tested
+      highsLogUser(mipsolver.options_mip_->log_options, HighsLogType::kError,
+                   "MIP start solution is not feasible: objective value is "
+                   "%.6g with violations:"
+                   " variable bound = %.4g; constraint bound = %.4g; "
+                   "integrality = %.4g\n",
+                   mipsolver.solution_objective_, mipsolver.bound_violation_,
+                   mipsolver.row_violation_, mipsolver.integrality_violation_);
+      // Reset the solution objecive and clear the saved solution
+      mipsolver.solution_objective_ = kHighsInf;
+      mipsolver.solution_.clear();
+      mipsolver.bound_violation_ = 0;
+      mipsolver.integrality_violation_ = 0;
+      mipsolver.row_violation_ = 0;
+      // The following values should not yet have been changed from
+      // their values corresponding to no start solution
+      assert(lower_bound == -kHighsInf);
+      assert(upper_bound == kHighsInf);
+      assert(upper_limit == kHighsInf);
+      assert(optimality_limit == kHighsInf);
+      return;
+    }
+    assert(saved_solution_feasible);
+    const bool reduced_solution_feasible = checkSolution(incumbent);
+    if (reduced_solution_feasible) {
+      // Since the supplied solution (mipsolver.solution_) may not
+      // correspond to postsolve applied to incumbent (#3510),
+      // determine the solution in the original space that is
+      // postsolve applied to incumbent - checking its feasibility
+      // (and possibly solving a "repair LP" to try to achieve
+      // feasibility, as in transformNewIntegerFeasibleSolution)
+      double mipsolver_reduced_objective_value;
+      double original_space_objective_value;
+      HighsSolution original_space_solution;
+      MipViolation original_space_violation;
+      if (feasibleInOriginalSpace(incumbent, mipsolver_reduced_objective_value,
+                                  original_space_solution,
+                                  original_space_objective_value,
+                                  original_space_violation)) {
+        // The solution in the original space is feasible so, if it's
+        // an improvement on the start solution (as it may well be
+        // since some column values in the start solution that
+        // contradict presolve fixings will have been ``corrected'')
+        // it and its objective value replace the solution objecive
+        // and saved solution, as required to fix #3634
+        //
+        // Record the previous saved objective to check for changes
+        const double previous_mipsolver_solution_objective =
+            mipsolver.solution_objective_;
+        const bool new_solution_better =
+            mipsolver.model_->sense_ == ObjSense::kMinimize
+                ? (original_space_objective_value <
+                   mipsolver.solution_objective_)
+                : (original_space_objective_value >
+                   mipsolver.solution_objective_);
+        if (new_solution_better) {
+          // This should only happen if the problem is reduced by presolve
+          assert(reduced);
+          // Update the saved objective and solution
+          compareSolutionAndObjective(mipsolver.solution_,
+                                      mipsolver.solution_objective_,
+                                      original_space_solution.col_value,
+                                      original_space_objective_value);
+          mipsolver.solution_objective_ = original_space_objective_value;
+          mipsolver.solution_ = original_space_solution.col_value;
+          original_space_violation.copy(mipsolver.bound_violation_,
+                                        mipsolver.row_violation_,
+                                        mipsolver.integrality_violation_);
+          // The objective used by the MIP solver in the reduced space may
+          // have changed
+          solobj = mipsolver_reduced_objective_value;
+          highsLogUser(mipsolver.options_mip_->log_options, HighsLogType::kInfo,
+                       "MIP start solution is has objective value %.6g in the "
+                       "original space, but %.6g in the reduced space\n",
+                       previous_mipsolver_solution_objective,
+                       mipsolver.solution_objective_);
+        }
+      }
+    }
+  }
+  if (!saved_solution_feasible) return;
+  if (solobj < upper_bound) {
+    double prev_upper_bound = upper_bound;
+
+    upper_bound = solobj;
+
+    bool bound_change = upper_bound != prev_upper_bound;
+    if (!mipsolver.submip && bound_change)
+      updatePrimalDualIntegral(lower_bound, lower_bound, prev_upper_bound,
+                               upper_bound);
+
+    double new_upper_limit = computeNewUpperLimit(solobj, 0.0, 0.0);
+
+    saveReportMipSolution(new_upper_limit);
+    if (new_upper_limit < upper_limit) {
+      upper_limit = new_upper_limit;
+      optimality_limit =
+          computeNewUpperLimit(solobj, mipsolver.options_mip_->mip_abs_gap,
+                               mipsolver.options_mip_->mip_rel_gap);
+      nodequeue.setOptimalityLimit(optimality_limit);
+    }
+  }
+  if (!mipsolver.submip && mipsolver.callback_->user_callback &&
+      mipsolver.callback_->active[kCallbackMipSolution]) {
+    assert(!mipsolver.submip);
+    mipsolver.callback_->clearHighsCallbackOutput();
+    mipsolver.callback_->data_out.mip_solution = mipsolver.solution_;
+    const bool interrupt = interruptFromCallbackWithData(
+        kCallbackMipSolution, mipsolver.solution_objective_,
+        "Feasible solution");
+    assert(!interrupt);
+  }
 }
 
 // Only the owning thread changes status. A worker may request a stop
@@ -862,57 +1077,17 @@ void HighsMipSolverData::runSetup() {
   lower_bound -= mipsolver.model_->offset_;
   upper_bound -= mipsolver.model_->offset_;
 
-  if (mipsolver.solution_objective_ != kHighsInf) {
-    // Assigning new incumbent
-    incumbent = postSolveStack.getReducedPrimalSolution(mipsolver.solution_);
-    // return the objective value in the transformed space
-    double solobj =
-        mipsolver.solution_objective_ * (int)mipsolver.orig_model_->sense_ -
-        mipsolver.model_->offset_;
-    bool feasible = mipsolver.bound_violation_ <=
-                        mipsolver.options_mip_->mip_feasibility_tolerance &&
-                    mipsolver.integrality_violation_ <=
-                        mipsolver.options_mip_->mip_feasibility_tolerance &&
-                    mipsolver.row_violation_ <=
-                        mipsolver.options_mip_->mip_feasibility_tolerance;
-    if (numRestarts == 0) {
-      highsLogUser(mipsolver.options_mip_->log_options, HighsLogType::kInfo,
-                   "\nMIP start solution is %s, objective value is %.12g\n",
-                   feasible ? "feasible" : "infeasible",
-                   mipsolver.solution_objective_);
-    }
-    if (feasible && solobj < upper_bound) {
-      double prev_upper_bound = upper_bound;
-
-      upper_bound = solobj;
-
-      bool bound_change = upper_bound != prev_upper_bound;
-      if (!mipsolver.submip && bound_change)
-        updatePrimalDualIntegral(lower_bound, lower_bound, prev_upper_bound,
-                                 upper_bound);
-
-      double new_upper_limit = computeNewUpperLimit(solobj, 0.0, 0.0);
-
-      saveReportMipSolution(new_upper_limit);
-      if (new_upper_limit < upper_limit) {
-        upper_limit = new_upper_limit;
-        optimality_limit =
-            computeNewUpperLimit(solobj, mipsolver.options_mip_->mip_abs_gap,
-                                 mipsolver.options_mip_->mip_rel_gap);
-        nodequeue.setOptimalityLimit(optimality_limit);
-      }
-    }
-    if (!mipsolver.submip && feasible && mipsolver.callback_->user_callback &&
-        mipsolver.callback_->active[kCallbackMipSolution]) {
-      assert(!mipsolver.submip);
-      mipsolver.callback_->clearHighsCallbackOutput();
-      mipsolver.callback_->data_out.mip_solution = mipsolver.solution_;
-      const bool interrupt = interruptFromCallbackWithData(
-          kCallbackMipSolution, mipsolver.solution_objective_,
-          "Feasible solution");
-      assert(!interrupt);
-    }
-  }
+  // If there is a start solution, checkAddSolution() determines
+  // whether it yields an incumbent, requiring a check that it
+  // corresponds to a feasible solution in the reduced space. This
+  // requires a call to checkSolution, which generally uses the
+  // row-wise copy of the matrix (why?) so set it up here, rather than
+  // before (re-)initializing number of uplocks and downlocks
+  highsSparseTranspose(model.num_row_, model.num_col_, model.a_matrix_.start_,
+                       model.a_matrix_.index_, model.a_matrix_.value_, ARstart_,
+                       ARindex_, ARvalue_);
+  rowMatrixSet = true;
+  checkAddSolution();
 
   if (mipsolver.numCol() == 0)
     addIncumbent(std::vector<double>(), 0, kSolutionSourceEmptyMip);
@@ -941,38 +1116,46 @@ void HighsMipSolverData::runSetup() {
   implint_cols.clear();
   integral_cols.clear();
 
-  rowMatrixSet = false;
-  if (!rowMatrixSet) {
-    rowMatrixSet = true;
-    highsSparseTranspose(model.num_row_, model.num_col_, model.a_matrix_.start_,
-                         model.a_matrix_.index_, model.a_matrix_.value_,
-                         ARstart_, ARindex_, ARvalue_);
-    // (re-)initialize number of uplocks and downlocks
-    uplocks.assign(model.num_col_, 0);
-    downlocks.assign(model.num_col_, 0);
-    for (HighsInt i = 0; i != model.num_col_; ++i) {
-      HighsInt start = model.a_matrix_.start_[i];
-      HighsInt end = model.a_matrix_.start_[i + 1];
-      for (HighsInt j = start; j != end; ++j) {
-        HighsInt row = model.a_matrix_.index_[j];
-
-        if (model.row_lower_[row] != -kHighsInf) {
-          if (model.a_matrix_.value_[j] < 0)
-            ++uplocks[i];
-          else
-            ++downlocks[i];
-        }
-        if (model.row_upper_[row] != kHighsInf) {
-          if (model.a_matrix_.value_[j] < 0)
-            ++downlocks[i];
-          else
-            ++uplocks[i];
-        }
+  // (re-)initialize number of uplocks and downlocks
+  uplocks.assign(model.num_col_, 0);
+  downlocks.assign(model.num_col_, 0);
+  for (HighsInt i = 0; i != model.num_col_; ++i) {
+    HighsInt start = model.a_matrix_.start_[i];
+    HighsInt end = model.a_matrix_.start_[i + 1];
+    for (HighsInt j = start; j != end; ++j) {
+      HighsInt row = model.a_matrix_.index_[j];
+      if (model.row_lower_[row] != -kHighsInf) {
+        if (model.a_matrix_.value_[j] < 0)
+          ++uplocks[i];
+        else
+          ++downlocks[i];
+      }
+      if (model.row_upper_[row] != kHighsInf) {
+        if (model.a_matrix_.value_[j] < 0)
+          ++downlocks[i];
+        else
+          ++uplocks[i];
       }
     }
   }
 
   rowintegral.resize(mipsolver.numRow());
+
+#ifdef HIGHS_DEBUGSOL
+  if (debugSolution.debugSolActive) {
+    debugSolution.debugSolution.clear();
+    debugSolution.debugSolution = postSolveStack.getReducedPrimalSolution(
+        debugSolution.debugOrigSolution);
+    debugSolution.debugSolObjective = 0;
+    HighsCDouble debugsolobj = 0.0;
+    for (HighsInt i = 0; i != mipsolver.numCol(); ++i)
+      debugsolobj += static_cast<HighsCDouble>(mipsolver.colCost(i)) *
+                     debugSolution.debugSolution[i];
+    debugSolution.debugSolObjective = static_cast<double>(debugsolobj);
+    debugSolution.registerDomain(getDomain());
+    assert(checkSolution(debugSolution.debugSolution));
+  }
+#endif
 
   // compute the maximal absolute coefficients to filter propagation
   maxAbsRowCoef.resize(mipsolver.numRow());
@@ -1110,6 +1293,11 @@ void HighsMipSolverData::runSetup() {
                         num_implied_integer + num_domain_fixed);
   if (numRestarts == 0) {
     numCliqueEntriesAfterFirstPresolve = cliquetable.getNumEntries();
+    // available_core_count() is slow: skip it when nothing is logged
+    const HighsInt available_cores =
+        mipsolver.options_mip_->output_flag
+            ? static_cast<HighsInt>(highs::parallel::available_core_count())
+            : 0;
     highsLogUser(
         mipsolver.options_mip_->log_options, HighsLogType::kInfo,
         // clang-format off
@@ -1122,19 +1310,19 @@ void HighsMipSolverData::runSetup() {
 		 "%" HIGHSINT_FORMAT " continuous, "
 		 "%" HIGHSINT_FORMAT " domain fixed)\n"
 		 "   %" HIGHSINT_FORMAT " nonzero%s\n"
-		 "   Thread count %" HIGHSINT_FORMAT " (of "
-		 "%" HIGHSINT_FORMAT " threads). "
-		 "Using %" HIGHSINT_FORMAT " max workers. "
-		 "Parallel search %s\n",
+		 "   Thread count: "
+		 "%" HIGHSINT_FORMAT " available cores, "
+		 "%" HIGHSINT_FORMAT " logical processors, "
+		 "using up to %" HIGHSINT_FORMAT " workers "
+		 "across %" HIGHSINT_FORMAT " threads.\n",
         // clang-format on
         mipsolver.numRow(), mipsolver.numRow() == 1 ? "" : "s", num_col,
         num_col == 1 ? "" : "s", num_binary, num_general_integer,
         num_implied_integer, num_continuous, num_domain_fixed,
         mipsolver.numNonzero(), mipsolver.numNonzero() == 1 ? "" : "s",
-        HighsInt{highs::parallel::num_threads()},
+        available_cores,
         HighsInt{static_cast<int>(std::thread::hardware_concurrency())},
-        mipsolver.getMaxNumWorkers(),
-        mipsolver.getMaxNumWorkers() > 1 ? "on" : "off");
+        mipsolver.getMaxNumWorkers(), HighsInt{highs::parallel::num_threads()});
   } else {
     highsLogUser(mipsolver.options_mip_->log_options, HighsLogType::kInfo,
                  "Model after restart has "
@@ -1157,22 +1345,6 @@ void HighsMipSolverData::runSetup() {
 
   heuristics.setupIntCols();
 
-#ifdef HIGHS_DEBUGSOL
-  if (debugSolution.debugSolActive) {
-    debugSolution.debugSolution.clear();
-    debugSolution.debugSolution = postSolveStack.getReducedPrimalSolution(
-        debugSolution.debugOrigSolution);
-    debugSolution.debugSolObjective = 0;
-    HighsCDouble debugsolobj = 0.0;
-    for (HighsInt i = 0; i != mipsolver.numCol(); ++i)
-      debugsolobj +=
-          mipsolver.colCost(i) * HighsCDouble(debugSolution.debugSolution[i]);
-    debugSolution.debugSolObjective = static_cast<double>(debugsolobj);
-    debugSolution.registerDomain(getDomain());
-    assert(checkSolution(debugSolution.debugSolution));
-  }
-#endif
-
   if (upper_limit == kHighsInf) analyticCenterComputed = false;
   analyticCenterStatus = HighsModelStatus::kNotset;
   analyticCenter.clear();
@@ -1184,42 +1356,49 @@ void HighsMipSolverData::runSetup() {
                  "\n");
 }
 
-double HighsMipSolverData::transformNewIntegerFeasibleSolution(
-    const std::vector<double>& sol,
-    const bool possibly_store_as_new_incumbent) {
-  HighsSolution solution;
-  solution.col_value = sol;
-  solution.value_valid = true;
+bool HighsMipSolverData::feasibleInOriginalSpace(
+    const std::vector<double>& reduced_col_value,
+    double& mipsolver_reduced_objective_value,
+    HighsSolution& original_space_solution,
+    double& original_space_objective_value,
+    MipViolation& original_space_violation) {
+  original_space_solution.col_value = reduced_col_value;
+  original_space_solution.value_valid = true;
   // Perform primal postsolve to get the original column values
-  postSolveStack.undoPrimal(*mipsolver.options_mip_, solution);
+  const HighsInt report_col = -kHighsIInf;
+  this->reportOriginalPresolvedCol(report_col, reduced_col_value);
+  postSolveStack.undoPrimal(*mipsolver.options_mip_, original_space_solution,
+                            report_col);
   // Determine the row values, as they aren't computed in primal
   // postsolve
   HighsStatus return_status =
-      calculateRowValuesQuad(*mipsolver.orig_model_, solution);
+      calculateRowValuesQuad(*mipsolver.orig_model_, original_space_solution);
   if (kAllowDeveloperAssert) assert(return_status == HighsStatus::kOk);
   bool allow_try_again = true;
 try_again:
 
   // compute the objective value in the original space
+  HighsCDouble original_space_quad_objective_value = 0;
+  bool feasible = mipsolver.solutionFeasible(
+      mipsolver.orig_model_, original_space_solution.col_value,
+      &original_space_solution.row_value, original_space_violation,
+      original_space_quad_objective_value);
   double bound_violation_ = 0;
   double row_violation_ = 0;
   double integrality_violation_ = 0;
-  HighsCDouble mipsolver_quad_objective_value = 0;
-  bool feasible = mipsolver.solutionFeasible(
-      mipsolver.orig_model_, solution.col_value, &solution.row_value,
-      bound_violation_, row_violation_, integrality_violation_,
-      mipsolver_quad_objective_value);
-  double mipsolver_objective_value = double(mipsolver_quad_objective_value);
+  original_space_violation.copy(bound_violation_, row_violation_,
+                                integrality_violation_);
+  original_space_objective_value = double(original_space_quad_objective_value);
   if (!feasible && allow_try_again) {
     // printf(
-    //     "trying to repair sol that is violated by %.12g bounds, %.12g "
-    //     "integrality, %.12g rows\n",
-    //     bound_violation_, integrality_violation_, row_violation_);
+    //     "trying to repair sol that is violated by %.12g bounds, %.12g rows,
+    //     %.12g "integrality\n", bound_violation_, row_violation_,
+    //     integrality_violation_);
     HighsLp fixedModel = *mipsolver.orig_model_;
     fixedModel.integrality_.clear();
     for (HighsInt i = 0; i != mipsolver.orig_model_->num_col_; ++i) {
       if (mipsolver.orig_model_->integrality_[i] == HighsVarType::kInteger) {
-        double solval = std::round(solution.col_value[i]);
+        double solval = std::round(original_space_solution.col_value[i]);
         fixedModel.col_lower_[i] = std::max(fixedModel.col_lower_[i], solval);
         fixedModel.col_upper_[i] = std::min(fixedModel.col_upper_[i], solval);
       }
@@ -1258,20 +1437,50 @@ try_again:
     // HiPO or IPX to solve an LP without a basis, use simplex
     tmpSolver.setOptionValue("solver", kSimplexString);
     tmpSolver.optimizeLp();
+    if (use_presolve &&
+        tmpSolver.getModelStatus() == HighsModelStatus::kSolveError) {
+      tmpSolver.setOptionValue("presolve", kHighsOffString);
+      tmpSolver.optimizeLp();
+    }
     this->total_repair_lp_iterations +=
         tmpSolver.getInfo().simplex_iteration_count;
     if (tmpSolver.getInfo().primal_solution_status == kSolutionStatusFeasible) {
       this->total_repair_lp_feasible++;
-      solution = tmpSolver.getSolution();
+      original_space_solution = tmpSolver.getSolution();
+      calculateRowValuesQuad(*mipsolver.orig_model_,
+                             original_space_solution.col_value,
+                             original_space_solution.row_value);
       allow_try_again = false;
       goto try_again;
     }
   }
-
-  const double transformed_solobj =
+  // Determine the objective used by the MIP solver in the reduced
+  // space - being the objective for the reduced problem scaled by the
+  // sense (since the MIP solver only minimizes) less the offset for
+  // the reduced problem
+  mipsolver_reduced_objective_value =
       static_cast<double>(static_cast<HighsInt>(mipsolver.orig_model_->sense_) *
-                              mipsolver_quad_objective_value -
+                              original_space_quad_objective_value -
                           mipsolver.model_->offset_);
+
+  return feasible;
+}
+
+double HighsMipSolverData::transformNewIntegerFeasibleSolution(
+    const std::vector<double>& sol,
+    const bool possibly_store_as_new_incumbent) {
+  double original_space_objective_value;
+  MipViolation original_space_violation;
+  HighsSolution solution;
+  double mipsolver_reduced_objective_value;
+  bool feasible = feasibleInOriginalSpace(
+      sol, mipsolver_reduced_objective_value, solution,
+      original_space_objective_value, original_space_violation);
+  double bound_violation_ = 0;
+  double row_violation_ = 0;
+  double integrality_violation_ = 0;
+  original_space_violation.copy(bound_violation_, row_violation_,
+                                integrality_violation_);
 
   // Possible MIP solution callback
   if (!mipsolver.submip && feasible && mipsolver.callback_->user_callback &&
@@ -1279,14 +1488,16 @@ try_again:
     mipsolver.callback_->clearHighsCallbackOutput();
     mipsolver.callback_->data_out.mip_solution = solution.col_value;
     const bool interrupt = interruptFromCallbackWithData(
-        kCallbackMipSolution, mipsolver_objective_value, "Feasible solution");
+        kCallbackMipSolution, original_space_objective_value,
+        "Feasible solution");
     assert(!interrupt);
   }
 
-  // Catch the case where the repaired solution now has worse objective
-  // than the current stored solution
-  if (transformed_solobj >= upper_bound && !sol.empty()) {
-    return transformed_solobj;
+  // Catch the case where the repaired solution now has worse
+  // objective (as used by the MIP solver in the reduced space) than
+  // the current stored solution
+  if (mipsolver_reduced_objective_value >= upper_bound && !sol.empty()) {
+    return mipsolver_reduced_objective_value;
   }
 
   if (possibly_store_as_new_incumbent) {
@@ -1295,13 +1506,13 @@ try_again:
     if (feasible) {
       // if (!allow_try_again)
       //   printf("repaired solution with value %g\n",
-      //   mipsolver_objective_value);
+      //   original_space_objective_value);
       // store
       mipsolver.row_violation_ = row_violation_;
       mipsolver.bound_violation_ = bound_violation_;
       mipsolver.integrality_violation_ = integrality_violation_;
       mipsolver.solution_ = std::move(solution.col_value);
-      mipsolver.solution_objective_ = mipsolver_objective_value;
+      mipsolver.solution_objective_ = original_space_objective_value;
     } else {
       bool currentFeasible =
           mipsolver.solution_objective_ != kHighsInf &&
@@ -1311,11 +1522,8 @@ try_again:
               mipsolver.options_mip_->mip_feasibility_tolerance &&
           mipsolver.row_violation_ <=
               mipsolver.options_mip_->mip_feasibility_tolerance;
-      highsLogUser(mipsolver.options_mip_->log_options, HighsLogType::kWarning,
-                   "Solution with objective %g has untransformed violations: "
-                   "bound = %.4g; integrality = %.4g; row = %.4g\n",
-                   mipsolver_objective_value, bound_violation_,
-                   integrality_violation_, row_violation_);
+      original_space_violation.log(mipsolver.options_mip_->log_options,
+                                   original_space_objective_value, "Solution");
       if (!currentFeasible) {
         // if the current incumbent is non existent or also not feasible we
         // still store the new one
@@ -1323,7 +1531,7 @@ try_again:
         mipsolver.bound_violation_ = bound_violation_;
         mipsolver.integrality_violation_ = integrality_violation_;
         mipsolver.solution_ = std::move(solution.col_value);
-        mipsolver.solution_objective_ = mipsolver_objective_value;
+        mipsolver.solution_objective_ = original_space_objective_value;
       }
 
       // return infinity so that it is not used for bounding
@@ -1331,8 +1539,11 @@ try_again:
     }
   }
 
-  // return the objective value in the transformed space
-  return transformed_solobj;
+  // Return the objective used by the MIP solver in the reduced space
+  // - being the objective for the reduced problem scaled by the sense
+  // (since the MIP solver only minimizes) less the offset for the
+  // reduced problem
+  return mipsolver_reduced_objective_value;
 }
 
 double HighsMipSolverData::percentageInactiveIntegers() const {
@@ -1361,7 +1572,7 @@ void HighsMipSolverData::performRestart() {
   HighsInt numLpRows = getLp().getLp().num_row_;
   HighsInt numModelRows = mipsolver.numRow();
   HighsInt numCuts = numLpRows - numModelRows;
-  if (numCuts > 0) postSolveStack.appendCutsToModel(numCuts);
+  postSolveStack.appendCutsToModel(numCuts);
   auto integrality = std::move(presolvedModel.integrality_);
   double offset = presolvedModel.offset_;
   presolvedModel = getLp().getLp();
@@ -1377,18 +1588,19 @@ void HighsMipSolverData::performRestart() {
     // if we have a basis after solving the root LP, we expand it to the
     // original space so that it can be used for constructing a starting basis
     // for the presolved model after the restart
-    root_basis.col_status.resize(postSolveStack.getOrigNumCol());
-    root_basis.row_status.resize(postSolveStack.getOrigNumRow(),
+    root_basis.col_status.resize(postSolveStack.getNextColIndex());
+    root_basis.row_status.resize(postSolveStack.getNextRowIndex(),
                                  HighsBasisStatus::kBasic);
     root_basis.valid = true;
     root_basis.useful = true;
 
-    for (HighsInt i = 0; i < mipsolver.numCol(); ++i)
+    for (HighsInt i = 0; i < static_cast<HighsInt>(basis.col_status.size());
+         ++i)
       root_basis.col_status[postSolveStack.getOrigColIndex(i)] =
           basis.col_status[i];
 
-    HighsInt numRow = basis.row_status.size();
-    for (HighsInt i = 0; i < numRow; ++i)
+    for (HighsInt i = 0; i < static_cast<HighsInt>(basis.row_status.size());
+         ++i)
       root_basis.row_status[postSolveStack.getOrigRowIndex(i)] =
           basis.row_status[i];
 
@@ -1508,13 +1720,13 @@ void HighsMipSolverData::basisTransfer() {
     firstrootbasis.alien = true;
     firstrootbasis.useful = true;
 
-    for (HighsInt i = 0; i < numRow; ++i) {
+    for (HighsInt i : postSolveStack.getOrigRows()) {
       HighsBasisStatus status =
           mipsolver.rootbasis->row_status[postSolveStack.getOrigRowIndex(i)];
       firstrootbasis.row_status[i] = status;
     }
 
-    for (HighsInt i = 0; i < numCol; ++i) {
+    for (HighsInt i : postSolveStack.getOrigCols()) {
       HighsBasisStatus status =
           mipsolver.rootbasis->col_status[postSolveStack.getOrigColIndex(i)];
       firstrootbasis.col_status[i] = status;
@@ -1544,8 +1756,9 @@ bool HighsMipSolverData::addIncumbent(const std::vector<double>& sol,
   const bool possibly_store_as_new_incumbent = solobj < upper_bound;
   const bool get_transformed_solution =
       possibly_store_as_new_incumbent || execute_mip_solution_callback;
-  // Get the transformed objective and solution if required
-  const double transformed_solobj =
+  // Get the objective used by the MIP solver in the reduced space and
+  // solution if required
+  const double mipsolver_reduced_objective_value =
       get_transformed_solution ? transformNewIntegerFeasibleSolution(
                                      sol, possibly_store_as_new_incumbent)
                                : 0;
@@ -1563,14 +1776,15 @@ bool HighsMipSolverData::addIncumbent(const std::vector<double>& sol,
     if (possibly_store_as_new_incumbent)
       ss << highsFormatToString(
           "; TransObj = %15.8g; TransObj-UB = %11.4g; TransSolobj < UB %s",
-          transformed_solobj, transformed_solobj - upper_bound,
-          transformed_solobj < upper_bound ? "T" : "F");
+          mipsolver_reduced_objective_value,
+          mipsolver_reduced_objective_value - upper_bound,
+          mipsolver_reduced_objective_value < upper_bound ? "T" : "F");
     highsLogUser(mipsolver.options_mip_->log_options, HighsLogType::kInfo,
                  "%s\n", ss.str().c_str());
     fflush(stdout);
   }
   if (possibly_store_as_new_incumbent) {
-    solobj = transformed_solobj;
+    solobj = mipsolver_reduced_objective_value;
     if (solobj >= upper_bound) return false;
 
     double prev_upper_bound = upper_bound;
@@ -1984,8 +2198,8 @@ static void clockOff(HighsProfiling* profiling) {
 }
 
 void HighsMipSolverData::evaluateRootNode(HighsMipWorker& worker) {
-  const bool compute_analytic_centre = true;
-  if (!compute_analytic_centre) printf("NOT COMPUTING ANALYTIC CENTRE!\n");
+  const bool compute_analytic_centre =
+      mipsolver.options_mip_->mip_find_analytic_centre;
   HighsInt maxSepaRounds = mipsolver.submip ? 5 : kHighsIInf;
   if (numRestarts == 0)
     maxSepaRounds =
@@ -2282,8 +2496,9 @@ restart:
       double nextprogress = (1.0 - alpha) * smoothprogress + alpha * progress;
 
       if (nextprogress < smoothprogress * 1.01 &&
-          (getLp().getObjective() - firstlpsolobj) <=
-              (rootlpsolobj - firstlpsolobj) * 1.001)
+          (getLp().getObjective() - firstlpsolobj <=
+               (rootlpsolobj - firstlpsolobj) * 1.001 ||
+           getLp().getObjective() - rootlpsolobj < 0.0001 * feastol))
         ++stall;
       else {
         stall = 0;
@@ -2543,9 +2758,12 @@ restart:
     }
 
     // add the root node to the nodequeue to initialize the search
-    nodequeue.emplaceNode(
-        std::vector<HighsDomainChange>(), std::vector<HighsInt>(), lower_bound,
-        getLp().computeBestEstimate(worker.getPseudocost()), 1);
+    const double estimate =
+        getLp().scaledOptimal(status)
+            ? getLp().computeBestEstimate(worker.getPseudocost())
+            : lower_bound;
+    nodequeue.emplaceNode(std::vector<HighsDomainChange>(),
+                          std::vector<HighsInt>(), lower_bound, estimate, 1);
   }
   // End of HighsMipSolverData::evaluateRootNode()
   clockOff(profiling);
@@ -2744,19 +2962,19 @@ void HighsMipSolverData::updateLowerBound(double new_lower_bound,
                              upper_bound, check_bound_change, check_prev_data);
 }
 
-// Interface to callbackAction, with mipsolver_objective_value since
+// Interface to callbackAction, with original_space_objective_value since
 // incumbent value (mipsolver.solution_objective_) is not right for
 // callback_type = kCallbackMipSolution
 
 void HighsMipSolverData::setCallbackDataOut(
-    const double mipsolver_objective_value) const {
+    const double original_space_objective_value) const {
   double dual_bound;
   double primal_bound;
   double mip_rel_gap;
   limitsToBounds(dual_bound, primal_bound, mip_rel_gap);
   mipsolver.callback_->data_out.running_time = mipsolver.timer_.read();
   mipsolver.callback_->data_out.objective_function_value =
-      mipsolver_objective_value;
+      original_space_objective_value;
   mipsolver.callback_->data_out.mip_node_count = mipsolver.mipdata_->num_nodes;
   mipsolver.callback_->data_out.mip_total_lp_iterations =
       mipsolver.mipdata_->total_lp_iterations;
@@ -2766,16 +2984,16 @@ void HighsMipSolverData::setCallbackDataOut(
 }
 
 bool HighsMipSolverData::interruptFromCallbackWithData(
-    const int callback_type, const double mipsolver_objective_value,
-    const std::string message) const {
+    const int callback_type, const double original_space_objective_value,
+    const std::string& message) const {
   if (!mipsolver.callback_->callbackActive(callback_type)) return false;
   assert(!mipsolver.submip);
-  setCallbackDataOut(mipsolver_objective_value);
+  setCallbackDataOut(original_space_objective_value);
   return mipsolver.callback_->callbackAction(callback_type, message);
 }
 
 void HighsMipSolverData::queryExternalSolution(
-    const double mipsolver_objective_value,
+    const double original_space_objective_value,
     const ExternalMipSolutionQueryOrigin external_solution_query_origin) {
   assert(!mipsolver.submip);
   if (external_solution_query_origin != kExternalMipSolutionQueryOriginBeforeDive)
@@ -2784,7 +3002,7 @@ void HighsMipSolverData::queryExternalSolution(
   const bool use_callback =
       callback->user_callback && callback->active[kCallbackMipUserSolution];
   if (use_callback) {
-    setCallbackDataOut(mipsolver_objective_value);
+    setCallbackDataOut(original_space_objective_value);
     callback->data_out.external_solution_query_origin =
         external_solution_query_origin;
     callback->clearHighsCallbackInput();
@@ -2811,31 +3029,32 @@ void HighsMipSolverData::queryExternalSolution(
       // (reduced_c)^T(reduced_x) = original_sense*[original_offset +
       // (original_c)^T(original_x) - reduced_offset]
       const auto& user_solution = callback->data_in.user_solution;
+      MipViolation original_space_violation;
+      HighsCDouble user_solution_quad_objective_value = 0;
+      const bool feasible = mipsolver.solutionFeasible(
+          mipsolver.orig_model_, user_solution, nullptr,
+          original_space_violation, user_solution_quad_objective_value);
       double bound_violation_ = 0;
       double row_violation_ = 0;
       double integrality_violation_ = 0;
-      HighsCDouble user_solution_quad_objective_value = 0;
-      const bool feasible = mipsolver.solutionFeasible(
-          mipsolver.orig_model_, user_solution, nullptr, bound_violation_,
-          row_violation_, integrality_violation_,
-          user_solution_quad_objective_value);
-      double user_solution_objective_value =
-          double(user_solution_quad_objective_value);
+      original_space_violation.copy(bound_violation_, row_violation_,
+                                    integrality_violation_);
       if (!feasible) {
-        highsLogUser(
-            mipsolver.options_mip_->log_options, HighsLogType::kWarning,
-            "User-supplied solution has with objective %g has violations: "
-            "bound = %.4g; integrality = %.4g; row = %.4g\n",
-            user_solution_objective_value, bound_violation_,
-            integrality_violation_, row_violation_);
+        original_space_violation.log(mipsolver.options_mip_->log_options,
+                                     double(user_solution_quad_objective_value),
+                                     "User-supplied solution");
         return;
       }
       std::vector<double> reduced_user_solution;
       reduced_user_solution =
           postSolveStack.getReducedPrimalSolution(user_solution);
+      const double reduced_user_solution_objective_value =
+          double(HighsInt(mipsolver.orig_model_->sense_) *
+                     user_solution_quad_objective_value -
+                 mipsolver.model_->offset_);
       const bool print_display_line = true;
       const bool is_user_solution = true;
-      addIncumbent(reduced_user_solution, user_solution_objective_value,
+      addIncumbent(reduced_user_solution, reduced_user_solution_objective_value,
                    kSolutionSourceUserSolution, print_display_line,
                    is_user_solution);
     }
@@ -2864,6 +3083,37 @@ bool HighsMipSolverData::terminatorTerminated() const {
 void HighsMipSolverData::terminatorReport() const {
   if (this->terminatorActive())
     mipsolver.terminator_.report(mipsolver.options_mip_->log_options);
+}
+
+void HighsMipSolverData::reportOriginalPresolvedCol(
+    const HighsInt original_col,
+    const std::vector<double>& presolved_solution) {
+  if (original_col < 0 || original_col >= mipsolver.orig_model_->num_col_)
+    return;
+  // Find this column in the presolved model
+  HighsInt presolved_col = postSolveStack.getPresolvedColumnIndex(original_col);
+  printf("Original col = %d (%s) [%g, %g] %s", int(original_col),
+         mipsolver.orig_model_->col_names_[original_col].c_str(),
+         mipsolver.orig_model_->col_lower_[original_col],
+         mipsolver.orig_model_->col_upper_[original_col],
+         mipsolver.orig_model_->integrality_[original_col] ==
+                 HighsVarType::kContinuous
+             ? "Continuous"
+             : "Discrete");
+  if (presolved_col > 0) {
+    printf("; Presolved col = %d (%s) [%g, %g] %s has value %g\n",
+           int(presolved_col),
+           mipsolver.model_->col_names_[presolved_col].c_str(),
+           mipsolver.model_->col_lower_[presolved_col],
+           mipsolver.model_->col_upper_[presolved_col],
+           mipsolver.model_->integrality_[presolved_col] ==
+                   HighsVarType::kContinuous
+               ? "Continuous"
+               : "Discrete",
+           presolved_solution[presolved_col]);
+  } else {
+    printf("; Not in presolved model\n");
+  }
 }
 
 static double possInfRelDiff(const double v0, const double v1,
@@ -2955,46 +3205,42 @@ void HighsMipSolverData::updatePrimalDualIntegral(const double from_lower_bound,
       }
     }
   }
-  if (pdi.value > -kHighsInf) {
-    // updatePrimalDualIntegral has been called previously, so can
-    // usually test housekeeping, even if gap is still inf
-    //
-    // The one case where the checking can't be done comes after restart, where
-    // the
-    //
-    if (check_prev_data) {
-      // These housekeeping tests check that the previous saved
-      // lower/upper bounds and gap are very close to the "from"
-      // lower/upper bounds and corresponding gap. They are usually
-      // identical, but rounding error can occur when passing through
-      // reset, when the old/new offsets are added/subtracted from the
-      // bounds due to changes in offset during presolve.
-      const double lb_inconsistency =
-          possInfRelDiff(from_lb, pdi.prev_lb, pdi.prev_lb);
-      const bool lb_consistent = lb_inconsistency < 1e-12;
-      const double ub_inconsistency =
-          possInfRelDiff(from_ub, pdi.prev_ub, pdi.prev_ub);
-      const bool ub_consistent = ub_inconsistency < 1e-12;
-      const double gap_inconsistency =
-          possInfRelDiff(from_gap, pdi.prev_gap, 1.0);
-      const bool gap_consistent = gap_inconsistency < 1e-12;
-      assert(lb_consistent);
-      assert(ub_consistent);
-      assert(gap_consistent);
-    }
-    if (to_gap < kHighsInf) {
-      double time = mipsolver.timer_.read();
-      if (from_gap < kHighsInf) {
-        // Need to update the P-D integral
-        double time_diff = time - pdi.prev_time;
-        assert(time_diff >= 0);
-        pdi.value += time_diff * pdi.prev_gap;
-      }
-      pdi.prev_time = time;
-    }
-  } else {
+  if (pdi.value <= -kHighsInf) {
+    // First call, so zero the P-D integral and no housekeeping to
+    // test
     pdi.value = 0;
+    pdi.prev_gap = 1.0;
+  } else if (check_prev_data) {
+    // updatePrimalDualIntegral has been called previously, so can
+    // test housekeeping, except after restart
+    //
+    // These housekeeping tests check that the previous saved
+    // lower/upper bounds and gap are very close to the "from"
+    // lower/upper bounds and corresponding gap. They are usually
+    // identical, but rounding error can occur when passing through
+    // reset, when the old/new offsets are added/subtracted from the
+    // bounds due to changes in offset during presolve.
+    const double lb_inconsistency =
+        possInfRelDiff(from_lb, pdi.prev_lb, pdi.prev_lb);
+    const bool lb_consistent = lb_inconsistency < 1e-12;
+    const double ub_inconsistency =
+        possInfRelDiff(from_ub, pdi.prev_ub, pdi.prev_ub);
+    const bool ub_consistent = ub_inconsistency < 1e-12;
+    const double gap_inconsistency =
+        possInfRelDiff(from_gap, pdi.prev_gap, 1.0);
+    const bool gap_consistent = gap_inconsistency < 1e-12;
+    assert(lb_consistent);
+    assert(ub_consistent);
+    assert(gap_consistent);
   }
+  // Update the P-D integral using the gap capped at 1, so an infinite
+  // gap (no incumbent, no lower bound, or gap bigger than 1)
+  // contributes 1
+  double time = mipsolver.timer_.read();
+  double time_diff = time - pdi.prev_time;
+  assert(time_diff >= 0);
+  pdi.value += time_diff * std::min(pdi.prev_gap, 1.0);
+  pdi.prev_time = time;
   pdi.prev_lb = to_lb;
   pdi.prev_ub = to_ub;
   pdi.prev_gap = to_gap;
@@ -3033,7 +3279,7 @@ HighsModelStatus HighsTerminator::terminationStatus() const {
   return HighsModelStatus::kNotset;
 }
 
-void HighsTerminator::report(const HighsLogOptions log_options) const {
+void HighsTerminator::report(const HighsLogOptions& log_options) const {
   highsLogUser(log_options, HighsLogType::kInfo, "\nTerminator:        ");
   for (HighsInt instance = 0; instance < this->num_instance; instance++)
     highsLogUser(log_options, HighsLogType::kInfo, " %20d",

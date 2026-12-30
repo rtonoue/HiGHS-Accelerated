@@ -178,7 +178,7 @@ class Problem {
     // If we are relaxing continuous variables, an equality needs to be split
     // into Gte and Lte.
     if (relax_continuous > 0 && sense == RowType::Equal)
-      if (std::any_of(rowVarIdxs, rowVarIdxs + numCoeffs, [&](double varIdx) {
+      if (std::any_of(rowVarIdxs, rowVarIdxs + numCoeffs, [&](int varIdx) {
             return vars[varIdx].vartype == VarType::Continuous;
           })) {
         addConstraint(RowType::Gte, rhs, numCoeffs, rowVarIdxs, rowCoeffs,
@@ -378,7 +378,7 @@ class JumpMove {
     //        lower,
     //        upper, problem.vars[varIdx].coeffs.size());
 
-const bool integer = problem.vars[varIdx].vartype == VarType::Integer;
+    const bool integer = problem.vars[varIdx].vartype == VarType::Integer;
     const double inf = std::numeric_limits<double>::infinity();
     for (const auto& cell : problem.vars[varIdx].coeffs) {
       const auto& constraint = problem.constraints[cell.idx];
@@ -387,7 +387,6 @@ const bool integer = problem.vars[varIdx].vartype == VarType::Integer;
       const double inv = 1.0 / cell.coeff;
       const double endpoint = inv * (constraint.rhs - residual);
       const auto addInterval = [&](double first, double second) {
-        if (first > second) return;
         if (first > currentValue) {
           currentSlope -= constraint.weight;
           if (first < upper)
@@ -400,35 +399,23 @@ const bool integer = problem.vars[varIdx].vartype == VarType::Integer;
         }
       };
 
-      // With a finite residual and finite nonzero reciprocal, the
-      // unbounded endpoint stays infinite, including after rounding.
-      // Preserve the original endpoint order for negative coefficients.
-      if (constraint.sense != RowType::Equal && std::isfinite(residual) &&
-          std::isfinite(inv) && inv != 0.0 && std::isfinite(equalityTolerance)) {
-        const double unbounded = std::copysign(inf, inv);
-        if (constraint.sense == RowType::Lte)
-          addInterval(-unbounded, integer ? std::floor(endpoint + equalityTolerance)
-                                          : endpoint);
-        else
-          addInterval(integer ? std::ceil(endpoint - equalityTolerance)
-                              : endpoint, unbounded);
-        continue;
-      }
-
-      // Equalities contribute three intervals in this order.
-      const auto fullInterval = [&](double lb, double ub) {
-        double first = inv * (lb - residual);
-        double second = inv * (ub - residual);
+      // A negative coefficient reverses the endpoints before rounding.
+      // An equality contributes the <= side first, then the >= side.
+      const bool negative = cell.coeff < 0.;
+      const auto addSide = [&](bool le) {
+        const bool upperBounded = le != negative;
+        const double other =
+            inv * ((le ? -inf : inf) - residual);
+        double first = upperBounded ? other : endpoint;
+        double second = upperBounded ? endpoint : other;
         if (integer) {
           first = std::ceil(first - equalityTolerance);
           second = std::floor(second + equalityTolerance);
         }
         addInterval(first, second);
       };
-      if (constraint.sense != RowType::Gte) fullInterval(-inf, constraint.rhs);
-      if (constraint.sense == RowType::Equal)
-        fullInterval(constraint.rhs, constraint.rhs);
-      if (constraint.sense != RowType::Lte) fullInterval(constraint.rhs, inf);
+      if (constraint.sense != RowType::Gte) addSide(true);
+      if (constraint.sense != RowType::Lte) addSide(false);
     }
 
     if (std::isfinite(lower)) {
@@ -461,6 +448,9 @@ const bool integer = problem.vars[varIdx].vartype == VarType::Integer;
       if (eq(bestValue, varIncumbentValue, equalityTolerance) ||
           (!eq(currentValue, varIncumbentValue, equalityTolerance) &&
            currentScore < bestScore)) {
+        // Different to everywhere else (!)
+        // Here the score represents infeasibility (not improvement)
+        // Hence the minimization
         bestScore = currentScore;
         bestValue = currentValue;
       }
@@ -557,7 +547,7 @@ class FeasibilityJumpSolver {
   }
 
   int solve(double* initialValues,
-            std::function<CallbackControlFlow(FJStatus)> callback) {
+            const std::function<CallbackControlFlow(FJStatus)>& callback) {
     assert(callback);
     highsLogDev(logOptions, HighsLogType::kInfo,
                 FJ_LOG_PREFIX
@@ -606,6 +596,9 @@ class FeasibilityJumpSolver {
       if (problem.vars.size() == 0) break;
 
       uint32_t var = selectVariable();
+      if (var == UINT_MAX) {
+        break;
+      }
       doVariableMove(var);
     }
 
@@ -660,7 +653,6 @@ class FeasibilityJumpSolver {
           bestVar = varIdx;
         }
       }
-      assert(bestVar != UINT_MAX);
       return bestVar;
     }
 
@@ -711,7 +703,8 @@ class FeasibilityJumpSolver {
       dt += problem.vars.size();
       for (size_t varIdx = 0; varIdx < problem.vars.size(); varIdx += 1)
         forEachMove(varIdx, [&](Move& move) {
-          move.score += weightUpdateIncrement *
+          // -= to align objective minimization with score maximization
+          move.score -= weightUpdateIncrement *
                         problem.vars[varIdx].objectiveCoeff *
                         move.shift;
           needsRefresh |= !(move.score <= 0.);
@@ -846,7 +839,7 @@ class FeasibilityJumpSolver {
     if (var.uniqueRows && jumpMove.endpoint(problem, varIdx, newValue, next.value)) {
       next.shift = next.value - newValue;
       next.score = 0.0;
-      next.score += objectiveWeight * var.objectiveCoeff * next.shift;
+      next.score -= objectiveWeight * var.objectiveCoeff * next.shift;
       totalEffort += problem.setValueWithCoeff(
           varIdx, newValue,
           [&](Constraint& row, double oldLhs, double newCost, double coeff) {
@@ -906,7 +899,8 @@ class FeasibilityJumpSolver {
     forEachMove(varIdx, [&](Move& move) {
       move.shift = move.value - problem.incumbentAssignment[varIdx];
       move.score = 0.0;
-      move.score += objectiveWeight * problem.vars[varIdx].objectiveCoeff *
+      // -= to align objective minimization with score maximization
+      move.score -= objectiveWeight * problem.vars[varIdx].objectiveCoeff *
                     move.shift;
 
       for (auto& cell : problem.vars[varIdx].coeffs) {
@@ -924,8 +918,9 @@ class FeasibilityJumpSolver {
     updateGoodMoves(varIdx);
   }
 
-  bool user_terminate(std::function<CallbackControlFlow(FJStatus)> callback,
-                      double* solution) {
+  bool user_terminate(
+      const std::function<CallbackControlFlow(FJStatus)>& callback,
+      double* solution) {
     const int CALLBACK_EFFORT = 500000;  // Originally 500000
     if (solution != nullptr ||
         totalEffort - effortAtLastCallback > CALLBACK_EFFORT) {

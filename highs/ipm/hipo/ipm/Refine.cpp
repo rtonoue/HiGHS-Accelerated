@@ -13,16 +13,16 @@ void Solver::refine(NewtonDir& delta) {
   // compute the residuals of the linear system in it_->ires
   clock.start();
   it_->residuals6x6(delta);
-  info_.residual_time += clock.stop();
+  info_.times[kRefinementResTime] += clock.stop();
 
   clock.start();
   double omega = computeOmega(delta);
-  info_.omega_time += clock.stop();
+  info_.times[kRefinementOmegaTime] += clock.stop();
 
   double old_omega{};
 
-  for (Int iter = 0; iter < kMaxIterRefine; ++iter) {
-    if (omega < kTolRefine) break;
+  for (Int iter = 0; iter < kRefineMaxIter; ++iter) {
+    if (omega < kRefineTol) break;
 
     correction.clear();
     solve6x6(correction, it_->ires);
@@ -32,13 +32,13 @@ void Solver::refine(NewtonDir& delta) {
 
     clock.start();
     it_->residuals6x6(temp);
-    info_.residual_time += clock.stop();
+    info_.times[kRefinementResTime] += clock.stop();
 
     old_omega = omega;
 
     clock.start();
     omega = computeOmega(temp);
-    info_.omega_time += clock.stop();
+    info_.times[kRefinementOmegaTime] += clock.stop();
 
     if (omega < old_omega) {
       delta = temp;
@@ -64,8 +64,9 @@ static void updateOmega(double tau, double& omega1, double& omega2, double num,
 }
 
 double Solver::computeOmega(const NewtonDir& delta) const {
-  // Evaluate iterative refinement progress. Based on "Solving sparse linear
-  // systems with sparse backward error", Arioli, Demmel, Duff.
+  // Evaluate iterative refinement progress, following the algorithms in
+  // "Solving sparse linear systems with sparse backward error", Arioli, Demmel,
+  // Duff.
 
   // Compute |A| * |dx| and |A^T| * |dy|
   std::vector<double> abs_prod_A(m_);

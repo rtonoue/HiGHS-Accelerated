@@ -41,7 +41,10 @@ HighsStatus solveLpHiPdlp(const HighsOptions& options, HighsTimer& timer,
   PDLPSolver pdlp;
 
   // 0. Set up logger and params
-  pdlp.setup(options, timer);
+  if (pdlp.setup(options, timer, callback) != HighsStatus::kOk) {
+    model_status = HighsModelStatus::kSolveError;
+    return HighsStatus::kError;
+  }
 
   // 1. Pass the LP to be solved
   pdlp.passLp(&lp);
@@ -119,13 +122,18 @@ HighsStatus solveLpHiPdlp(const HighsOptions& options, HighsTimer& timer,
       model_status = HighsModelStatus::kTimeLimit;
       break;
     }
+    case TerminationStatus::INTERRUPT: {
+      model_status = HighsModelStatus::kInterrupt;
+      break;
+    }
     default:
       assert(termination_status == TerminationStatus::ERROR);
       return HighsStatus::kError;
   }
   assert(termination_status == TerminationStatus::OPTIMAL ||
          termination_status == TerminationStatus::MAXITER ||
-         termination_status == TerminationStatus::TIMEOUT);
+         termination_status == TerminationStatus::TIMEOUT ||
+         termination_status == TerminationStatus::INTERRUPT);
   // highs_solution.col_value = x;
   // highs_solution.col_value.resize(lp.num_col_);
   // highs_solution.row_dual = y;

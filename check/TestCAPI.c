@@ -12,6 +12,13 @@
 const HighsInt dev_run = 0;
 const double double_equal_tolerance = 1e-5;
 
+typedef struct CHessian {
+  HighsInt dim_;
+  HighsInt* start_;
+  HighsInt* index_;
+  double* value_;
+} CHessian;
+
 void checkGetCallbackDataOutPointer(const HighsCallbackDataOut* data_out,
                                     const char* name, HighsInt valid) {
   const void* name_p = Highs_getCallbackDataOutItem(data_out, name);
@@ -198,6 +205,47 @@ static void userCallback(const int callback_type, const char* message,
   }
 }
 
+static HighsInt cCallHessian(const HighsInt call_type,
+                             const HighsInt* x_num_entries,
+                             const HighsInt* x_index, const double* x_value,
+                             HighsInt* hessian_x_num_entries,
+                             HighsInt* hessian_x_index, double* hessian_x_value,
+                             void* hessian_p) {
+  assert(kHighsHessianOracleCallTypeMin <= call_type &&
+         call_type <= kHighsHessianOracleCallTypeMax);
+  CHessian hessian = *(CHessian*)hessian_p;
+
+  if (call_type == kHighsHessianOracleCallTypeEntry) {
+    return -1;
+  } else if (call_type == kHighsHessianOracleCallTypeColumn) {
+    return -1;
+  } else {
+    assert(x_index == NULL || *x_num_entries >= 0);
+    assert(hessian_x_index == NULL);
+    assert(hessian_x_value != NULL);
+    if (x_index == NULL) {
+      // Simple product with full vector x, full vector q_x
+      for (HighsInt iCol = 0; iCol < hessian.dim_; iCol++)
+        for (HighsInt iEl = hessian.start_[iCol];
+             iEl < hessian.start_[iCol + 1]; iEl++) {
+          HighsInt iRow = hessian.index_[iEl];
+          hessian_x_value[iRow] += hessian.value_[iEl] * x_value[iCol];
+        }
+    } else {
+      // x is scattered with x_num_entries entries in rows x_index
+      for (HighsInt iX = 0; iX < *x_num_entries; iX++) {
+        HighsInt iCol = x_index[iX];
+        for (HighsInt iEl = hessian.start_[iCol];
+             iEl < hessian.start_[iCol + 1]; iEl++) {
+          HighsInt iRow = hessian.index_[iEl];
+          hessian_x_value[iRow] += hessian.value_[iEl] * x_value[iCol];
+        }
+      }
+    }
+  }
+  return 0;
+};
+
 HighsInt highsIntArraysEqual(const HighsInt dim, const HighsInt* array0,
                              const HighsInt* array1) {
   for (HighsInt ix = 0; ix < dim; ix++)
@@ -263,6 +311,119 @@ void createBlendingLp(void* highs) {
 }
 
 // Test methods
+// Data shared with userSolutionCallback via user_callback_data
+typedef struct {
+  HighsInt num_col;
+  double values[30];
+  HighsInt num_queries;
+  HighsInt interrupted;
+  double primal_bound_at_interrupt;
+} UserSolutionData;
+
+static void userSolutionCallback(const int callback_type, const char* message,
+                                 const HighsCallbackDataOut* data_out,
+                                 HighsCallbackDataIn* data_in,
+                                 void* user_callback_data) {
+  UserSolutionData* data = (UserSolutionData*)user_callback_data;
+  if (callback_type == kHighsCallbackCallbackMipUserSolution) {
+    data->num_queries++;
+    if (data->num_queries == 1) {
+      // Hand HiGHS a known feasible solution at the first query
+      HighsInt return_status = Highs_setCallbackSolution(
+          data_in, data->num_col, data->values);
+      assert(return_status == kHighsStatusOk);
+    }
+  } else if (callback_type == kHighsCallbackMipInterrupt) {
+    // Stop at the first interrupt check after the solution was handed over,
+    // before HiGHS can have found a feasible solution itself
+    if (data->num_queries < 1 || data->interrupted) return;
+    data->interrupted = 1;
+    data->primal_bound_at_interrupt = data_out->mip_primal_bound;
+    data_in->user_interrupt = 1;
+  }
+}
+
+void testCallbackUserSolution() {
+  // Market-split-style problem: minimize c^T x s.t. A x = b, x binary, with
+  // b = A x* for a random binary x*. With the primal heuristics off, HiGHS
+  // cannot find a feasible solution on its own before its first interrupt
+  // check, so an incumbent at that point can only be the user solution
+  const HighsInt num_col = 30;
+  const HighsInt num_row = 4;
+  const HighsInt num_nz = num_col * num_row;
+  double col_cost[30];
+  double col_lower[30];
+  double col_upper[30];
+  double row_lower[4] = {0, 0, 0, 0};
+  double row_upper[4];
+  HighsInt a_start[31];
+  HighsInt a_index[120];
+  double a_value[120];
+  HighsInt integrality[30];
+  double user_solution_objective = 0;
+  unsigned int state = 12345u;
+  UserSolutionData data = {0};
+  data.num_col = num_col;
+  for (HighsInt iCol = 0; iCol < num_col; iCol++) {
+    state = state * 1664525u + 1013904223u;
+    col_cost[iCol] = 1 + (state >> 8) % 100;
+    state = state * 1664525u + 1013904223u;
+    data.values[iCol] = (state >> 16) % 2;
+    user_solution_objective += col_cost[iCol] * data.values[iCol];
+    col_lower[iCol] = 0;
+    col_upper[iCol] = 1;
+    integrality[iCol] = kHighsVarTypeInteger;
+    a_start[iCol] = iCol * num_row;
+    for (HighsInt iRow = 0; iRow < num_row; iRow++) {
+      state = state * 1664525u + 1013904223u;
+      a_index[iCol * num_row + iRow] = iRow;
+      a_value[iCol * num_row + iRow] = (state >> 8) % 100;
+      row_lower[iRow] += a_value[iCol * num_row + iRow] * data.values[iCol];
+    }
+  }
+  a_start[num_col] = num_nz;
+  for (HighsInt iRow = 0; iRow < num_row; iRow++)
+    row_upper[iRow] = row_lower[iRow];
+
+  void* highs = Highs_create();
+  Highs_setBoolOptionValue(highs, "output_flag", dev_run);
+  Highs_setStringOptionValue(highs, "presolve", "off");
+  Highs_setBoolOptionValue(highs, "mip_heuristic_run_feasibility_jump", 0);
+  Highs_setDoubleOptionValue(highs, "mip_heuristic_effort", 0);
+  Highs_setDoubleOptionValue(highs, "time_limit", 10);
+  Highs_passMip(highs, num_col, num_row, num_nz, kHighsMatrixFormatColwise,
+                kHighsObjSenseMinimize, 0, col_cost, col_lower, col_upper,
+                row_lower, row_upper, a_start, a_index, a_value, integrality);
+  Highs_setCallback(highs, userSolutionCallback, &data);
+  Highs_startCallback(highs, kHighsCallbackCallbackMipUserSolution);
+  Highs_startCallback(highs, kHighsCallbackMipInterrupt);
+  Highs_run(highs);
+  HighsInt model_status = Highs_getModelStatus(highs);
+  HighsInt primal_solution_status = 0;
+  Highs_getIntInfoValue(highs, "primal_solution_status",
+                        &primal_solution_status);
+  double objective_function_value = Highs_getObjectiveValue(highs);
+  Highs_destroy(highs);
+
+  if (dev_run)
+    printf(
+        "User solution objective %g; primal bound at interrupt %g; model "
+        "status %d; primal solution status %d; objective %g\n",
+        user_solution_objective, data.primal_bound_at_interrupt,
+        (int)model_status, (int)primal_solution_status,
+        objective_function_value);
+  // The solution handed over at the first query must be HiGHS's incumbent
+  // (or something better) by the next interrupt check
+  assert(data.num_queries >= 1);
+  assert(data.interrupted);
+  assert(model_status == kHighsModelStatusInterrupt);
+  assert(data.primal_bound_at_interrupt <=
+         user_solution_objective + double_equal_tolerance);
+  assert(primal_solution_status == kHighsSolutionStatusFeasible);
+  assert(objective_function_value <=
+         user_solution_objective + double_equal_tolerance);
+}
+
 void versionApi() {
   if (dev_run) {
     printf("HiGHS version %s\n", Highs_version());
@@ -501,7 +662,7 @@ void minimalApiQp() {
   HighsInt a_index[2] = {0, 0};
   double a_value[2] = {1.0, 1.0};
 
-  // Start with triangular Hessian, then 
+  // Start with triangular Hessian, then
   HighsInt q_format = kHighsHessianFormatTriangular;
   HighsInt q_num_nz = 4;
   HighsInt q_start[3] = {0, 2, 3};
@@ -513,37 +674,38 @@ void minimalApiQp() {
   double* col_value = (double*)malloc(sizeof(double) * num_col);
 
   HighsInt model_status;
-  HighsInt return_status =
-    Highs_qpCall(num_col, num_row, num_nz, q_num_nz, a_format, q_format, sense, offset,
-		 col_cost, col_lower, col_upper, row_lower, row_upper, a_start, a_index,
-		 a_value, q_start, q_index, q_value, col_value, NULL, NULL, NULL, NULL,
-		 NULL, &model_status);
+  HighsInt return_status = Highs_qpCall(
+      num_col, num_row, num_nz, q_num_nz, a_format, q_format, sense, offset,
+      col_cost, col_lower, col_upper, row_lower, row_upper, a_start, a_index,
+      a_value, q_start, q_index, q_value, col_value, NULL, NULL, NULL, NULL,
+      NULL, &model_status);
   assert(return_status == kHighsStatusOk);
   assertIntValuesEqual("Model status for QP qph", model_status,
-		       kHighsModelStatusOptimal);
+                       kHighsModelStatusOptimal);
   for (HighsInt iCol = 0; iCol < num_col; iCol++) {
     if (dev_run) printf("x%d1 = %g\n", (int)iCol, col_value[iCol]);
     assertDoubleValuesEqual("Solution value for QP qph", col_value[iCol],
-			    required_x[iCol]);
+                            required_x[iCol]);
   }
 
   HighsInt square_q_format = kHighsHessianFormatSquare;
   HighsInt square_q_num_nz = 5;
   HighsInt square_q_start[3] = {0, 2, 3};
   HighsInt square_q_index[5] = {0, 2, 1, 0, 2};
-  double   square_q_value[5] = {2.0, -1.0, 0.2, -1.0, 2.0};
+  double square_q_value[5] = {2.0, -1.0, 0.2, -1.0, 2.0};
 
-  Highs_qpCall(num_col, num_row, num_nz, square_q_num_nz, a_format, square_q_format, sense, offset,
-	       col_cost, col_lower, col_upper, row_lower, row_upper, a_start, a_index,
-	       a_value, square_q_start, square_q_index, square_q_value, col_value, NULL, NULL, NULL, NULL,
-	       NULL, &model_status);
+  Highs_qpCall(num_col, num_row, num_nz, square_q_num_nz, a_format,
+               square_q_format, sense, offset, col_cost, col_lower, col_upper,
+               row_lower, row_upper, a_start, a_index, a_value, square_q_start,
+               square_q_index, square_q_value, col_value, NULL, NULL, NULL,
+               NULL, NULL, &model_status);
   assert(return_status == kHighsStatusOk);
   assertIntValuesEqual("Model status for QP qph", model_status,
-		       kHighsModelStatusOptimal);
+                       kHighsModelStatusOptimal);
   for (HighsInt iCol = 0; iCol < num_col; iCol++) {
     if (dev_run) printf("x%d1 = %g\n", (int)iCol, col_value[iCol]);
     assertDoubleValuesEqual("Solution value for QP qph", col_value[iCol],
-			    required_x[iCol]);
+                            required_x[iCol]);
   }
 
   free(col_value);
@@ -606,7 +768,11 @@ void testNames() {
   // Define all column names to be the same
   for (HighsInt iCol = 0; iCol < num_col; iCol++) {
     return_status = Highs_passColName(highs, iCol, col_prefix);
-    assert(return_status == kHighsStatusOk);
+    if (iCol == 0) {
+      assert(return_status == kHighsStatusOk);
+    } else {
+      assert(return_status == kHighsStatusWarning);
+    }
   }
   return_status = Highs_writeModel(highs, "");
   assert(return_status == kHighsStatusWarning);
@@ -637,7 +803,11 @@ void testNames() {
   // Define all row names to be the same
   for (HighsInt iRow = 0; iRow < num_row; iRow++) {
     return_status = Highs_passRowName(highs, iRow, row_prefix);
-    assert(return_status == kHighsStatusOk);
+    if (iRow == 0) {
+      assert(return_status == kHighsStatusOk);
+    } else {
+      assert(return_status == kHighsStatusWarning);
+    }
   }
   return_status = Highs_writeModel(highs, "");
   assert(return_status == kHighsStatusWarning);
@@ -685,8 +855,9 @@ void testNames() {
 
   HighsInt presolved_num_col = Highs_getPresolvedNumCol(highs);
   HighsInt presolved_num_row = Highs_getPresolvedNumRow(highs);
-  assert(presolved_num_col == num_col);
-  assert(presolved_num_row == num_row-1);
+  // Fourier-Motzkin presolve reduction may add columns/rows
+  // assert(presolved_num_col == num_col);
+  // assert(presolved_num_row == num_row-1);
 
   char presolved_name[5];
 
@@ -694,23 +865,27 @@ void testNames() {
   assert(return_status == kHighsStatusError);
   return_status = Highs_getPresolvedRowName(highs, -1, presolved_name);
   assert(return_status == kHighsStatusError);
-  return_status = Highs_getPresolvedColName(highs, presolved_num_col, presolved_name);
+  return_status =
+      Highs_getPresolvedColName(highs, presolved_num_col, presolved_name);
   assert(return_status == kHighsStatusError);
-  return_status = Highs_getPresolvedRowName(highs, presolved_num_row, presolved_name);
+  return_status =
+      Highs_getPresolvedRowName(highs, presolved_num_row, presolved_name);
   assert(return_status == kHighsStatusError);
-  
+
   for (HighsInt iCol = 0; iCol < presolved_num_col; iCol++) {
     return_status = Highs_getPresolvedColName(highs, iCol, presolved_name);
     assert(return_status == kHighsStatusOk);
     if (dev_run)
-      printf("Presolved column %" HIGHSINT_FORMAT " has name %s\n", iCol, presolved_name);
+      printf("Presolved column %" HIGHSINT_FORMAT " has name %s\n", iCol,
+             presolved_name);
   }
 
   for (HighsInt iRow = 0; iRow < presolved_num_row; iRow++) {
     return_status = Highs_getPresolvedRowName(highs, iRow, presolved_name);
     assert(return_status == kHighsStatusOk);
     if (dev_run)
-      printf("Presolved row    %" HIGHSINT_FORMAT " has name %s\n", iRow, presolved_name);
+      printf("Presolved row    %" HIGHSINT_FORMAT " has name %s\n", iRow,
+             presolved_name);
   }
 
   Highs_destroy(highs);
@@ -1119,8 +1294,18 @@ void fullApiMip() {
                     col_cost, col_lower, col_upper, row_lower, row_upper,
                     a_start, a_index, a_value, integrality);
   assert(return_status == kHighsStatusOk);
+
+  // Before solving the problem, Highs_getSolution should return error
+  return_status = Highs_getSolution(highs, NULL, NULL, NULL, NULL);
+  assert(return_status == kHighsStatusError);
+
   Highs_setStringOptionValue(highs, "presolve", "off");
   return_status = Highs_run(highs);
+
+  // Even after solving the problem, Highs_getBasis should return error
+  return_status = Highs_getBasis(highs, NULL, NULL);
+  assert(return_status == kHighsStatusError);
+
   // mip_node_count is always int64_t, so the following should be an
   // error depending on whether HIGHSINT64 is set
   HighsInt mip_node_count_int;
@@ -1166,6 +1351,11 @@ void fullApiQp() {
   const double inf = Highs_getInfinity(highs);
   if (!dev_run) Highs_setBoolOptionValue(highs, "output_flag", 0);
 
+  if (dev_run)
+    printf(
+        "\n---------------\n"
+        "Oscar's edge case\n"
+        "---------------\n");
   // Oscar's edge case
   //
   // min x^2 + x = x(x + 1)
@@ -1210,6 +1400,11 @@ void fullApiQp() {
   assert(return_status == kHighsStatusOk);
   assertDoubleValuesEqual("x0", col_solution[0], required_x0);
 
+  if (dev_run)
+    printf(
+        "\n---------------\n"
+        "Add variable x1 with objective x1^2 - x1\n"
+        "---------------\n");
   if (dev_run) Highs_writeSolutionPretty(highs, "");
   // Add a variable x1 with objective x1^2 - x1
   //
@@ -1231,10 +1426,16 @@ void fullApiQp() {
   free(q_index);
   free(q_value);
 
+  if (dev_run)
+    printf(
+        "\n---------------\n"
+        "2d QP with diagonal Hessian\n"
+        "---------------\n");
   // Pass the new Hessian
   q_dim = 2;
   q_num_nz = 2;
-  q_start = (HighsInt*)malloc(sizeof(HighsInt) * q_dim);
+  // Use a full start vector so it can be used for the Hessian oracle
+  q_start = (HighsInt*)malloc(sizeof(HighsInt) * (q_dim + 1));
   q_index = (HighsInt*)malloc(sizeof(HighsInt) * q_num_nz);
   q_value = (double*)malloc(sizeof(double) * q_num_nz);
   q_start[0] = 0;
@@ -1243,6 +1444,7 @@ void fullApiQp() {
   q_start[1] = 1;
   q_index[1] = 1;
   q_value[1] = 2.0;
+  q_start[2] = 2;
   return_status = Highs_passHessian(highs, q_dim, q_num_nz, q_format, q_start,
                                     q_index, q_value);
   assert(return_status == kHighsStatusOk);
@@ -1295,28 +1497,67 @@ void fullApiQp() {
   assert(return_status == kHighsStatusOk);
   if (dev_run) Highs_writeModel(highs, "");
 
-  return_status = Highs_run(highs);
-  assert(return_status == kHighsStatusOk);
-  assertIntValuesEqual("Run status for 2-d QP with constraint", return_status,
-                       kHighsStatusOk);
-
-  model_status = Highs_getModelStatus(highs);
-  assertIntValuesEqual("Model status for 2-d QP with constraint", model_status,
-                       kHighsModelStatusOptimal);
-
+  // Pass twice, once with explicit Hessian; once with oracle
   required_objective_function_value = 0.125;
   required_x0 = -0.25;
   required_x1 = 0.75;
 
-  objective_function_value = Highs_getObjectiveValue(highs);
-  assertDoubleValuesEqual("Objective", objective_function_value,
-                          required_objective_function_value);
+  struct CHessian hessian_data;
+  hessian_data.dim_ = q_dim;
+  hessian_data.start_ = q_start;
+  hessian_data.index_ = q_index;
+  hessian_data.value_ = q_value;
 
-  return_status = Highs_getSolution(highs, col_solution, NULL, NULL, NULL);
-  assert(return_status == kHighsStatusOk);
-  assertDoubleValuesEqual("x0", col_solution[0], required_x0);
-  assertDoubleValuesEqual("x1", col_solution[1], required_x1);
+  if (dev_run)
+    printf(
+        "\n---------------\n"
+        "2d QP with diagonal Hessian\nand constraint 0.5 <= x0 + x1\n"
+        "---------------\n");
+  for (HighsInt k = 0; k < 2; k++) {
+    return_status = Highs_run(highs);
+    assert(return_status == kHighsStatusOk);
+    assertIntValuesEqual("Run status for 2-d QP with constraint", return_status,
+                         kHighsStatusOk);
 
+    model_status = Highs_getModelStatus(highs);
+    assertIntValuesEqual("Model status for 2-d QP with constraint",
+                         model_status, kHighsModelStatusOptimal);
+
+    objective_function_value = Highs_getObjectiveValue(highs);
+    assertDoubleValuesEqual("Objective", objective_function_value,
+                            required_objective_function_value);
+
+    return_status = Highs_getSolution(highs, col_solution, NULL, NULL, NULL);
+    assert(return_status == kHighsStatusOk);
+    assertDoubleValuesEqual("x0", col_solution[0], required_x0);
+    assertDoubleValuesEqual("x1", col_solution[1], required_x1);
+
+    if (k == 0) {
+      if (dev_run)
+        printf(
+            "\n---------------\n"
+            "Now using oracle\n"
+            "---------------\n");
+      // Now test with Hessian oracle
+      return_status =
+          Highs_passHessianOracle(highs, q_dim, cCallHessian, &hessian_data);
+      assert(return_status == kHighsStatusOk);
+      return_status = Highs_checkHessianOracle(highs);
+      assert(return_status == kHighsStatusOk);
+
+    } else {
+      // Recover the explicit Hessian
+      return_status = Highs_passHessian(highs, q_dim, q_num_nz, q_format,
+                                        q_start, q_index, q_value);
+      assert(return_status == kHighsStatusOk);
+    }
+  }
+
+  if (dev_run)
+    printf(
+        "\n---------------\n"
+        "Now with bounds to\nmake QP infeasible\n"
+        "---------------\n");
   // Add bounds to make the QP infeasible
   return_status = Highs_changeColBounds(highs, 0, -inf, 0);
   assert(return_status == kHighsStatusOk);
@@ -1402,8 +1643,10 @@ void passPresolveGetLp() {
         (double*)malloc(sizeof(double) * presolved_num_row);
     double* presolved_row_upper =
         (double*)malloc(sizeof(double) * presolved_num_row);
-    HighsInt* presolved_a_start =
-        (HighsInt*)malloc(sizeof(HighsInt) * (presolved_num_col + 1));
+    HighsInt* presolved_a_start = (HighsInt*)malloc(
+        sizeof(HighsInt) * (presolved_a_format == kHighsMatrixFormatColwise
+                                ? presolved_num_col + 1
+                                : presolved_num_row + 1));
     HighsInt* presolved_a_index =
         (HighsInt*)malloc(sizeof(HighsInt) * presolved_num_nz);
     double* presolved_a_value =
@@ -1430,9 +1673,9 @@ void passPresolveGetLp() {
     assert(return_status == kHighsStatusOk);
     return_status = Highs_run(local_highs);
 
-    double* col_value = (double*)malloc(sizeof(double) * num_col);
-    double* col_dual = (double*)malloc(sizeof(double) * num_col);
-    double* row_dual = (double*)malloc(sizeof(double) * num_row);
+    double* col_value = (double*)malloc(sizeof(double) * presolved_num_col);
+    double* col_dual = (double*)malloc(sizeof(double) * presolved_num_col);
+    double* row_dual = (double*)malloc(sizeof(double) * presolved_num_row);
 
     return_status =
         Highs_getSolution(local_highs, col_value, col_dual, NULL, row_dual);
@@ -1463,7 +1706,10 @@ void passPresolveGetLp() {
     free(col_value);
     free(col_dual);
     free(row_dual);
+
+    Highs_destroy(local_highs);
   }
+  Highs_destroy(highs);
 }
 
 void options() {
@@ -1550,16 +1796,18 @@ void testPassHessian() {
     } else {
       q_format = kHighsHessianFormatSquare;
     }
-    return_status = Highs_passHessian(highs, 1, 1, q_format, start, index, value);
-    assertIntValuesEqual("Return of passHessian", return_status, kHighsStatusOk);
+    return_status =
+        Highs_passHessian(highs, 1, 1, q_format, start, index, value);
+    assertIntValuesEqual("Return of passHessian", return_status,
+                         kHighsStatusOk);
     Highs_run(highs);
     // Solving max -x^2 + 2x
     assertIntValuesEqual("Status", Highs_getModelStatus(highs),
-			 kHighsModelStatusOptimal);  // kOptimal
+                         kHighsModelStatusOptimal);  // kOptimal
     Highs_getSolution(highs, col_value, col_dual, NULL, NULL);
     double objective_value = Highs_getObjectiveValue(highs);
     assertDoubleValuesEqual("Objective", objective_value,
-			    optimal_objective_value);
+                            optimal_objective_value);
     assertDoubleValuesEqual("Primal", col_value[0], primal);
     assertDoubleValuesEqual("Dual", col_dual[0], dual);
   }
@@ -1849,8 +2097,8 @@ void testGetModel() {
   // Get the model dimensions by passing array pointers as NULL
   HighsInt return_status;
   return_status = Highs_getLp(highs, a_format, &ck_num_col, &ck_num_row,
-              &ck_num_nz, &ck_sense, &ck_offset, NULL, NULL, NULL, NULL, NULL,
-              NULL, NULL, NULL, NULL);
+                              &ck_num_nz, &ck_sense, &ck_offset, NULL, NULL,
+                              NULL, NULL, NULL, NULL, NULL, NULL, NULL);
   assert(return_status == kHighsStatusOk);
 
   assert(ck_num_col == num_col);
@@ -1870,10 +2118,10 @@ void testGetModel() {
   double* ck_a_value = (double*)malloc(sizeof(double) * num_nz);
 
   // Get the arrays
-  return_status = Highs_getLp(highs, a_format, &ck_num_col, &ck_num_row,
-              &ck_num_nz, &ck_sense, &ck_offset, ck_col_cost, ck_col_lower,
-              ck_col_upper, ck_row_lower, ck_row_upper, ck_a_start, ck_a_index,
-              ck_a_value, NULL);
+  return_status = Highs_getLp(
+      highs, a_format, &ck_num_col, &ck_num_row, &ck_num_nz, &ck_sense,
+      &ck_offset, ck_col_cost, ck_col_lower, ck_col_upper, ck_row_lower,
+      ck_row_upper, ck_a_start, ck_a_index, ck_a_value, NULL);
   assert(return_status == kHighsStatusOk);
 
   assert(doubleArraysEqual(num_col, ck_col_cost, col_cost));
@@ -1887,9 +2135,8 @@ void testGetModel() {
 
   return_status = Highs_getModel(
       highs, a_format, 0, &ck_num_col, &ck_num_row, &ck_num_nz, NULL, &ck_sense,
-      &ck_offset, ck_col_cost, ck_col_lower,
-      ck_col_upper, ck_row_lower, ck_row_upper, ck_a_start, ck_a_index,
-      ck_a_value, NULL, NULL, NULL, NULL);
+      &ck_offset, ck_col_cost, ck_col_lower, ck_col_upper, ck_row_lower,
+      ck_row_upper, ck_a_start, ck_a_index, ck_a_value, NULL, NULL, NULL, NULL);
   assert(return_status == kHighsStatusOk);
 
   assert(ck_num_col == num_col);
@@ -1904,6 +2151,15 @@ void testGetModel() {
   assert(highsIntArraysEqual(num_col, ck_a_start, a_start));
   assert(highsIntArraysEqual(num_nz, ck_a_index, a_index));
   assert(doubleArraysEqual(num_nz, ck_a_value, a_value));
+
+  free(ck_col_cost);
+  free(ck_col_lower);
+  free(ck_col_upper);
+  free(ck_row_lower);
+  free(ck_row_upper);
+  free(ck_a_start);
+  free(ck_a_index);
+  free(ck_a_value);
 
   Highs_destroy(highs);
 }
@@ -2202,7 +2458,7 @@ void testIis() {
   // x + 2y + z <= 1
   //
   // with variables in [0, 1], constraints 0 and 2 form an IIS with
-  // 
+  //
   // x free; 0 <= y; 0 <= z
   //
   // x + y - z >= 2; x + 2y + z <= 1
@@ -2220,7 +2476,7 @@ void testIis() {
   double value_1[3] = {1, 1, -1};
   double value_2[3] = {1, 1, 1};
   double value_3[3] = {1, 2, 1};
-  ret = Highs_addRow(highs,  2.0, 2.0, 3, index, value_1);
+  ret = Highs_addRow(highs, 2.0, 2.0, 3, index, value_1);
   assert(ret == 0);
   ret = Highs_addRow(highs, -inf, 5.0, 3, index, value_2);
   assert(ret == 0);
@@ -2232,22 +2488,15 @@ void testIis() {
   HighsInt num_nz;
   HighsInt sense;
   double offset;
-  ret = Highs_getLp(highs, kHighsMatrixFormatRowwise,
-		    &num_col, &num_row, &num_nz,
-		    &sense, &offset,
-		    NULL, NULL, NULL, 
-		    NULL, NULL,
-		    NULL, NULL, NULL,
-		    NULL);
+  ret = Highs_getLp(highs, kHighsMatrixFormatRowwise, &num_col, &num_row,
+                    &num_nz, &sense, &offset, NULL, NULL, NULL, NULL, NULL,
+                    NULL, NULL, NULL, NULL);
 
-  for (int k = 0 ; k < 2; k++) {
+  for (int k = 0; k < 2; k++) {
     HighsInt iis_num_col;
     HighsInt iis_num_row;
-    ret = Highs_getIis(highs,
-		       &iis_num_col, &iis_num_row,
-		       NULL, NULL,
-		       NULL, NULL,
-		       NULL, NULL);
+    ret = Highs_getIis(highs, &iis_num_col, &iis_num_row, NULL, NULL, NULL,
+                       NULL, NULL, NULL);
     assert(ret == 0);
 
     if (k == 0) {
@@ -2255,7 +2504,7 @@ void testIis() {
       assert(iis_num_col == 0);
       assert(iis_num_row == 0);
       Highs_setIntOptionValue(highs, "iis_strategy",
-			      kHighsIisStrategyFromLpRowPriority);
+                              kHighsIisStrategyFromLpRowPriority);
     } else {
       assert(iis_num_col == 3);
       assert(iis_num_row == 2);
@@ -2265,13 +2514,11 @@ void testIis() {
       HighsInt* row_bound = (HighsInt*)malloc(sizeof(HighsInt) * iis_num_row);
       HighsInt* col_status = (HighsInt*)malloc(sizeof(HighsInt) * num_col);
       HighsInt* row_status = (HighsInt*)malloc(sizeof(HighsInt) * num_row);
-      ret = Highs_getIis(highs,
-			 &iis_num_col, &iis_num_row,
-			 col_index, row_index,
-			 col_bound, row_bound,
-			 col_status, row_status);
+      ret =
+          Highs_getIis(highs, &iis_num_col, &iis_num_row, col_index, row_index,
+                       col_bound, row_bound, col_status, row_status);
       assert(ret == 0);
-      
+
       assert(col_index[0] == 0);
       assert(col_index[1] == 1);
       assert(col_index[2] == 2);
@@ -2289,11 +2536,11 @@ void testIis() {
       assert(col_status[0] == kHighsIisStatusInConflict);
       assert(col_status[1] == kHighsIisStatusInConflict);
       assert(col_status[2] == kHighsIisStatusInConflict);
-      
+
       assert(row_status[0] == kHighsIisStatusInConflict);
       assert(row_status[1] == kHighsIisStatusNotInConflict);
       assert(row_status[2] == kHighsIisStatusInConflict);
-      
+
       free(col_index);
       free(row_index);
       free(col_bound);
@@ -2321,13 +2568,9 @@ void testIis() {
   ret = Highs_addRow(highs, -inf, 120, 2, index, value_2);
   assert(ret == 0);
 
-  ret = Highs_getLp(highs, kHighsMatrixFormatRowwise,
-		    &num_col, &num_row, &num_nz,
-		    &sense, &offset,
-		    NULL, NULL, NULL, 
-		    NULL, NULL,
-		    NULL, NULL, NULL,
-		    NULL);
+  ret = Highs_getLp(highs, kHighsMatrixFormatRowwise, &num_col, &num_row,
+                    &num_nz, &sense, &offset, NULL, NULL, NULL, NULL, NULL,
+                    NULL, NULL, NULL, NULL);
 
   HighsInt* col_index = NULL;
   HighsInt* row_index = NULL;
@@ -2338,24 +2581,18 @@ void testIis() {
 
   // First try with kIisStrategyLight
   Highs_setIntOptionValue(highs, "iis_strategy", kHighsIisStrategyLight);
-  
-  for (int k = 0 ; k < 2; k++) {
+
+  for (int k = 0; k < 2; k++) {
     HighsInt iis_num_col;
     HighsInt iis_num_row;
-    ret = Highs_getIis(highs,
-		       &iis_num_col, &iis_num_row,
-		       NULL, NULL,
-		       NULL, NULL,
-		       NULL, NULL);
+    ret = Highs_getIis(highs, &iis_num_col, &iis_num_row, NULL, NULL, NULL,
+                       NULL, NULL, NULL);
     assert(ret == 0);
 
     assert(iis_num_col == 0);
     assert(iis_num_row == 0);
-    ret = Highs_getIis(highs,
-		       &iis_num_col, &iis_num_row,
-		       col_index, row_index,
-		       col_bound, row_bound,
-		       col_status, row_status);
+    ret = Highs_getIis(highs, &iis_num_col, &iis_num_row, col_index, row_index,
+                       col_bound, row_bound, col_status, row_status);
     assert(ret == 0);
     if (k == 0) {
       // Before running HiGHS, model status is unknown
@@ -2376,23 +2613,17 @@ void testIis() {
   // Now try with kHighsIisStrategyFromLpRowPriority
   Highs_clearSolver(highs);
   Highs_setIntOptionValue(highs, "iis_strategy",
-			  kHighsIisStrategyFromLpRowPriority);
+                          kHighsIisStrategyFromLpRowPriority);
   HighsInt iis_num_col;
   HighsInt iis_num_row;
-  ret = Highs_getIis(highs,
-		     &iis_num_col, &iis_num_row,
-		     NULL, NULL,
-		     NULL, NULL,
-		     NULL, NULL);
+  ret = Highs_getIis(highs, &iis_num_col, &iis_num_row, NULL, NULL, NULL, NULL,
+                     NULL, NULL);
   assert(ret == 0);
 
   assert(iis_num_col == 0);
   assert(iis_num_row == 0);
-  ret = Highs_getIis(highs,
-		     &iis_num_col, &iis_num_row,
-		     col_index, row_index,
-		     col_bound, row_bound,
-		     col_status, row_status);
+  ret = Highs_getIis(highs, &iis_num_col, &iis_num_row, col_index, row_index,
+                     col_bound, row_bound, col_status, row_status);
   assert(ret == 0);
   // With kHighsIisStrategyFromLpRowPriority, model status is found to
   // be feasible
@@ -2440,9 +2671,9 @@ void testFixedLp() {
   Highs_setBoolOptionValue(highs, "output_flag", dev_run);
   Highs_setStringOptionValue(highs, "presolve", "off");
   HighsInt return_status =
-    Highs_passMip(highs, num_col, num_row, num_nz, a_format, sense, offset,
-		  col_cost, col_lower, col_upper, row_lower, row_upper,
-		  a_start, a_index, a_value, integrality);
+      Highs_passMip(highs, num_col, num_row, num_nz, a_format, sense, offset,
+                    col_cost, col_lower, col_upper, row_lower, row_upper,
+                    a_start, a_index, a_value, integrality);
   assert(return_status == kHighsStatusOk);
   return_status = Highs_run(highs);
   double mip_objective_function_value;
@@ -2459,37 +2690,45 @@ void testFixedLp() {
   HighsInt fixed_lp_num_nz;
   HighsInt fixed_lp_sense;
   double fixed_lp_offset;
-  Highs_getFixedLp(highs, kHighsMatrixFormatColwise, &fixed_lp_num_col, &fixed_lp_num_row,
-		   &fixed_lp_num_nz, &fixed_lp_sense, &fixed_lp_offset, NULL, NULL, NULL, NULL, NULL,
-		   NULL, NULL, NULL);
+  Highs_getFixedLp(highs, kHighsMatrixFormatColwise, &fixed_lp_num_col,
+                   &fixed_lp_num_row, &fixed_lp_num_nz, &fixed_lp_sense,
+                   &fixed_lp_offset, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                   NULL);
 
   assert(fixed_lp_num_col == num_col);
   assert(fixed_lp_num_row == num_row);
   assert(fixed_lp_num_nz == num_nz);
   assert(fixed_lp_sense == sense);
 
-  double* fixed_lp_col_cost = (double*)malloc(sizeof(double) * fixed_lp_num_col);
-  double* fixed_lp_col_lower = (double*)malloc(sizeof(double) * fixed_lp_num_col);
-  double* fixed_lp_col_upper = (double*)malloc(sizeof(double) * fixed_lp_num_col);
-  double* fixed_lp_row_lower = (double*)malloc(sizeof(double) * fixed_lp_num_row);
-  double* fixed_lp_row_upper = (double*)malloc(sizeof(double) * fixed_lp_num_row);
-  HighsInt* fixed_lp_a_start = (HighsInt*)malloc(sizeof(HighsInt) * fixed_lp_num_col);
-  HighsInt* fixed_lp_a_index = (HighsInt*)malloc(sizeof(HighsInt) * fixed_lp_num_nz);
+  double* fixed_lp_col_cost =
+      (double*)malloc(sizeof(double) * fixed_lp_num_col);
+  double* fixed_lp_col_lower =
+      (double*)malloc(sizeof(double) * fixed_lp_num_col);
+  double* fixed_lp_col_upper =
+      (double*)malloc(sizeof(double) * fixed_lp_num_col);
+  double* fixed_lp_row_lower =
+      (double*)malloc(sizeof(double) * fixed_lp_num_row);
+  double* fixed_lp_row_upper =
+      (double*)malloc(sizeof(double) * fixed_lp_num_row);
+  HighsInt* fixed_lp_a_start =
+      (HighsInt*)malloc(sizeof(HighsInt) * fixed_lp_num_col);
+  HighsInt* fixed_lp_a_index =
+      (HighsInt*)malloc(sizeof(HighsInt) * fixed_lp_num_nz);
   double* fixed_lp_a_value = (double*)malloc(sizeof(double) * num_nz);
 
   // Get the arrays
-  Highs_getFixedLp(highs, kHighsMatrixFormatColwise, &fixed_lp_num_col, &fixed_lp_num_row,
-		   &fixed_lp_num_nz, &fixed_lp_sense, &fixed_lp_offset, fixed_lp_col_cost, fixed_lp_col_lower,
-		   fixed_lp_col_upper, fixed_lp_row_lower, fixed_lp_row_upper, fixed_lp_a_start, fixed_lp_a_index,
-		   fixed_lp_a_value);
-  
-  return_status = Highs_passLp(highs,
-			       fixed_lp_num_col, fixed_lp_num_row, fixed_lp_num_nz,
-			       kHighsMatrixFormatColwise,
-			       fixed_lp_sense, fixed_lp_offset,
-			       fixed_lp_col_cost, fixed_lp_col_lower, fixed_lp_col_upper,
-			       fixed_lp_row_lower, fixed_lp_row_upper,
-			       fixed_lp_a_start, fixed_lp_a_index, fixed_lp_a_value);
+  Highs_getFixedLp(highs, kHighsMatrixFormatColwise, &fixed_lp_num_col,
+                   &fixed_lp_num_row, &fixed_lp_num_nz, &fixed_lp_sense,
+                   &fixed_lp_offset, fixed_lp_col_cost, fixed_lp_col_lower,
+                   fixed_lp_col_upper, fixed_lp_row_lower, fixed_lp_row_upper,
+                   fixed_lp_a_start, fixed_lp_a_index, fixed_lp_a_value);
+
+  return_status =
+      Highs_passLp(highs, fixed_lp_num_col, fixed_lp_num_row, fixed_lp_num_nz,
+                   kHighsMatrixFormatColwise, fixed_lp_sense, fixed_lp_offset,
+                   fixed_lp_col_cost, fixed_lp_col_lower, fixed_lp_col_upper,
+                   fixed_lp_row_lower, fixed_lp_row_upper, fixed_lp_a_start,
+                   fixed_lp_a_index, fixed_lp_a_value);
   assert(return_status == kHighsStatusOk);
 
   return_status = Highs_setSolution(highs, col_value, NULL, NULL, NULL);
@@ -2501,8 +2740,7 @@ void testFixedLp() {
                                            &objective_function_value);
   assert(return_status == kHighsStatusOk);
   assert(objective_function_value == mip_objective_function_value);
-  
- 
+
   free(col_value);
   free(fixed_lp_col_cost);
   free(fixed_lp_col_lower);
@@ -2512,13 +2750,31 @@ void testFixedLp() {
   free(fixed_lp_a_start);
   free(fixed_lp_a_index);
   free(fixed_lp_a_value);
-  
+
   Highs_destroy(highs);
+}
+
+void testThreadScheduler() {
+  Highs_resetThreadScheduler(1);
+  assertIntValuesEqual("scheduler threads",
+                       Highs_getThreadSchedulerNumThreads(), 0);
+  void* highs = Highs_create();
+  Highs_setBoolOptionValue(highs, "output_flag", dev_run);
+  Highs_setIntOptionValue(highs, "threads", 2);
+  createBlendingLp(highs);
+  assertIntValuesEqual("run", Highs_run(highs), kHighsStatusOk);
+  assertIntValuesEqual("scheduler threads",
+                       Highs_getThreadSchedulerNumThreads(), 2);
+  Highs_destroy(highs);
+  Highs_resetThreadScheduler(1);
+  assertIntValuesEqual("scheduler threads",
+                       Highs_getThreadSchedulerNumThreads(), 0);
 }
 
 int main() {
   minimalApiIllegalLp();
   testCallback();
+  testCallbackUserSolution();
   versionApi();
   minimalApiLp();
   minimalApiMip();
@@ -2541,6 +2797,7 @@ int main() {
   testDeleteRowResolveWithBasis();
   testIis();
   testFixedLp();
+  testThreadScheduler();
   return 0;
 }
 //  testSetSolution();

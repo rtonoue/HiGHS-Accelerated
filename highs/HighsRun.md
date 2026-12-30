@@ -32,7 +32,7 @@ There is still one action in`app/RunHighs.cpp` that should be performed in `High
 - Write out the presolved model
 
 These "HiGHS files" actions must only be performed at the "top level"
-of `Highs::run()`, and this is acheived by caching the file options in
+of `Highs::run()`, and this is achieved by caching the file options in
 the `Highs` class and clearing them from options_ so that they aren't
 applied at lower level calls to `Highs::run()`. They are then restored
 before returning from `Highs::run()`.
@@ -42,7 +42,7 @@ before returning from `Highs::run()`.
 User objective and/or bound scaling is performed before assessing
 whether there is excessive problem data and suggesting user objective
 and bound scaling. These user scaling actions must only be performed
-at the "top level" of `Highs::run()`, and this is acheived by caching
+at the "top level" of `Highs::run()`, and this is achieved by caching
 the user scaling options in the `Highs` class and clearing them from
 options_ so that they aren't applied at lower level calls to
 `Highs::run()`. If user scaling has been applied in a call to
@@ -53,8 +53,8 @@ returning from `Highs::run()`.
 
 The `HighsLp` class contains data values and structures that cannot be handled explicitly by the solvers.
 
-- If a variable has an excessivly large objective cost, this is
-  interpreted as being infinte, and handled in
+- If a variable has an excessively large objective cost, this is
+  interpreted as being infinite, and handled in
   `Highs::handleInfCost()` by fixing the variable at its lower or
   upper bound (when finite) according to the sign of the cost and the
   sense of the optimization, and zeroing the cost. After solving the
@@ -72,9 +72,21 @@ The `HighsLp` class contains data values and structures that cannot be handled e
     upper bound is set to `kMaxSemiVariableUpper` (it is said to be "tightened". 
     Otherwise, it is deemed to be illegal
 
-These modifications are currently performed in `Highs::run()`, with
-very careful code to ensure that they are removed before returning
-from `Highs::run()`.
+- If the relaxation is being solved, the lower bound of any
+  semi-variable is set to zero in `relaxSemiVariables` (in
+  `HighsLpUtils.cpp`)
+
+All these modifications are applied in
+`Highs::optimizeModelApplyMods()`, and recorded in `HighsLp::mods_`.
+They are undone by `Highs::optimizeModelUndoMods()`, which is called
+from `Highs::returnFromOptimizeModel()` or, when returning before
+then (including after an exception), directly. The mods are applied
+for each call to `Highs::optimizeModel()`, rather than once in
+`Highs::optimizeHighs()`, since handling infinite costs depends on the
+objective, which changes between the optimizations when there are
+multiple objectives. A nested call to `Highs::optimizeModel()` from
+`Highs::completeSolutionFromDiscreteAssignment()` sees the model with
+mods applied, so doesn't apply or undo them.
 
 With the plan to allow indicator constraints and SOS as generalised
 disjunctive forms that will be reformulated, the handling of "mods"
@@ -102,13 +114,14 @@ previously in `app/RunHighs.cpp`, and user scaling
 
 ### `Highs::optimizeHighs()`
 
-The next layer applies any "mods" to the `HighsModel` class, and calls
-`Highs::optimizeModel()` or `Highs::multiobjectiveSolve()` if there
-are multiple objectives.
+The next layer calls `Highs::optimizeModel()` or
+`Highs::multiobjectiveSolve()` if there are multiple objectives.
 
 ### `Highs::optimizeModel()`
 
-The next layer should just optimize what's in the `HighsModel` (without semi-variables)
+The next layer applies any "mods" to the `HighsModel` class (see
+above) in `Highs::optimizeModelApplyMods()`, before optimizing it, and
+undoes them before returning
 
 ## Observations
 
@@ -126,7 +139,9 @@ The next layer should just optimize what's in the `HighsModel` (without semi-var
 
 - Move the code to write out the presolved model from `app/RunHighs.cpp` to `Highs::run()`
 
-- Move the "mods" to `Highs::optimizeHighs()`
+- Make the bound changes in
+  `Highs::processedBoundsFindsInfeasibility()` a "mod" that is undone,
+  rather than a permanent change to the incumbent model
 
 - For problems with multiple objectives
 

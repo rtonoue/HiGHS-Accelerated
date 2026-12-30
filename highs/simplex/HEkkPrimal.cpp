@@ -375,12 +375,13 @@ void HEkkPrimal::initialiseInstance() {
 }
 
 void HEkkPrimal::initialiseSolve() {
-  // Copy values of simplex solver options to dual simplex options
+  // Copy values of simplex solver options to primal simplex options
   primal_feasibility_tolerance =
       ekk_instance_.options_->primal_feasibility_tolerance;
   dual_feasibility_tolerance =
       ekk_instance_.options_->dual_feasibility_tolerance;
-  objective_target = ekk_instance_.options_->objective_target;
+  objective_target_ = static_cast<HighsInt>(ekk_instance_.lp_.sense_) *
+                      ekk_instance_.options_->objective_target;
 
   ekk_instance_.status_.has_primal_objective_value = false;
   ekk_instance_.status_.has_dual_objective_value = false;
@@ -736,9 +737,9 @@ void HEkkPrimal::rebuild() {
     // Should only happen when backtracking
     assert(info.backtracking_);
     ekk_instance_.initialisePartitionedRowwiseMatrix();
-    assert(ekk_instance_.ar_matrix_.debugPartitionOk(
-        ekk_instance_.basis_.nonbasicFlag_.data()));
   }
+  assert(ekk_instance_.ar_matrix_.debugPartitionOk(
+      ekk_instance_.basis_.nonbasicFlag_.data()));
 
   if (info.backtracking_) {
     // If backtracking, may change phase, so drop out
@@ -2853,7 +2854,7 @@ void HEkkPrimal::shiftBound(const bool lower, const HighsInt iVar,
     double error = std::fabs(new_infeasibility + feasibility);
     highsLogDev(ekk_instance_.options_->log_options, HighsLogType::kInfo,
                 "HEkkPrimal::shiftBound Value(%4d) = %10.4g exceeds %s: "
-                "random_value = %g; value = %g; "
+                "old_bound = %g; random_value = %g; value = %g; "
                 "feasibility = %g; infeasibility = %g; shift = %g; bound = %g; "
                 "new_infeasibility = %g with error %g\n",
                 int(iVar), value, type.c_str(), old_bound, random_value, value,
@@ -2872,7 +2873,7 @@ void HEkkPrimal::savePrimalRay() {
   ekk_instance_.primal_ray_record_.sign = -move_in;
 }
 
-HighsDebugStatus HEkkPrimal::debugPrimalSimplex(const std::string message,
+HighsDebugStatus HEkkPrimal::debugPrimalSimplex(const std::string& message,
                                                 const bool initialise) {
   HighsDebugStatus return_status =
       ekk_instance_.debugSimplex(message, algorithm, solve_phase, initialise);
@@ -2885,7 +2886,7 @@ HighsDebugStatus HEkkPrimal::debugPrimalSimplex(const std::string message,
 }
 
 HighsDebugStatus HEkkPrimal::debugPrimalSteepestEdgeWeights(
-    const std::string message) {
+    const std::string& message) {
   // Possibly force the expensive check for development work
   const bool check_primal_edge_weights = true;
   if (check_primal_edge_weights) {

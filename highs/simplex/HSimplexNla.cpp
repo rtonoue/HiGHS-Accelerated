@@ -367,12 +367,12 @@ bool HSimplexNla::sparseLoopStyle(const HighsInt count, const HighsInt dim,
   return use_indices;
 }
 
-void HSimplexNla::reportArray(const std::string message, const HVector* vector,
+void HSimplexNla::reportArray(const std::string& message, const HVector* vector,
                               const bool force) const {
   reportArray(message, 0, vector, force);
 }
 
-void HSimplexNla::reportArray(const std::string message, const HighsInt offset,
+void HSimplexNla::reportArray(const std::string& message, const HighsInt offset,
                               const HVector* vector, const bool force) const {
   if (!report_ && !force) return;
   const HighsInt num_row = lp_->num_row_;
@@ -389,10 +389,10 @@ void HSimplexNla::reportArray(const std::string message, const HighsInt offset,
   }
 }
 
-void HSimplexNla::reportVector(const std::string message,
+void HSimplexNla::reportVector(const std::string& message,
                                const HighsInt num_index,
-                               const vector<double> vector_value,
-                               const vector<HighsInt> vector_index,
+                               const vector<double>& vector_value,
+                               const vector<HighsInt>& vector_index,
                                const bool force) const {
   if (!report_ && !force) return;
   assert((int)vector_value.size() >= num_index);
@@ -410,13 +410,13 @@ void HSimplexNla::reportVector(const std::string message,
   }
 }
 
-void HSimplexNla::reportArraySparse(const std::string message,
+void HSimplexNla::reportArraySparse(const std::string& message,
                                     const HVector* vector,
                                     const bool force) const {
   reportArraySparse(message, 0, vector, force);
 }
 
-void HSimplexNla::reportArraySparse(const std::string message,
+void HSimplexNla::reportArraySparse(const std::string& message,
                                     const HighsInt offset,
                                     const HVector* vector,
                                     const bool force) const {
@@ -449,7 +449,7 @@ void HSimplexNla::reportArraySparse(const std::string message,
   printf("\n");
 }
 
-void HSimplexNla::reportPackValue(const std::string message,
+void HSimplexNla::reportPackValue(const std::string& message,
                                   const HVector* vector,
                                   const bool force) const {
   if (!report_ && !force) return;
@@ -510,15 +510,15 @@ static HighsInt firstMatrixDifference(const double* values, const double* factor
   return -1;
 }
 
-HighsDebugStatus HSimplexNla::debugCheckData(const std::string message) const {
+HighsDebugStatus HSimplexNla::debugCheckData(const std::string& message) const {
+  if (options_->highs_debug_level < kHighsDebugLevelCheap)
+    return HighsDebugStatus::kOk;
   std::string scale_status;
   if (scale_ == NULL) {
     scale_status = "NULL";
   } else {
     scale_status = "non-NULL";
   }
-  //  if (options_->highs_debug_level < kHighsDebugLevelCheap) return
-  //  HighsDebugStatus::kOk;
   const HighsLp& check_lp = *lp_;
   bool error0_found = false;
   bool error1_found = false;
@@ -567,7 +567,7 @@ HighsDebugStatus HSimplexNla::debugCheckData(const std::string message) const {
     assert(!error_found);
     return HighsDebugStatus::kLogicalError;
   }
-  HighsInt nnz = check_lp.a_matrix_.numNz();
+  HighsInt nnz = check_lp.numNz();
   HighsInt error_el = -1;
   if (factor_Aindex != check_lp.a_matrix_.index_.data()) {
     for (HighsInt iEl = 0; iEl < nnz; iEl++) {

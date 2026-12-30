@@ -35,7 +35,6 @@ class Model {
   Int m_orig_{};
   const HighsLp* lp_orig_ = nullptr;
   double offset_;
-  ObjSense sense_ = ObjSense::kMinimize;
   std::vector<double> rhs_orig_;
   std::vector<char> constraints_orig_;
 
@@ -67,15 +66,15 @@ class Model {
 
   std::vector<Int> free_variables_;
 
+  std::vector<double> best_lower_, best_upper_;
+
   void preprocess();
   Int checkData() const;
   void computeNorms();
 
  public:
-  // Initialise the model
   Int init(const HighsLp& lp, const HighsHessian& Q);
 
-  // Print information of model
   void print(const Logger& logger) const;
 
   void printDense() const;
@@ -95,7 +94,9 @@ class Model {
   void adjustFreeVars(std::vector<double>& x, std::vector<double>& xl,
                       std::vector<double>& xu, const Logger& logger);
 
-  // Check if variable has finite lower/upper bound
+  void saveBounds();
+  void resetBounds();
+
   bool hasLb(Int j) const { return std::isfinite(lower_[j]); }
   bool hasUb(Int j) const { return std::isfinite(upper_[j]); }
 
@@ -108,7 +109,6 @@ class Model {
   const std::vector<char>& constraintsOrig() const { return constraints_orig_; }
   bool qp() const { return !Q_.empty(); }
   bool nonSeparableQp() const { return qp() && !Q_.isDiagonal(); }
-  double sense() const { return (double)sense_; }
   const HighsSparseMatrix& A() const { return A_; }
   const HighsHessian& Q() const { return Q_; }
   const std::vector<double>& b() const { return b_; }

@@ -9,6 +9,7 @@
 #include "mip/HighsLpAggregator.h"
 
 #include "mip/HighsLpRelaxation.h"
+#include "mip/HighsMipSolverData.h"
 
 HighsLpAggregator::HighsLpAggregator(const HighsLpRelaxation& lprelaxation)
     : lprelaxation(lprelaxation) {
@@ -137,6 +138,7 @@ void HighsLpAggregator::getCurrentAggregation(std::vector<HighsInt>& inds,
                                               bool negate) {
   const double droptol =
       lprelaxation.getMipSolver().options_mip_->small_matrix_value;
+  const HighsDomain& domain = lprelaxation.getMipSolver().mipdata_->getDomain();
   const HighsInt numCol = lprelaxation.numCols();
   // The reverse cleanup has already processed the tail. Whenever a
   // retained column moves into a hole, move its converted value as well.
@@ -146,7 +148,9 @@ void HighsLpAggregator::getCurrentAggregation(std::vector<HighsInt>& inds,
   for (HighsInt i = end; i-- > 0;) {
     const HighsInt col = columns[i];
     const double value = vectorsum.getValue(col);
-    if (col < numCol && std::fabs(value) <= droptol) {
+    // Only drop structural terms that are negligible over their full domain.
+    if (col < numCol && termIsZero(value, domain.col_lower_[col],
+                                   domain.col_upper_[col], droptol)) {
       vectorsum.values[col] = 0.0;
       --end;
       if (i != end) {

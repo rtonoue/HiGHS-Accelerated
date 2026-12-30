@@ -41,6 +41,31 @@ HighsPrimalHeuristics::HighsPrimalHeuristics(HighsMipSolver& mipsolver)
       numInfeasObservations(0),
       randgen(mipsolver.options_mip_->random_seed) {}
 
+bool HighsPrimalHeuristics::subMipShouldRetry(HighsMipWorker& worker,
+                                              const HighsSearch& heur,
+                                              double fixingrate,
+                                              double& maxfixingrate,
+                                              HighsInt& targetdepth) {
+  int64_t new_lp_iterations =
+      worker.getHeurLpIterations() + heur.getLocalLpIterations();
+  if (new_lp_iterations + mipsolver.mipdata_->heuristic_lp_iterations >
+      100000 + ((mipsolver.mipdata_->total_lp_iterations -
+                 mipsolver.mipdata_->heuristic_lp_iterations -
+                 mipsolver.mipdata_->sb_lp_iterations) >>
+                1)) {
+    worker.getHeurLpIterations() = new_lp_iterations;
+    return false;
+  }
+
+  targetdepth = heur.getCurrentDepth() / 2;
+  if (targetdepth <= 1 || worker.search_ptr_->checkLimits()) {
+    worker.getHeurLpIterations() = new_lp_iterations;
+    return false;
+  }
+  maxfixingrate = fixingrate * 0.5;
+  return true;
+}
+
 void HighsPrimalHeuristics::setupIntCols() {
   intcols = mipsolver.mipdata_->integer_cols;
 
@@ -443,6 +468,8 @@ static double calcFixVal(double rootchange, double fracval, double cost) {
     return std::floor(fracval + 0.5);
 }
 
+static constexpr int64_t kDepthFirstNodeLimit = 1000;
+
 void HighsPrimalHeuristics::RENS(HighsMipWorker& worker,
                                  const std::vector<double>& tmp) {
   if (highs_memory::skipChild(mipsolver.submip)) return;
@@ -662,7 +689,7 @@ retry:
       (mipsolver.submip && mipsolver.mipdata_->numImprovingSols != 0)) {
     // heur.childselrule = ChildSelectionRule::kBestCost;
     heur.setMinReliable(0);
-    heur.solveDepthFirst(10);
+    heur.solveDepthFirst(10, kDepthFirstNodeLimit);
     worker.getHeurLpIterations() += heur.getLocalLpIterations();
     if (mipsolver.submip) mipsolver.mipdata_->num_nodes += heur.getLocalNodes();
     // lpiterations += heur.lpiterations;
@@ -686,27 +713,9 @@ retry:
       200 + mipsolver.mipdata_->num_nodes / (node_reduction_factor * 20), 12);
   if (worker.terminatorTerminated()) return;
   if (!solve_sub_mip_return) {
-    int64_t new_lp_iterations =
-        worker.getHeurLpIterations() + heur.getLocalLpIterations();
-    if (new_lp_iterations + mipsolver.mipdata_->heuristic_lp_iterations >
-        100000 + ((mipsolver.mipdata_->total_lp_iterations -
-                   mipsolver.mipdata_->heuristic_lp_iterations -
-                   mipsolver.mipdata_->sb_lp_iterations) >>
-                  1)) {
-      worker.getHeurLpIterations() = new_lp_iterations;
-      return;
-    }
-
-    targetdepth = heur.getCurrentDepth() / 2;
-    if (targetdepth <= 1 || (!mipsolver.mipdata_->parallelLockActive() &&
-                             mipsolver.mipdata_->checkLimits())) {
-      worker.getHeurLpIterations() = new_lp_iterations;
-      return;
-    }
-    maxfixingrate = fixingrate * 0.5;
-    // printf("infeasible in root node, trying with lower fixing rate %g\n",
-    //        maxfixingrate);
-    goto retry;
+    if (subMipShouldRetry(worker, heur, fixingrate, maxfixingrate, targetdepth))
+      goto retry;
+    return;
   }
 
   worker.getHeurLpIterations() += heur.getLocalLpIterations();
@@ -975,7 +984,7 @@ retry:
       (mipsolver.submip && mipsolver.mipdata_->numImprovingSols != 0)) {
     // heur.childselrule = ChildSelectionRule::kBestCost;
     heur.setMinReliable(0);
-    heur.solveDepthFirst(10);
+    heur.solveDepthFirst(10, kDepthFirstNodeLimit);
     worker.getHeurLpIterations() += heur.getLocalLpIterations();
     if (mipsolver.submip) mipsolver.mipdata_->num_nodes += heur.getLocalNodes();
     // lpiterations += heur.lpiterations;
@@ -999,26 +1008,9 @@ retry:
       200 + mipsolver.mipdata_->num_nodes / (node_reduction_factor * 20), 12);
   if (worker.terminatorTerminated()) return;
   if (!solve_sub_mip_return) {
-    int64_t new_lp_iterations =
-        worker.getHeurLpIterations() + heur.getLocalLpIterations();
-    if (new_lp_iterations + mipsolver.mipdata_->heuristic_lp_iterations >
-        100000 + ((mipsolver.mipdata_->total_lp_iterations -
-                   mipsolver.mipdata_->heuristic_lp_iterations -
-                   mipsolver.mipdata_->sb_lp_iterations) >>
-                  1)) {
-      worker.getHeurLpIterations() = new_lp_iterations;
-      return;
-    }
-
-    targetdepth = heur.getCurrentDepth() / 2;
-    if (targetdepth <= 1 || (!mipsolver.mipdata_->parallelLockActive() &&
-                             mipsolver.mipdata_->checkLimits())) {
-      worker.getHeurLpIterations() = new_lp_iterations;
-      return;
-    }
-    // printf("infeasible in root node, trying with lower fixing rate\n");
-    maxfixingrate = fixingrate * 0.5;
-    goto retry;
+    if (subMipShouldRetry(worker, heur, fixingrate, maxfixingrate, targetdepth))
+      goto retry;
+    return;
   }
 
   worker.getHeurLpIterations() += heur.getLocalLpIterations();
@@ -1147,16 +1139,24 @@ bool HighsPrimalHeuristics::linesearchRounding(
         continue;
       }
 
+      const double delta = point2[col] - point1[col];
+      const double intpoint2 = std::floor(point2[col] + 0.5);
+      if (delta == 0.0) {
+        roundedpoint[col] = intpoint2;
+        continue;
+      }
+
       double convexcomb = (1.0 - alpha) * point1[col] + alpha * point2[col];
-      double intpoint2 = std::floor(point2[col] + 0.5);
       roundedpoint[col] = std::floor(convexcomb + 0.5);
 
       if (roundedpoint[col] == intpoint2) continue;
 
       reachedpoint2 = false;
-      double tmpalpha = (roundedpoint[col] + 0.5 + mipsolver.mipdata_->feastol -
-                         point1[col]) /
-                        std::abs(point2[col] - point1[col]);
+      // Step just past the next half-integer in the direction of travel.
+      const double feastol = mipsolver.mipdata_->feastol;
+      const double boundary = delta > 0 ? roundedpoint[col] + 0.5 + feastol
+                                        : roundedpoint[col] - 0.5 - feastol;
+      const double tmpalpha = (boundary - point1[col]) / delta;
       if (tmpalpha < nextalpha && tmpalpha > alpha + 1e-2) nextalpha = tmpalpha;
     }
 
@@ -1351,7 +1351,7 @@ void HighsPrimalHeuristics::shifting(HighsMipWorker& worker,
                        &current_relax_solution, &moveValueUp](
                           HighsInt col, HighsInt direction, HighsInt row_sense,
                           HighsInt numLocks, double coef, double cost,
-                          bool isMaximization, bool isInteger, bool isAtBound) {
+                          bool isInteger, bool isAtBound) {
           if ((row_sense < 0 || direction * coef > 0) &&
               (row_sense > 0 || direction * coef < 0))
             return;
@@ -1370,9 +1370,10 @@ void HighsPrimalHeuristics::shifting(HighsMipWorker& worker,
             score = -1.0 + 1.0 / static_cast<double>(numLocks + 1);
           } else {
             const auto& shifts = findShiftsByIndex(shift_iterations_set, col);
-            if (shifts.empty())
-              score = direction * (isMaximization ? -cost : cost);
-            else {
+            if (shifts.empty()) {
+              // The working model already uses minimization costs.
+              score = direction * cost;
+            } else {
               score = 0.0;
               for (double shift : shifts) {
                 if (direction * shift > 0)
@@ -1394,7 +1395,6 @@ void HighsPrimalHeuristics::shifting(HighsMipWorker& worker,
         // repair with up-rounding
         repair(j, HighsInt{1}, row_sense, mipsolver.mipdata_->downlocks[j],
                mipsolver.mipdata_->ARvalue_[jInd], currentLp.col_cost_[j],
-               mipsolver.orig_model_->sense_ == ObjSense::kMaximize,
                currentLp.integrality_[j] == HighsVarType::kInteger,
                std::abs(currentLp.col_upper_[j] - current_relax_solution[j]) <=
                    mipsolver.mipdata_->feastol);
@@ -1402,7 +1402,6 @@ void HighsPrimalHeuristics::shifting(HighsMipWorker& worker,
         // repair with down-rounding
         repair(j, HighsInt{-1}, row_sense, mipsolver.mipdata_->uplocks[j],
                mipsolver.mipdata_->ARvalue_[jInd], currentLp.col_cost_[j],
-               mipsolver.orig_model_->sense_ == ObjSense::kMaximize,
                currentLp.integrality_[j] == HighsVarType::kInteger,
                std::abs(current_relax_solution[j] - currentLp.col_lower_[j]) <=
                    mipsolver.mipdata_->feastol);
@@ -1525,19 +1524,23 @@ void HighsPrimalHeuristics::ziRound(HighsMipWorker& worker,
 
   std::vector<double> current_relax_solution = relaxationsol;
 
-  auto zi = [this](double x) {
-    return std::min(std::ceil(x - mipsolver.mipdata_->feastol) - x,
-                    x - std::floor(x + mipsolver.mipdata_->feastol));
+  const double feastol = mipsolver.mipdata_->feastol;
+  auto zi = [feastol](double x) {
+    // Columns already integral within tolerance must contribute zero, not
+    // cancel the fractionality of another column in the running total.
+    const double distance = fractionality(x);
+    return distance <= feastol ? 0.0 : distance;
   };
 
   // auto localdom = mipsolver.mipdata_->getDomain();
 
   HighsCDouble zi_total = 0.0;
   for (HighsInt i : intcols) {
+    if (!std::isfinite(current_relax_solution[i])) return;
     zi_total += zi(current_relax_solution[i]);
   }
 
-  if (zi_total <= mipsolver.mipdata_->feastol) return;
+  if (zi_total <= feastol) return;
 
   const HighsLp& currentLp = *mipsolver.model_;
 
@@ -1553,8 +1556,7 @@ void HighsPrimalHeuristics::ziRound(HighsMipWorker& worker,
   HighsCDouble previous_zi_total;
   HighsCDouble improvement_in_feasibility = kHighsInf;
 
-  while (zi_total > mipsolver.mipdata_->feastol &&
-         improvement_in_feasibility > mipsolver.mipdata_->feastol &&
+  while (zi_total > feastol && improvement_in_feasibility > feastol &&
          loop_count <= max_loop_count) {
     previous_zi_total = zi_total;
     loop_count++;
@@ -1565,8 +1567,8 @@ void HighsPrimalHeuristics::ziRound(HighsMipWorker& worker,
 
     for (HighsInt j : intcols) {
       double relax_solution = current_relax_solution[j];
-      if (fractionality(relax_solution) <= mipsolver.mipdata_->feastol)
-        continue;
+      const double current_zi = zi(relax_solution);
+      if (current_zi == 0.0) continue;
 
       rowActivities.assign(currentLp.num_row_, 0.0);
       calculateRowValuesQuad(currentLp, current_relax_solution, rowActivities);
@@ -1594,35 +1596,31 @@ void HighsPrimalHeuristics::ziRound(HighsMipWorker& worker,
       double lower_bound = std::min(relax_solution - currentLp.col_lower_[j],
                                     min_row_ratio_for_lower);
 
-      auto performUpdates = [&](HighsInt col, double change) {
-        double old_relax_solution = current_relax_solution[col];
-        current_relax_solution[col] += change;
-        zi_total =
-            zi_total - zi(old_relax_solution) + zi(current_relax_solution[col]);
+      const double upper = relax_solution + upper_bound;
+      const double lower = relax_solution - lower_bound;
+      // Only compare endpoints with a defined distance to an integer.
+      if (!std::isfinite(upper) || !std::isfinite(lower)) continue;
+      const double upper_zi = zi(upper);
+      const double lower_zi = zi(lower);
+      auto performUpdates = [&](double value, double distance) {
+        current_relax_solution[j] = value;
+        zi_total = zi_total - current_zi + distance;
       };
 
-      if (std::abs(zi(relax_solution + upper_bound) -
-                   zi(relax_solution - lower_bound)) <=
-              mipsolver.mipdata_->feastol &&
-          zi(relax_solution + upper_bound) < zi(relax_solution)) {
+      if (std::abs(upper_zi - lower_zi) <= feastol && upper_zi < current_zi) {
         double XcolCost = currentLp.col_cost_[j];
-        bool ubObjChangeSmaller = XcolCost * (relax_solution + upper_bound) <=
-                                  XcolCost * (relax_solution - lower_bound);
+        bool ubObjChangeSmaller = XcolCost * upper <= XcolCost * lower;
         bool isMinimization = currentLp.sense_ == ObjSense::kMinimize;
         if ((isMinimization && ubObjChangeSmaller) ||
             (!isMinimization && !ubObjChangeSmaller)) {
-          performUpdates(j, upper_bound);
+          performUpdates(upper, upper_zi);
         } else {
-          performUpdates(j, -lower_bound);
+          performUpdates(lower, lower_zi);
         }
-      } else if (zi(relax_solution + upper_bound) <
-                     zi(relax_solution - lower_bound) &&
-                 zi(relax_solution + upper_bound) < zi(relax_solution)) {
-        performUpdates(j, upper_bound);
-      } else if (zi(relax_solution + upper_bound) >
-                     zi(relax_solution - lower_bound) &&
-                 zi(relax_solution - lower_bound) < zi(relax_solution)) {
-        performUpdates(j, -lower_bound);
+      } else if (upper_zi < lower_zi && upper_zi < current_zi) {
+        performUpdates(upper, upper_zi);
+      } else if (lower_zi < upper_zi && lower_zi < current_zi) {
+        performUpdates(lower, lower_zi);
       }
     }
     improvement_in_feasibility = previous_zi_total - zi_total;

@@ -1,36 +1,40 @@
 # HiGHS-Accelerated
 
-HiGHS-Accelerated is an unofficial fork of [HiGHS 1.15.1](https://github.com/ERGO-Code/HiGHS/releases/tag/v1.15.1). It explores how much faster a mixed-integer linear program (MILP) can be solved by reducing repeated work in the solver and changing how parallel workers search the tree.
+HiGHS-Accelerated is an unofficial fork of [HiGHS 1.16.1](https://github.com/ERGO-Code/HiGHS/tree/ae2dc9ee986af5687dc9c0bf2759f3d5e8b558da). It explores how much faster a mixed-integer linear program (MILP) can be solved by reducing repeated work in the solver and changing how parallel workers search the tree.
 
 > **Experimental software.** AI agents implemented and reviewed the changes in this fork. The changes have not undergone human code review. We ran benchmarks and independently checked returned solutions against the original models. These checks cover specific cases and provide no guarantee of correctness or performance in production. Validate results on your own models before relying on them.
 
-[Changes](#what-changed) · [Results](#single-thread-benchmark) · [Build](#build-the-experimental-cli) · [Run a comparison](#compare-two-builds) · [Licenses](#licenses-and-redistribution)
+[Changes](#what-changed) · [Earlier results on 1.15.1](#single-thread-benchmark) · [Build](#build-the-experimental-cli) · [Run a comparison](#compare-two-builds) · [Licenses](#licenses-and-redistribution)
 
 ## Which version should I use?
 
 | Revision | What it represents |
 | --- | --- |
-| `main` | Recommended for trying the CLI. Includes the R604 changes, documentation and compiler warning fixes |
-| `04024d701` | Upstream HiGHS 1.15.1, the common baseline |
-| `accelerated-r412` | Snapshot for the single-thread results below |
-| `accelerated-r604` | Snapshot for the separate 240-instance MIPLIB comparison, including parallel search changes |
+| `main` | Current CLI based on HiGHS 1.16.1 |
+| [`ae2dc9ee9`](https://github.com/rtonoue/HiGHS-Accelerated/tree/ae2dc9ee986af5687dc9c0bf2759f3d5e8b558da) | Upstream HiGHS 1.16.1 baseline |
+| [`e998a8b82`](https://github.com/rtonoue/HiGHS-Accelerated/tree/e998a8b82fc8733e6cacefda888a955c298ebf35) | Source tree identical to the one used for the 1.16.1 MIPLIB comparison on Azure |
+| `04024d701` | Upstream HiGHS 1.15.1 baseline for both earlier snapshots |
+| `accelerated-r412` | HiGHS 1.15.1 snapshot for the single-thread results below |
+| `accelerated-r604` | HiGHS 1.15.1 snapshot with parallel search changes |
 
-The numbers identify development rounds. The 127 commits from the baseline through R604 reconstruct the accepted changes in order. To inspect one change, run `git show :/R285:`. To compare the two snapshots, run `git diff --stat accelerated-r412 accelerated-r604`.
+The R numbers identify development rounds on HiGHS 1.15.1. The [1.16.1 port](https://github.com/rtonoue/HiGHS-Accelerated/commit/3029d74295a1345cabc1b0f7ee2995340539c635) adapts the work through R604 to the new upstream code. A [follow-up commit](https://github.com/rtonoue/HiGHS-Accelerated/commit/e998a8b82fc8733e6cacefda888a955c298ebf35) fixes integer scaling, shifts of integer variables, cut scoring and rounding heuristics. To inspect the full solver changes, run `git diff ae2dc9ee9 e998a8b82`.
 
 ## What changed?
 
 | Area | Example | Implementation |
 | --- | --- | --- |
-| Presolve | Index long rows to reduce repeated scans during column dominance checks (R252) | [HPresolveIndexed.cpp](highs/presolve/HPresolveIndexed.cpp) |
+| Presolve | Skip row and column index remapping when presolve leaves both dimensions unchanged | [HPresolve.cpp](highs/presolve/HPresolve.cpp) |
 | Dual simplex | Reuse initial steepest-edge weights when the basis factorization matches (R285) | [HSimplexNla.cpp](highs/simplex/HSimplexNla.cpp) |
 | Sparse linear algebra | Start a lower triangular solve at the first relevant entry in a sparse column (R302) | [HFactor.cpp](highs/util/HFactor.cpp) |
 | Cut generation | Avoid assembling the same path cut twice (R253) | [HighsPathSeparator.cpp](highs/mip/HighsPathSeparator.cpp) |
 | Primal heuristics | Share feasible solutions from a concurrent conflict search during root LP solves (R510) | [async_stage.h](highs/async_stage.h), [live507.h](highs/live507.h) |
-| Parallel search | Let workers claim work in lower-bound order within a batch (R538) and sleep when idle after processing a node (R604) | [lower_bound_order.h](highs/lower_bound_order.h), [HighsMipSolver.cpp](highs/mip/HighsMipSolver.cpp) |
+| Parallel search | Let workers claim work in lower-bound order within a batch (R538) and sleep when idle after processing a node (R604) | [lower_bound_order.h](highs/lower_bound_order.h), [HighsTaskExecutor.h](highs/parallel/HighsTaskExecutor.h) |
 
 ## Single-thread benchmark
 
-The original experiment compared **R412 with upstream HiGHS 1.15.1** on 28 distinct development instances. Both executables ran on Windows 11 with an AMD Ryzen 9 7940HS, one thread, parallel search off and seed 0. The time limits were 5, 30 or 480 seconds.
+These results apply only to **R412 versus upstream HiGHS 1.15.1**. The separate MIPLIB comparison for 1.16.1 is in progress.
+
+The original experiment covered 28 distinct development instances. Both executables ran on Windows 11 with an AMD Ryzen 9 7940HS, one thread, parallel search off and seed 0. The time limits were 5, 30 or 480 seconds.
 
 | Outcome in both versions | Instances | Faster with R412 | Reduction in time |
 | --- | ---: | ---: | ---: |
@@ -48,12 +52,12 @@ The 42 paired runs include repeats. For each instance we averaged the times sepa
 Use CMake and a C++17-capable GCC toolchain on x86-64. The following commands build the CLI from the current checkout. On Windows with MinGW, add `-G "MinGW Makefiles"` to the first command and use `build/bin/highs.exe` to run the solver.
 
 ```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF -DBUILD_EXAMPLES=OFF -DZLIB=OFF -DHIPO=OFF -DCMAKE_CXX_FLAGS="-march=x86-64 -mno-popcnt -mno-avx -mno-avx2 -ffp-contract=off -fno-fast-math" -DCMAKE_C_FLAGS="-march=x86-64 -mno-popcnt -mno-avx -mno-avx2 -ffp-contract=off -fno-fast-math"
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF -DBUILD_EXAMPLES=OFF -DZLIB=OFF -DHIPO=OFF -DFAST_BUILD=ON -DEARLYMIP_SIMD=ON -DCMAKE_CXX_FLAGS="-march=x86-64 -mno-popcnt -mno-avx -mno-avx2 -ffp-contract=off -fno-fast-math" -DCMAKE_C_FLAGS="-march=x86-64 -mno-popcnt -mno-avx -mno-avx2 -ffp-contract=off -fno-fast-math"
 cmake --build build --target highs-bin --parallel 4
 build/bin/highs --version
 ```
 
-The CLI still reports version 1.15.1. Record `git rev-parse HEAD` alongside the solver log. The commands above disable compressed input. Use an uncompressed LP or MPS file.
+Both the fork and the upstream CLI report version 1.16.1. Record `git rev-parse HEAD` alongside the solver log. The commands above disable compressed input. Use an uncompressed LP or MPS file.
 
 ## Compare two builds
 
@@ -63,18 +67,17 @@ From the repository root, try the [small example](check/instances/small_mip.mps)
 build/bin/highs --threads 1 --parallel off --random_seed 0 --time_limit 5 --solution_file example.sol check/instances/small_mip.mps
 ```
 
-To compare your own models, create separate source trees and run the build commands in each directory.
+To compare the current checkout against upstream HiGHS 1.16.1, create a second source tree for the baseline.
 
 ```sh
-git worktree add --detach ../highs-stock 04024d701
-git worktree add --detach ../highs-r412 accelerated-r412
+git worktree add --detach ../highs-stock ae2dc9ee9
 ```
 
-Use the same input, compiler, flags, seed and time limit for both executables. On x86-64, add `-DCOMPILER_SUPPORTS_POPCNT=OFF` to the stock CMake configuration to prevent it from appending `-mpopcnt`. Run one solve at a time and save separate logs and solution files. Check feasibility and objective values against the original model. At a time limit, also compare the incumbent, dual bound and gap. The full development inputs and original benchmark executables are outside this repository.
+Run the build commands in `../highs-stock`, replacing `-DEARLYMIP_SIMD=ON` with `-DCOMPILER_SUPPORTS_POPCNT=OFF` to prevent upstream CMake from appending `-mpopcnt`. Use the same input, compiler, flags, seed and time limit for both executables. Run one solve at a time and save separate logs and solution files. Check feasibility and objective values against the original model. At a time limit, also compare the incumbent, dual bound and gap. The full development inputs and original benchmark executables are outside this repository.
 
 ## Compatibility and verification
 
-- We tested the x86-64 CLI on Windows with MinGW GCC 14.2 and on Ubuntu under WSL with GCC 13.3. In 17 paired checks against saved R604 executables, the public build produced matching solution files, node counts and LP iteration counts. These small regression checks did not measure speed. Other toolchains, language bindings and intermediate commits remain unverified.
+- We tested the 1.16.1 x86-64 CLI on Windows and Linux. The Linux comparison uses GCC 13.3. Other toolchains, language bindings and intermediate commits remain unverified.
 - R604 and `main` can change the search order. On eligible pure-integer models, parallel solves can launch an additional conflict-search thread. Set `EARLYMIP_CDS=0` to disable it. Set `EARLYMIP_TREE_RINS=1` to restore the usual post-branching RINS policy on binary models. Parallel timing can affect which incumbent arrives first.
 - The CLI option `--mip_soft_memory_limit_mib` sets a sampled process memory budget for MIP solves. Memory use can exceed it between checks. Enabling a budget disables the conflict-search helper.
 
@@ -348,7 +351,7 @@ The nuget package Highs.Native is on https://www.nuget.org, at https://www.nuget
 It can be added to your C# project with `dotnet`
 
 ```shell
-dotnet add package Highs.Native --version 1.15.1
+dotnet add package Highs.Native --version 1.16.1
 ```
 
 The nuget package contains runtime libraries for
@@ -357,6 +360,7 @@ The nuget package contains runtime libraries for
 * `win-x86`
 * `linux-x64`
 * `linux-arm64`
+* `linux-arm`
 * `macos-x64`
 * `macos-arm64`
 

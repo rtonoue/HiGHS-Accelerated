@@ -81,8 +81,7 @@ int main(int argc, char** argv) {
     std::cout << app.help();
     return runHighsReturn(highs, 0);
   } catch (const CLI::RequiredError& e) {
-    std::cout << "Please specify filename in .mps|.lp|.ems format."
-              << std::endl;
+    std::cout << "Please specify filename in .mps or .lp format" << std::endl;
     return runHighsReturn(highs, HighsStatus::kError);
   } catch (const CLI::ExtrasError& e) {
     std::cout << e.what() << std::endl;
@@ -154,6 +153,10 @@ int main(int argc, char** argv) {
   if (memory_mib) highs_memory::active() = &budget;
   // Solve the model
   HighsStatus run_status = highs.run();
+  if (run_status == HighsStatus::kError) {
+    if (memory_mib) highs_memory::active() = nullptr;
+    return runHighsReturn(highs, run_status);
+  }
   if (memory_mib) {
     const bool interrupted = budget.stopped() &&
         highs.getModelStatus() == HighsModelStatus::kHighsInterrupt;
@@ -182,7 +185,7 @@ int main(int argc, char** argv) {
 
   // Shut down task executor for explicit release of memory.
   // Valgrind still reachable otherwise.
-  highs.resetGlobalScheduler(true);
+  highs.resetThreadScheduler(true);
   if (memory_mib) highs_memory::active() = nullptr;
 
   return runHighsReturn(highs, run_status);

@@ -122,19 +122,18 @@ struct Job {
         sol.row_value.size() != size_t(orig->num_row_) ||
         !std::all_of(sol.row_value.begin(), sol.row_value.end(), finite))
       return false;
-    double bound = 0, row = 0, integer = 0;
+    MipViolation violation;
     HighsCDouble obj = 0;
-    if (!owner.solutionFeasible(orig, sol.col_value, &sol.row_value, bound,
-                                row, integer, obj)) return false;
+    if (!owner.solutionFeasible(orig, sol.col_value, &sol.row_value, violation,
+                                obj)) return false;
     const HighsInt sense = static_cast<HighsInt>(orig->sense_);
     const double upper = double(sense * obj - owner.model_->offset_);
     const double prev = d.upper_bound;
     if (!finite(double(obj)) || !finite(upper) || !(upper < prev) ||
         upper < d.lower_bound || highs_memory::stopping()) return false;
     const double new_limit = d.computeNewUpperLimit(upper, 0., 0.);
-    owner.bound_violation_ = bound;
-    owner.row_violation_ = row;
-    owner.integrality_violation_ = integer;
+    violation.copy(owner.bound_violation_, owner.row_violation_,
+                   owner.integrality_violation_);
     owner.solution_ = std::move(sol.col_value);
     owner.solution_objective_ = double(obj);
     d.incumbent = std::move(x);

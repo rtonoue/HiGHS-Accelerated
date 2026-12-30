@@ -1,5 +1,7 @@
 #include "Auxiliary.h"
 
+#include <algorithm>
+#include <numeric>
 #include <stack>
 
 namespace hipo {
@@ -14,33 +16,33 @@ void inversePerm(const std::vector<Int>& perm, std::vector<Int>& iperm) {
   }
 }
 
-void subtreeSize(const std::vector<Int>& parent, std::vector<Int>& sizes) {
-  // Compute sizes of subtrees of the tree given by parent
+void firstDescendant(const std::vector<Int>& parent, std::vector<Int>& first) {
+  // Lowest node in the subtree of each node of the tree given by parent.
+  // If the tree is postordered, the subtree of i is [first[i], i].
 
   Int n = parent.size();
-  sizes.assign(n, 1);
+  first.resize(n);
+  std::iota(first.begin(), first.end(), 0);
 
   for (Int i = 0; i < n; ++i) {
     Int k = parent[i];
-    if (k != -1) sizes[k] += sizes[i];
+    if (k != -1) first[k] = std::min(first[k], first[i]);
   }
 }
 
-void transpose(const std::vector<Int>& ptr, const std::vector<Int>& rows,
-               std::vector<Int>& ptrT, std::vector<Int>& rowsT) {
+void transpose(Int n, Int nz, const Int* ptr, const Int* rows, Int* ptrT,
+               Int* rowsT) {
   // Compute the transpose of the matrix and return it in rowsT and ptrT
-
-  Int n = ptr.size() - 1;
 
   std::vector<Int> work(n);
 
   // count the entries in each row into work
-  for (Int i = 0; i < ptr.back(); ++i) {
+  for (Int i = 0; i < nz; ++i) {
     ++work[rows[i]];
   }
 
   // sum row sums to obtain pointers
-  counts2Ptr(ptrT, work);
+  counts2Ptr(n, ptrT, work.data());
 
   for (Int j = 0; j < n; ++j) {
     for (Int el = ptr[j]; el < ptr[j + 1]; ++el) {
@@ -54,21 +56,24 @@ void transpose(const std::vector<Int>& ptr, const std::vector<Int>& rows,
 }
 
 void transpose(const std::vector<Int>& ptr, const std::vector<Int>& rows,
-               const std::vector<double>& val, std::vector<Int>& ptrT,
-               std::vector<Int>& rowsT, std::vector<double>& valT) {
-  // Compute the transpose of the matrix and return it in rowsT, ptrT and valT
+               std::vector<Int>& ptrT, std::vector<Int>& rowsT) {
+  transpose(ptr.size() - 1, rows.size(), ptr.data(), rows.data(), ptrT.data(),
+            rowsT.data());
+}
 
-  Int n = ptr.size() - 1;
+void transpose(Int n, Int nz, const Int* ptr, const Int* rows,
+               const double* val, Int* ptrT, Int* rowsT, double* valT) {
+  // Compute the transpose of the matrix and return it in rowsT, ptrT and valT
 
   std::vector<Int> work(n);
 
   // count the entries in each row into work
-  for (Int i = 0; i < ptr.back(); ++i) {
+  for (Int i = 0; i < nz; ++i) {
     ++work[rows[i]];
   }
 
   // sum row sums to obtain pointers
-  counts2Ptr(ptrT, work);
+  counts2Ptr(n, ptrT, work.data());
 
   for (Int j = 0; j < n; ++j) {
     for (Int el = ptr[j]; el < ptr[j + 1]; ++el) {
@@ -80,6 +85,13 @@ void transpose(const std::vector<Int>& ptr, const std::vector<Int>& rows,
       valT[pos] = val[el];
     }
   }
+}
+
+void transpose(const std::vector<Int>& ptr, const std::vector<Int>& rows,
+               const std::vector<double>& val, std::vector<Int>& ptrT,
+               std::vector<Int>& rowsT, std::vector<double>& valT) {
+  transpose(ptr.size() - 1, rows.size(), ptr.data(), rows.data(), val.data(),
+            ptrT.data(), rowsT.data(), valT.data());
 }
 
 void permuteSym(const std::vector<Int>& iperm, std::vector<Int>& ptr,
@@ -117,7 +129,7 @@ void permuteSym(const std::vector<Int>& iperm, std::vector<Int>& ptr,
 
   // get column pointers by summing the count of nonzeros in each column.
   // copy column pointers into work
-  counts2Ptr(new_ptr, work);
+  counts2Ptr(n, new_ptr.data(), work.data());
 
   std::vector<Int> new_rows(new_ptr.back());
   std::vector<double> new_val;
@@ -222,51 +234,11 @@ void dfsPostorder(Int node, Int& start, std::vector<Int>& head,
   }
 }
 
-void processEdge(Int j, Int i, const std::vector<Int>& first,
-                 std::vector<Int>& maxfirst, std::vector<Int>& delta,
-                 std::vector<Int>& prevleaf, std::vector<Int>& ancestor) {
-  // Process edge of skeleton matrix.
-  // Taken from Tim Davis "Direct Methods for Sparse Linear Systems".
-
-  // j not a leaf of ith row subtree
-  if (i <= j || first[j] <= maxfirst[i]) {
-    return;
-  }
-
-  // max first[j] so far
-  maxfirst[i] = first[j];
-
-  // previous leaf of ith row subtree
-  Int jprev = prevleaf[i];
-
-  // A(i,j) is in the skeleton matrix
-  delta[j]++;
-
-  if (jprev != -1) {
-    // find least common ancestor of jprev and j
-    Int q = jprev;
-    while (q != ancestor[q]) {
-      q = ancestor[q];
-    }
-
-    // path compression
-    Int sparent;
-    for (Int s = jprev; s != q; s = sparent) {
-      sparent = ancestor[s];
-      ancestor[s] = q;
-    }
-
-    // consider overlap
-    delta[q]--;
-  }
-
-  // previous leaf of ith subtree set to j
-  prevleaf[i] = j;
-}
-
 Int64 getDiagStart(Int n, Int k, Int nb, Int n_blocks,
                    std::vector<Int64>& start, bool triang) {
   // start position of diagonal blocks for blocked dense formats
+  if (n_blocks == 0) return 0;
+
   start.assign(n_blocks, 0);
   for (Int i = 1; i < n_blocks; ++i) {
     start[i] = start[i - 1] + nb * (n - (i - 1) * nb);
@@ -300,16 +272,15 @@ Int maxDepthTree(const std::vector<Int>& parent) {
   return max_depth;
 }
 
-void fullFromLower(const std::vector<Int>& ptrL, const std::vector<Int>& rowsL,
+void fullFromLower(Int n, Int nz, const Int* ptrL, const Int* rowsL,
                    std::vector<Int>& ptrF, std::vector<Int>& rowsF) {
   // Given a sparse matrix in lower triangular format, build the same matrix in
   // full format, without diagonal entries.
 
-  std::vector<Int> rowsU(rowsL.size());
-  std::vector<Int> ptrU(ptrL.size());
-  transpose(ptrL, rowsL, ptrU, rowsU);
+  std::vector<Int> rowsU(nz);
+  std::vector<Int> ptrU(n + 1);
+  transpose(n, nz, ptrL, rowsL, ptrU.data(), rowsU.data());
 
-  const Int n = ptrL.size() - 1;
   std::vector<Int> work(n);
   for (Int j = 0; j < n; ++j) {
     for (Int el = ptrU[j]; el < ptrU[j + 1]; ++el) {
@@ -321,7 +292,7 @@ void fullFromLower(const std::vector<Int>& ptrL, const std::vector<Int>& rowsL,
   }
 
   ptrF.assign(n + 1, 0);
-  counts2Ptr(ptrF, work);
+  counts2Ptr(n, ptrF.data(), work.data());
   rowsF.assign(ptrF.back(), 0);
   for (Int j = 0; j < n; ++j) {
     for (Int el = ptrU[j]; el < ptrU[j + 1]; ++el) {
@@ -343,11 +314,16 @@ double snSpops(double clique_size) {
 }
 
 Clock::Clock() { start(); }
-void Clock::start() { t0 = std::chrono::high_resolution_clock::now(); }
+void Clock::start() { t0 = std::chrono::steady_clock::now(); }
 double Clock::stop() const {
-  auto t1 = std::chrono::high_resolution_clock::now();
+  auto t1 = std::chrono::steady_clock::now();
   std::chrono::duration<double> d = t1 - t0;
   return d.count();
 }
+
+TempTimer::TempTimer(const char* s) : name{s} {}
+void TempTimer::start() { clock.start(); }
+void TempTimer::stop() { time += clock.stop(); }
+TempTimer::~TempTimer() { printf("Measured %10s: %e\n", name.c_str(), time); }
 
 }  // namespace hipo

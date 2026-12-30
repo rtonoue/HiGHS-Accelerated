@@ -21,7 +21,7 @@ static inline void tolower(std::string& s) {
 }
 
 Filereader* Filereader::getFilereader(const HighsLogOptions& log_options,
-                                      const std::string filename) {
+                                      const std::string& filename) {
   Filereader* reader;
   std::string extension = getFilenameExt(filename);
   if (extension == "gz") {
@@ -77,11 +77,17 @@ std::string extractModelName(const std::string& filename) {
   std::string name = filename;
   std::size_t found = name.find_last_of("/\\");
   if (found < name.size()) name = name.substr(found + 1);
-  found = name.find_last_of(".");
+  found = name.find_last_of('.');
+  // If no extension to remove, return the name
+  if (found == std::string::npos) return name;
   if (name.substr(found + 1) == "gz") {
+    // Strip off any gz extension
     name.erase(found, name.size() - found);
-    found = name.find_last_of(".");
+    found = name.find_last_of('.');
+    // If no remaining extension to remove, return the name
+    if (found == std::string::npos) return name;
   }
+  // Strip off any remaining extension
   if (found < name.size()) name.erase(found, name.size() - found);
   return name;
 }

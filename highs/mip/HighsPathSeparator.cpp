@@ -176,7 +176,7 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
   std::vector<HighsInt> inds;
   std::vector<double> solval;
   std::vector<double> upper;
-  std::vector<uint8_t> isIntegral;
+  std::vector<HighsBool> isIntegral;
   std::array<double, 2> scales;
   for (HighsInt i = 0; i != lp.num_row_; ++i) {
     switch (rowtype[i]) {
@@ -360,11 +360,14 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
                              bestInArcCol != -1;
         if (keepRow) aggregatedPath.emplace_back(baseRowInds, baseRowVals);
 
-        // generate cut
+        // In 1.16, cleaning a sum also depends on the variable bounds.
+        // Extracting cliques from the forward cut can tighten those bounds.
+        const HighsDomain& domain = mip.mipdata_->getDomain();
+        const HighsInt numChanges = domain.getNumDomainChanges();
         double rhs = 0;
         success = cutGen.generateCut(transLp, baseRowInds, baseRowVals, rhs);
 
-        if (keepRow) {
+        if (keepRow && domain.getNumDomainChanges() == numChanges) {
           // Restore the row and negate both copies. Path mixing still needs
           // the reverse row after the second generateCut changes its input.
           auto& saved = aggregatedPath.back();
@@ -377,6 +380,10 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
           }
         } else {
           lpAggregator.getCurrentAggregation(baseRowInds, baseRowVals, true);
+          if (keepRow) {
+            aggregatedPath.back().first = baseRowInds;
+            aggregatedPath.back().second = baseRowVals;
+          }
         }
 
         // generate reverse cut
@@ -434,12 +441,14 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
 
         double delta = 1.0;
 
+        transLp.initMultiRowTransform();
+
         for (HighsInt k = 0; k < pathLen; ++k) {
           bool integralPositive = false;
 
           if (!transLp.transform(aggregatedPath[k].second, tmpUpper, tmpSolval,
                                  aggregatedPath[k].first, rhs[k],
-                                 integralPositive)) {
+                                 integralPositive, false, true)) {
             pathLen = k;
             break;
           }
