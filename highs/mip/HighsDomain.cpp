@@ -39,26 +39,34 @@ struct RowPair4 {
   __m256d hi, lo;
 };
 
-__attribute__((target("avx"))) static inline RowPair4 rowSum4(__m256d a,
-                                                              __m256d b) {
+// Keep 32-byte aligned vectors local to fourBoundsAvx. MinGW can pass
+// RowPair4 through 16-byte aligned temporaries in unoptimized Windows builds.
+#if defined(_WIN32)
+#define HIGHS_ROW_HELPER __attribute__((target("avx"), always_inline))
+#else
+#define HIGHS_ROW_HELPER __attribute__((target("avx")))
+#endif
+
+HIGHS_ROW_HELPER static inline RowPair4 rowSum4(__m256d a, __m256d b) {
   const __m256d x = _mm256_add_pd(a, b);
   const __m256d z = _mm256_sub_pd(x, a);
   const __m256d e = _mm256_sub_pd(a, _mm256_sub_pd(x, z));
   return {x, _mm256_add_pd(e, _mm256_sub_pd(b, z))};
 }
 
-__attribute__((target("avx"))) static inline RowPair4 rowSplit4(__m256d a) {
+HIGHS_ROW_HELPER static inline RowPair4 rowSplit4(__m256d a) {
   const __m256d c = _mm256_mul_pd(_mm256_set1_pd(134217729.), a);
   const __m256d x = _mm256_sub_pd(c, _mm256_sub_pd(c, a));
   return {x, _mm256_sub_pd(a, x)};
 }
 
-__attribute__((target("avx"))) static inline RowPair4 rowDiff4(RowPair4 a,
-                                                               RowPair4 b) {
+HIGHS_ROW_HELPER static inline RowPair4 rowDiff4(RowPair4 a, RowPair4 b) {
   RowPair4 r = rowSum4(a.hi, _mm256_xor_pd(b.hi, _mm256_set1_pd(-0.)));
   r.lo = _mm256_sub_pd(_mm256_add_pd(r.lo, a.lo), b.lo);
   return r;
 }
+
+#undef HIGHS_ROW_HELPER
 
 __attribute__((target("avx"))) static inline bool fourBoundsAvx(
     const HighsCDouble& activity, double side, const HighsCDouble* contribution,
