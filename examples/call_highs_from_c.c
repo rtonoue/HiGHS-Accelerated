@@ -297,10 +297,8 @@ void minimal_api_qp() {
 }
 
 void minimal_api_mps() {
-  // Illustrate the minimal interface for reading an mps file. Assumes
-  // that the model file is check/instances/avgas.mps
-
-  const char* filename = "../HiGHS/check/instances/avgas.mps";
+  // Run the example from the repository root, regardless of its directory name.
+  const char* filename = "check/instances/avgas.mps";
   // Create a Highs instance
   void* highs = Highs_create();
   int run_status;
