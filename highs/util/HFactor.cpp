@@ -929,7 +929,7 @@ void HFactor::buildSimple() {
         colStoreN(iCol, iRow, value);
       }
     }
-    mc_min_pivot[iCol] = maximum * pivot_threshold;
+    mc_min_pivot[iCol] = max(maximum * pivot_threshold, pivot_tolerance);
     clinkAdd(iCol, mc_count_a[iCol]);
   }
   build_synthetic_tick += (num_row + nwork + MCcountX) * 40 + mr_countX * 20;
@@ -1409,7 +1409,7 @@ HighsInt HFactor::buildKernel() {
         mwz_column_mark[mwz_column_index[i]] = true;
 
       // 2.4.6. Fix max value and link list
-      mc_min_pivot[iCol] = max_value * pivot_threshold;
+      mc_min_pivot[iCol] = max(max_value * pivot_threshold, pivot_tolerance);
       if (my_count != mc_count_a[iCol]) {
         clinkDel(iCol);
         clinkAdd(iCol, mc_count_a[iCol]);
@@ -2145,7 +2145,7 @@ void HFactor::btranL(HVector& rhs, const double expected_density,
 #include <immintrin.h>
 #define EARLYMIP_TIGHT_AVX2
 namespace {
-__attribute__((target("avx2,no-popcnt")))
+__attribute__((target("avx2,popcnt")))
 static void tightAvx2(HVector& rhs) {
   const HighsInt n = rhs.count;
   HighsInt* index = rhs.index.data();
@@ -2194,7 +2194,8 @@ namespace {
 // Consume a retained value once, before advancing to the next sparse index.
 static inline void compactForUpdate(HVector& rhs) {
 #ifdef EARLYMIP_TIGHT_AVX2
-  if (!rhs.packFlag && rhs.count >= 8 && __builtin_cpu_supports("avx2")) {
+  if (!rhs.packFlag && rhs.count >= 8 && __builtin_cpu_supports("avx2") &&
+      __builtin_cpu_supports("popcnt")) {
     tightAvx2(rhs);
     return;
   }

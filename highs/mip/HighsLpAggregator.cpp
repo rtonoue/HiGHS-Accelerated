@@ -28,7 +28,7 @@ HighsLpAggregator::HighsLpAggregator(const HighsLpRelaxation& lprelaxation)
 namespace {
 // Each table entry lists the active lanes from low to high, followed by
 // unused offsets. Writes to the unused slots stay within the resized vector.
-__attribute__((target("avx2,no-popcnt")))
+__attribute__((target("avx2,popcnt")))
 static HighsInt addRowAvx2(HighsSparseVectorSum& sum, const HighsInt* inds,
                            const double* vals, HighsInt len, double weight) {
   static_assert(std::is_trivially_copyable<HighsCDouble>::value &&
@@ -125,7 +125,8 @@ void HighsLpAggregator::addRow(HighsInt row, double weight) {
 
   HighsInt done = 0;
 #ifdef EARLYMIP_ADDROW_AVX2
-  if (len >= 8 && __builtin_cpu_supports("avx2"))
+  if (len >= 8 && __builtin_cpu_supports("avx2") &&
+      __builtin_cpu_supports("popcnt"))
     done = addRowAvx2(vectorsum, inds, vals, len, weight);
 #endif
   for (HighsInt i = done; i != len; ++i)

@@ -1711,7 +1711,7 @@ void HighsSparseMatrix::priceByRowWithSwitch(
 namespace {
 #ifdef EARLYMIP_LOCATE_AVX2
 // No load past the end of the search interval, even in the final group.
-__attribute__((target("avx2,no-popcnt")))
+__attribute__((target("avx2,popcnt")))
 static HighsInt locateAvx2(const HighsInt* columns, HighsInt pos,
                            const HighsInt end, const HighsInt wanted) {
   const __m256i key = _mm256_set1_epi32(wanted);
@@ -1732,7 +1732,8 @@ static HighsInt locateAvx2(const HighsInt* columns, HighsInt pos,
 static inline HighsInt locateInRow(const HighsInt* columns, HighsInt pos,
                                    const HighsInt end, const HighsInt wanted) {
 #ifdef EARLYMIP_LOCATE_AVX2
-  if (end - pos >= 8 && __builtin_cpu_supports("avx2"))
+  if (end - pos >= 8 && __builtin_cpu_supports("avx2") &&
+      __builtin_cpu_supports("popcnt"))
     return locateAvx2(columns, pos, end, wanted);
 #endif
   while (pos < end && columns[pos] != wanted) ++pos;
