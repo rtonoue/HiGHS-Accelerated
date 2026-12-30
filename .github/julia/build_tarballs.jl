@@ -15,7 +15,8 @@ sources = [
 ]
 
 script = raw"""
-cd $WORKSPACE/srcdir/HiGHS
+# GitSource uses the repository name, which differs for forks.
+cd "$(dirname "$WORKSPACE"/srcdir/*/Version.txt)"
 
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/fix-cli11.patch
 
@@ -52,6 +53,7 @@ fi
 cmake --install build
 
 install_license LICENSE.txt
+install_license highs/cds/LICENSE highs/cds/NOTICE
 """
 
 products = [

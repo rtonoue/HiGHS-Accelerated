@@ -14,16 +14,16 @@ jobs:
       - uses: actions/checkout@v6
       - name: Build HiGHS
         run: |
-         cmake -E make_directory /__w/HiGHS/HiGHS/build
-         cmake -E make_directory /__w/HiGHS/HiGHS/nugets
-         cmake -E make_directory /__w/HiGHS/HiGHS/test_nuget
+         cmake -E make_directory build
+         cmake -E make_directory nugets
+         cmake -E make_directory test_nuget
 
       - name: Configure CMake
-        working-directory: /__w/HiGHS/HiGHS/build
+        working-directory: build
         run: cmake $GITHUB_WORKSPACE -DCSHARP=ON -DBUILD_DOTNET=ON
 
       - name: Build
-        working-directory: /__w/HiGHS/HiGHS/build
+        working-directory: build
         run: cmake --build . --config Release --parallel
 
       - uses: actions/setup-dotnet@v5
@@ -31,24 +31,24 @@ jobs:
           dotnet-version: '6.0.x'
 
       - name: Dotnet pack
-        working-directory: /__w/HiGHS/HiGHS/build/dotnet/Highs.Native
+        working-directory: build/dotnet/Highs.Native
         run: dotnet pack -c Release /p:Version=1.16.1
 
       - name: Add local feed
-        run: dotnet nuget add source /__w/HiGHS/HiGHS/nugets
+        run: dotnet nuget add source "$GITHUB_WORKSPACE/nugets"
 
       - name: Dotnet push to local feed
-        working-directory: /__w/HiGHS/HiGHS/build/dotnet/Highs.Native
-        run: dotnet nuget push ./bin/Release/*.nupkg -s /__w/HiGHS/HiGHS/nugets
+        working-directory: build/dotnet/Highs.Native
+        run: dotnet nuget push ./bin/Release/*.nupkg -s "$GITHUB_WORKSPACE/nugets"
 
       - name: Create new project and test
         shell: bash
-        working-directory: /__w/HiGHS/HiGHS/test_nuget
+        working-directory: test_nuget
         run: |
           dotnet new console
           rm Program.cs
           cp $GITHUB_WORKSPACE/examples/call_highs_from_csharp.cs .
-          dotnet add package Highs.Native -s /__w/HiGHS/HiGHS/nugets
+          dotnet add package Highs.Native -s "$GITHUB_WORKSPACE/nugets"
           dotnet run
 
   build_linux_8:
@@ -58,16 +58,16 @@ jobs:
       - uses: actions/checkout@v6
       - name: Build HiGHS
         run: |
-         cmake -E make_directory /__w/HiGHS/HiGHS/build
-         cmake -E make_directory /__w/HiGHS/HiGHS/nugets
-         cmake -E make_directory /__w/HiGHS/HiGHS/test_nuget
+         cmake -E make_directory build
+         cmake -E make_directory nugets
+         cmake -E make_directory test_nuget
 
       - name: Configure CMake
-        working-directory: /__w/HiGHS/HiGHS/build
+        working-directory: build
         run: cmake $GITHUB_WORKSPACE -DCSHARP=ON -DBUILD_DOTNET=ON
 
       - name: Build
-        working-directory: /__w/HiGHS/HiGHS/build
+        working-directory: build
         run: cmake --build . --config Release --parallel
 
       - uses: actions/setup-dotnet@v5
@@ -75,24 +75,24 @@ jobs:
           dotnet-version: '8.0.x'
 
       - name: Dotnet pack
-        working-directory: /__w/HiGHS/HiGHS/build/dotnet/Highs.Native
+        working-directory: build/dotnet/Highs.Native
         run: dotnet pack -c Release /p:Version=1.16.1
 
       - name: Add local feed
-        run: dotnet nuget add source /__w/HiGHS/HiGHS/nugets
+        run: dotnet nuget add source "$GITHUB_WORKSPACE/nugets"
 
       - name: Dotnet push to local feed
-        working-directory: /__w/HiGHS/HiGHS/build/dotnet/Highs.Native
-        run: dotnet nuget push ./bin/Release/*.nupkg -s /__w/HiGHS/HiGHS/nugets
+        working-directory: build/dotnet/Highs.Native
+        run: dotnet nuget push ./bin/Release/*.nupkg -s "$GITHUB_WORKSPACE/nugets"
 
       - name: Create new project and test
         shell: bash
-        working-directory: /__w/HiGHS/HiGHS/test_nuget
+        working-directory: test_nuget
         run: |
           dotnet new console
           rm Program.cs
           cp $GITHUB_WORKSPACE/examples/call_highs_from_csharp.cs .
-          dotnet add package Highs.Native -s /__w/HiGHS/HiGHS/nugets
+          dotnet add package Highs.Native -s "$GITHUB_WORKSPACE/nugets"
           dotnet run
 
 

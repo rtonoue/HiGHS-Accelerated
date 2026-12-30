@@ -16,38 +16,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
-      - name: Create Build Environment
-        run: cmake -E make_directory ${{runner.workspace}}/archive
-
-      - name: Create Build Environment
-        run: cmake -E make_directory ${{runner.workspace}}/archive_unzipped
-
-      - name:  Generate archive artifact
+      - name: Generate and verify the source archive
         run: |
-          pwd
-          cd ${{runner.workspace}}
-          pwd
-          tar -czvf source-archive.tar.gz HiGHS
-
-        # --exclude='./archive'
-
-      - name: unzip archive
-        run: |
-          cd ${{runner.workspace}}
-          tar -xvzf source-archive.tar.gz -C ${{runner.workspace}}/archive_unzipped
-
-      - name: ls unziped archive
-        run: |
-          cd ${{runner.workspace}}/archive_unzipped
-          pwd
-          ls
-          cd HiGHS
-          ls
-
-      - name: copy archive
-        run: |
-          cp ${{runner.workspace}}/source-archive.tar.gz .
-          ls
+          git archive --format=tar.gz --prefix=HiGHS/ --output=source-archive.tar.gz HEAD
+          dest=$(mktemp -d)
+          tar -xzf source-archive.tar.gz -C "$dest"
+          for file in CMakeLists.txt Version.txt highs/cds/cds.cpp highs/cds/LICENSE highs/cds/NOTICE; do
+            test -f "$dest/HiGHS/$file"
+          done
 
       - name: Release
         uses: softprops/action-gh-release@v2
