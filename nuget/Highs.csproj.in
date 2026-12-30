@@ -11,7 +11,7 @@
     <Authors>ERGO-Code</Authors>
     <LangVersion>latest</LangVersion>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageLicenseExpression>MIT AND Apache-2.0</PackageLicenseExpression>
     <PackageProjectUrl>https://www.highs.dev</PackageProjectUrl>
     <RepositoryUrl>https://github.com/ERGO-Code/HiGHS</RepositoryUrl>
 
@@ -25,6 +25,10 @@
   <!-- Ensure the README.md file is included in the package -->
   <ItemGroup>
     <None Include="README.md" Pack="true" PackagePath="" />
+    <None Include="LICENSE.txt" Pack="true" PackagePath="" />
+    <None Include="THIRD_PARTY_NOTICES.md" Pack="true" PackagePath="" />
+    <None Include="highs/cds/LICENSE" Pack="true" PackagePath="highs/cds/" />
+    <None Include="highs/cds/NOTICE" Pack="true" PackagePath="highs/cds/" />
     <None Include="HiGHS_Logo.png" Pack="true" PackagePath=""/>
   </ItemGroup>
 

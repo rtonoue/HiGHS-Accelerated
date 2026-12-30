@@ -736,12 +736,15 @@ if (NOT CMAKE_INSTALL_DOCDIR STREQUAL "" AND BUILD_CXX)
   install(FILES
       README.md
       LICENSE.txt
+      THIRD_PARTY_NOTICES.md
       AUTHORS
       CITATION.cff
       CODE_OF_CONDUCT.md
       CONTRIBUTING.md
       FEATURES.md
       DESTINATION ${CMAKE_INSTALL_DOCDIR})
+  install(FILES highs/cds/LICENSE highs/cds/NOTICE
+      DESTINATION ${CMAKE_INSTALL_DOCDIR}/highs/cds)
 endif()
 
 # Set default generator based on platform

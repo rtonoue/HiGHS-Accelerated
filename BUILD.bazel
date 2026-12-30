@@ -50,6 +50,22 @@ cuda_library(
     ],
 )
 
+# Keep the POPSO namespace rename and C++17 requirement local to the adapter.
+cc_library(
+    name = "earlycds",
+    srcs = glob([
+        "highs/cds/**/*.cpp",
+        "highs/cds/src/**/*.hpp",
+    ]),
+    hdrs = ["highs/cds/cds.h"],
+    copts = select({
+        "@rules_cc//cc/compiler:msvc-cl": ["/std:c++17"],
+        "//conditions:default": ["-std=c++17", "-fexceptions", "-ffp-contract=off"],
+    }),
+    includes = ["highs/cds/src"],
+    local_defines = ["milp=earlycds_popso019"],
+)
+
 cc_library(
     name = "highs",
     srcs = [
@@ -83,7 +99,7 @@ cc_library(
         "highs/pdlp/hipdlp/*.hpp",
         "highs/qpsolver/*.hpp",
         "extern/zstr/*.hpp",
-    ]),
+    ], exclude = ["highs/cds/**"]),
     copts = select({
         "@rules_cc//cc/compiler:msvc-cl": [],
         "//conditions:default": [
@@ -127,6 +143,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         "//:config",
+        ":earlycds",
         "@zlib",
     ] + select({
         ":cupdlp_gpu_enabled": [":cupdlp"],

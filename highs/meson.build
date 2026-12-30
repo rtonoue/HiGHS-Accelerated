@@ -385,10 +385,28 @@ if get_option('default_library') == 'static'
 endif
 
 do_install = get_option('do_install')
+if do_install
+  docs_dir = get_option('datadir') / 'doc' / 'highs'
+  install_data('../LICENSE.txt', '../THIRD_PARTY_NOTICES.md', install_dir: docs_dir)
+  install_data('cds/LICENSE', 'cds/NOTICE', install_dir: docs_dir / 'highs' / 'cds')
+endif
+
+# Match CMake's private POPSO namespace and include its objects in both
+# shared and static builds of HiGHS.
+earlycds = static_library('earlycds',
+                          'cds/cds.cpp',
+                          'cds/src/milp/core/sparse.cpp',
+                          'cds/src/milp/search/conflict.cpp',
+                          'cds/src/milp/search/mip_problem.cpp',
+                          'cds/src/milp/heuristics/cdsearch.cpp',
+                          include_directories: include_directories('cds/src'),
+                          cpp_args: ['-Dmilp=earlycds_popso019'],
+                          pic: true)
 
 if not get_option('with_pybind11')
 highslib = library('highs',
                    highslib_srcs + highs_conf_file,
+                   link_whole: earlycds,
                    dependencies: _deps,
                    cpp_args: _highs_cpp_suppressions + _args,
                    c_args: _highs_c_suppressions + _args,
@@ -446,6 +464,7 @@ if get_option('with_pybind11')
 
   highslib = library('highs',
                      highslib_srcs + highs_conf_file,
+                     link_whole: earlycds,
                      dependencies: _deps,
                      cpp_args: _highs_cpp_suppressions + _args,
                      c_args: _highs_c_suppressions + _args,
