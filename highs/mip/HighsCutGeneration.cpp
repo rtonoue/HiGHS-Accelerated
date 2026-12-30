@@ -6,6 +6,7 @@
 /*                                                                       */
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 #include "mip/HighsCutGeneration.h"
+
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -45,8 +46,6 @@ struct CutScaleRange {
   }
 };
 }  // namespace
-
-
 
 #include "../extern/pdqsort/pdqsort.h"
 #include "mip/HighsDomain.h"
@@ -381,8 +380,8 @@ bool HighsCutGeneration::separateLiftedMixedIntegerCover() {
     } else if (i + 1 == coversize || threshold > vals[cover[i + 1]]) {
       cplusend = i + 1;
     } else {
-      cplusend = std::upper_bound(cover.begin() + i + 2, cover.end(),
-                                  threshold, less) -
+      cplusend = std::upper_bound(cover.begin() + i + 2, cover.end(), threshold,
+                                  less) -
                  cover.begin();
     }
 
@@ -462,10 +461,9 @@ bool HighsCutGeneration::separateLiftedMixedIntegerCover() {
   // Keep the original compensated expressions for both constants.
   const double firstBoundary = double(-1 * al + r);
   const double firstLift = double(-1 * (al - r));
-  const bool firstInterval = kmin <= -1 && al > 0.0 &&
-                             firstBoundary >= -double(al) &&
-                             std::isfinite(firstBoundary) &&
-                             std::isfinite(firstLift);
+  const bool firstInterval =
+      kmin <= -1 && al > 0.0 && firstBoundary >= -double(al) &&
+      std::isfinite(firstBoundary) && std::isfinite(firstLift);
 
   auto phi_l = [&](double a) {
     assert(a < 0);
@@ -506,11 +504,11 @@ bool HighsCutGeneration::separateLiftedMixedIntegerCover() {
   // quotient truncates to 0 or 1. A trial at p = -1 cannot succeed
   // when both its original thresholds are nonpositive.
   const double eps = std::numeric_limits<double>::epsilon();
-  const bool skipNegative =
-      cplussize == 0 && std::numeric_limits<double>::is_iec559 &&
-      std::numeric_limits<double>::digits == 53 &&
-      double(al) >= eps && double(al) <= 1.0 / eps &&
-      m[0] + (-1) * al + r <= 0.0 && m[0] + 0 * al <= 0.0;
+  const bool skipNegative = cplussize == 0 &&
+                            std::numeric_limits<double>::is_iec559 &&
+                            std::numeric_limits<double>::digits == 53 &&
+                            double(al) >= eps && double(al) <= 1.0 / eps &&
+                            m[0] + (-1) * al + r <= 0.0 && m[0] + 0 * al <= 0.0;
 
   auto gamma_l = [&](double z) {
     assert(z > 0);
@@ -588,7 +586,7 @@ static double fast_floor(double x) { return (int64_t)x - (x < (int64_t)x); }
 
 // The indices are collected by a single forward pass over the cut.
 // Lane arithmetic is independent. Keep both reductions strictly sequential.
-#if !defined(EARLYMIP_DISABLE_SIMD) && !defined(_MSC_VER) && \
+#if !defined(EARLYMIP_DISABLE_SIMD) && !defined(_MSC_VER) &&            \
     defined(__x86_64__) && defined(__GNUC__) && !defined(HIGHSINT64) && \
     !defined(CMIR_SCALAR) && !defined(__FAST_MATH__) && !defined(__FMA__)
 #include <immintrin.h>
@@ -596,12 +594,10 @@ static double fast_floor(double x) { return (int64_t)x - (x < (int64_t)x); }
 #endif
 namespace {
 #ifdef HIGHS_CMIR_PACKED
-__attribute__((target("avx2")))
-static HighsInt scoreCmirBlocks(const HighsInt* ids, HighsInt count,
-                               const double* vals, const double* sol,
-                               const double* upper, double feastol, double scale,
-                               double f0, double inv, double& viol,
-                               double& sqrnorm) {
+__attribute__((target("avx2"))) static HighsInt scoreCmirBlocks(
+    const HighsInt* ids, HighsInt count, const double* vals, const double* sol,
+    const double* upper, double feastol, double scale, double f0, double inv,
+    double& viol, double& sqrnorm) {
   // The caller passes two distinct local scalars, disjoint from the row.
   double vSum = viol, nSum = sqrnorm;
   const __m256d zero = _mm256_setzero_pd();
@@ -630,11 +626,11 @@ static HighsInt scoreCmirBlocks(const HighsInt* ids, HighsInt count,
     const __m256d fj = _mm256_sub_pd(scaled, down);
     const __m256d lift = _mm256_mul_pd(_mm256_sub_pd(fj, fraction), factor);
     const __m256d aj = _mm256_add_pd(down, _mm256_max_pd(lift, zero));
-    const __m256d lowerSkip = _mm256_and_pd(
-        _mm256_cmp_pd(aj, zero, _CMP_GT_OQ), _mm256_cmp_pd(x, tol, _CMP_LE_OQ));
-    const __m256d upperSkip = _mm256_and_pd(
-        _mm256_cmp_pd(aj, zero, _CMP_LT_OQ),
-        _mm256_cmp_pd(x, _mm256_sub_pd(ub, tol), _CMP_GE_OQ));
+    const __m256d lowerSkip = _mm256_and_pd(_mm256_cmp_pd(aj, zero, _CMP_GT_OQ),
+                                            _mm256_cmp_pd(x, tol, _CMP_LE_OQ));
+    const __m256d upperSkip =
+        _mm256_and_pd(_mm256_cmp_pd(aj, zero, _CMP_LT_OQ),
+                      _mm256_cmp_pd(x, _mm256_sub_pd(ub, tol), _CMP_GE_OQ));
     const __m256d kept =
         _mm256_andnot_pd(_mm256_or_pd(lowerSkip, upperSkip), aj);
     double v[4], n[4];
@@ -682,12 +678,11 @@ static inline void scoreCmir(const HighsInt* ids, HighsInt count,
 namespace {
 #ifdef HIGHS_CMIR_PACKED
 template <class Accept>
-__attribute__((target("avx2")))
-static void batchCmirScales(
+__attribute__((target("avx2"))) static void batchCmirScales(
     const std::vector<double>& deltas, double rhs,
     const std::vector<HighsInt>& ids, const double* vals, const double* sol,
-    const double* upper, double tol, double cont, double norm,
-    double fmin, double fmax, double maxScale, Accept& accept) {
+    const double* upper, double tol, double cont, double norm, double fmin,
+    double fmax, double maxScale, Accept& accept) {
   double ds[4], scales[4], fractions[4], factors[4], v[4], n[4];
   int filled = 0;
   for (double delta : deltas) {
@@ -724,10 +719,11 @@ static void batchCmirScales(
       const __m256d ub = _mm256_set1_pd(upper[j]);
       const __m256d lowerSkip = _mm256_and_pd(
           _mm256_cmp_pd(aj, zero, _CMP_GT_OQ), _mm256_cmp_pd(x, t, _CMP_LE_OQ));
-      const __m256d upperSkip = _mm256_and_pd(
-          _mm256_cmp_pd(aj, zero, _CMP_LT_OQ),
-          _mm256_cmp_pd(x, _mm256_sub_pd(ub, t), _CMP_GE_OQ));
-      const __m256d kept = _mm256_andnot_pd(_mm256_or_pd(lowerSkip, upperSkip), aj);
+      const __m256d upperSkip =
+          _mm256_and_pd(_mm256_cmp_pd(aj, zero, _CMP_LT_OQ),
+                        _mm256_cmp_pd(x, _mm256_sub_pd(ub, t), _CMP_GE_OQ));
+      const __m256d kept =
+          _mm256_andnot_pd(_mm256_or_pd(lowerSkip, upperSkip), aj);
       viol = _mm256_add_pd(viol, _mm256_mul_pd(aj, x));
       sqr = _mm256_add_pd(sqr, _mm256_mul_pd(kept, kept));
     }
@@ -737,8 +733,8 @@ static void batchCmirScales(
     filled = 0;
   }
   for (int k = 0; k < filled; ++k) {
-    scoreCmir(ids.data(), (HighsInt)ids.size(), vals, sol, upper, tol, scales[k],
-              fractions[k], factors[k], v[k], n[k]);
+    scoreCmir(ids.data(), (HighsInt)ids.size(), vals, sol, upper, tol,
+              scales[k], fractions[k], factors[k], v[k], n[k]);
     accept(ds[k], v[k], n[k]);
   }
 }
@@ -749,8 +745,8 @@ static inline void firstCmirScales(
     const std::vector<double>& deltas, double rhs,
     const std::vector<HighsInt>& integerinds, const double* vals,
     const double* sol, const double* upper, double feastol,
-    double continuouscontribution, double continuoussqrnorm,
-    double f0min, double f0max, double maxCMirScale, Accept& accept) {
+    double continuouscontribution, double continuoussqrnorm, double f0min,
+    double f0max, double maxCMirScale, Accept& accept) {
 #ifdef HIGHS_CMIR_PACKED
   if (Batch && deltas.size() >= 4 && __builtin_cpu_supports("avx2") &&
       __builtin_cpu_supports("popcnt")) {
@@ -775,9 +771,8 @@ static inline void firstCmirScales(
     double sqrnorm = contscale * contscale * continuoussqrnorm;
     double viol = contscale * continuouscontribution - downrhs;
 
-    scoreCmir(integerinds.data(), (HighsInt)integerinds.size(), vals,
-              sol, upper, feastol, scale, f0,
-              oneoveroneminusf0, viol, sqrnorm);
+    scoreCmir(integerinds.data(), (HighsInt)integerinds.size(), vals, sol,
+              upper, feastol, scale, f0, oneoveroneminusf0, viol, sqrnorm);
     accept(delta, viol, sqrnorm);
   }
 }
@@ -868,8 +863,8 @@ bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
     }
   };
   firstCmirScales<true>(deltas, double(rhs), integerinds, vals, solval.data(),
-      upper.data(), feastol, continuouscontribution, continuoussqrnorm,
-      f0min, f0max, maxCMirScale, take);
+                        upper.data(), feastol, continuouscontribution,
+                        continuoussqrnorm, f0min, f0max, maxCMirScale, take);
 
   if (bestdelta == -1) return false;
 

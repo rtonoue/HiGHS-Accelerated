@@ -1,5 +1,5 @@
-#include "util/HFactorConst.h"
 #include "HighsSoftMemory.h"
+#include "util/HFactorConst.h"
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 /*                                                                       */
 /*    This file is part of the HiGHS linear optimization suite           */
@@ -7,23 +7,21 @@
 /*    Available as open-source under the MIT License                     */
 /*                                                                       */
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
-#include "mip/HighsMipSolverData.h"
-
 #include <random>
 #include <sstream>
 
 #include "../extern/pdqsort/pdqsort.h"
+#include "activation507.h"
+#include "cds_async.h"
 #include "lp_data/HighsLpUtils.h"
 #include "lp_data/HighsModelUtils.h"
+#include "mip/HighsMipSolverData.h"
 #include "mip/HighsPseudocost.h"
 #include "mip/HighsRedcostFixing.h"
 #include "mip/MipTimer.h"
 #include "parallel/HighsParallel.h"
 #include "presolve/HPresolve.h"
 #include "util/HighsIntegers.h"
-
-#include "activation507.h"
-#include "cds_async.h"
 
 HighsMipSolverData::HighsMipSolverData(HighsMipSolver& mipsolver)
     : mipsolver(mipsolver),
@@ -1098,7 +1096,8 @@ void HighsMipSolverData::runSetup() {
     // arrays again on restarts, where they can reuse the old capacities.
     using namespace highs_memory;
     const Bytes storage = addBytes(
-        multiplyBytes(mipsolver.numNonzero(), sizeof(HighsInt) + sizeof(double)),
+        multiplyBytes(mipsolver.numNonzero(),
+                      sizeof(HighsInt) + sizeof(double)),
         addBytes(multiplyBytes(Bytes(mipsolver.numRow()) + 1, sizeof(HighsInt)),
                  multiplyBytes(mipsolver.numCol(), 2 * sizeof(HighsInt))));
     if (wouldStop(storage) || (!storage && stopping())) {
@@ -2248,9 +2247,9 @@ restart:
     // First child basis import can allocate HFactor before the next LP
     // check. Bound the entry count by nnz + rows, without scanning A.
     using namespace highs_memory;
-    const Bytes pairs = 1 + kMCExtraEntriesMultiplier +
-        2 * kLFactorExtraEntriesMultiplier + 2 * kUFactorExtraEntriesMultiplier +
-        kPFEntriesMultiplier;
+    const Bytes pairs =
+        1 + kMCExtraEntriesMultiplier + 2 * kLFactorExtraEntriesMultiplier +
+        2 * kUFactorExtraEntriesMultiplier + kPFEntriesMultiplier;
     const Bytes per = pairs * (sizeof(HighsInt) + sizeof(double)) +
                       kMRExtraEntriesMultiplier * sizeof(HighsInt);
     const Bytes estimate = multiplyBytes(
@@ -2996,7 +2995,8 @@ void HighsMipSolverData::queryExternalSolution(
     const double original_space_objective_value,
     const ExternalMipSolutionQueryOrigin external_solution_query_origin) {
   assert(!mipsolver.submip);
-  if (external_solution_query_origin != kExternalMipSolutionQueryOriginBeforeDive)
+  if (external_solution_query_origin !=
+      kExternalMipSolutionQueryOriginBeforeDive)
     cds_async::poll(mipsolver, "query");
   HighsCallback* callback = mipsolver.callback_;
   const bool use_callback =

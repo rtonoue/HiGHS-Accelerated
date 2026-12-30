@@ -14,8 +14,8 @@
 namespace presolve {
 
 static void reorderStrengtheningIndices(
-    std::vector<HighsInt>& indices, const std::vector<HighsCDouble>& reducedcost,
-    size_t dirty) {
+    std::vector<HighsInt>& indices,
+    const std::vector<HighsCDouble>& reducedcost, size_t dirty) {
   auto precedes = [&](HighsInt i1, HighsInt i2) {
     return std::make_pair(reducedcost[i1], i1) >
            std::make_pair(reducedcost[i2], i2);

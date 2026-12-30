@@ -1386,7 +1386,7 @@ bool HighsSparseMatrix::debugPartitionOk(const int8_t* in_partition) const {
 
 #include <cmath>
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
-    !defined(EARLYMIP_DISABLE_SIMD) && !defined(HIGHSINT64) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(HIGHSINT64) &&        \
     !defined(__FAST_MATH__) && !defined(__FMA__)
 #include <immintrin.h>
 #define EARLYMIP_SCAN_AVX2
@@ -1415,8 +1415,9 @@ struct PriceOffsets {
     }
   }
 };
-__attribute__((target("avx2,popcnt")))
-static HighsInt scanAvx2(HighsInt n, double* a, HighsInt* out) {
+__attribute__((target("avx2,popcnt"))) static HighsInt scanAvx2(HighsInt n,
+                                                                double* a,
+                                                                HighsInt* out) {
   static const PriceOffsets offsets;
   const __m256d tiny = _mm256_set1_pd(kHighsTiny);
   const __m256d sign = _mm256_set1_pd(-0.);
@@ -1425,15 +1426,17 @@ static HighsInt scanAvx2(HighsInt n, double* a, HighsInt* out) {
     const __m256d x = _mm256_loadu_pd(a + i);
     const __m256d y = _mm256_loadu_pd(a + i + 4);
     // A failed ordered '<' keeps the original value, including NaNs.
-    const __m256d dx = _mm256_cmp_pd(_mm256_andnot_pd(sign,x),tiny,_CMP_LT_OQ);
-    const __m256d dy = _mm256_cmp_pd(_mm256_andnot_pd(sign,y),tiny,_CMP_LT_OQ);
-    _mm256_storeu_pd(a+i, _mm256_andnot_pd(dx,x));
-    _mm256_storeu_pd(a+i+4, _mm256_andnot_pd(dy,y));
-    const unsigned mask = 255 ^ (_mm256_movemask_pd(dx) |
-                                 (_mm256_movemask_pd(dy) << 4));
+    const __m256d dx =
+        _mm256_cmp_pd(_mm256_andnot_pd(sign, x), tiny, _CMP_LT_OQ);
+    const __m256d dy =
+        _mm256_cmp_pd(_mm256_andnot_pd(sign, y), tiny, _CMP_LT_OQ);
+    _mm256_storeu_pd(a + i, _mm256_andnot_pd(dx, x));
+    _mm256_storeu_pd(a + i + 4, _mm256_andnot_pd(dy, y));
+    const unsigned mask =
+        255 ^ (_mm256_movemask_pd(dx) | (_mm256_movemask_pd(dy) << 4));
     if (!mask) continue;
-    const __m128i row = _mm_loadl_epi64(
-        reinterpret_cast<const __m128i*>(offsets.lane[mask]));
+    const __m128i row =
+        _mm_loadl_epi64(reinterpret_cast<const __m128i*>(offsets.lane[mask]));
     const __m256i pos = _mm256_cvtepi8_epi32(row);
     _mm256_maskstore_epi32(out + count,
                            _mm256_cmpgt_epi32(pos, _mm256_set1_epi32(-1)),
@@ -1452,18 +1455,19 @@ static HighsInt scanAvx2(HighsInt n, double* a, HighsInt* out) {
 
 #ifdef EARLYMIP_SCAN_AVX2
 static bool canScan512() {
-  return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl") &&
-         __builtin_cpu_supports("avx2") && __builtin_cpu_supports("popcnt");
+  return __builtin_cpu_supports("avx512f") &&
+         __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx2") &&
+         __builtin_cpu_supports("popcnt");
 }
 #endif
 #ifdef EARLYMIP_SCAN_AVX2
-__attribute__((target("avx512f,avx512vl,avx2,popcnt")))
-static HighsInt scan512BW(HighsInt n, double* a, HighsInt* out) {
+__attribute__((target("avx512f,avx512vl,avx2,popcnt"))) static HighsInt
+scan512BW(HighsInt n, double* a, HighsInt* out) {
   HighsInt count = 0, i = 0;
   const __m512d tiny = _mm512_set1_pd(kHighsTiny);
   const __m512i magnitude = _mm512_set1_epi64(0x7fffffffffffffffLL);
-  const __m512i lanes = _mm512_setr_epi32(
-      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+  const __m512i lanes =
+      _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
   for (; i <= n - 16; i += 16) {
     const __m512d x0 = _mm512_loadu_pd(a + i);
     const __m512d abs0 = _mm512_castsi512_pd(
@@ -1510,12 +1514,12 @@ static HighsInt scan512BW(HighsInt n, double* a, HighsInt* out) {
 static HighsInt scanFast(HighsInt n, double* a, HighsInt* out) {
 #ifdef EARLYMIP_SCAN_AVX2
   if (n >= 8 && canScan512()) return scan512BW(n, a, out);
-  if (n >= 8 && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("popcnt"))
+  if (n >= 8 && __builtin_cpu_supports("avx2") &&
+      __builtin_cpu_supports("popcnt"))
     return scanAvx2(n, a, out);
 #endif
   return scanOld(n, a, out);
 }
-
 
 void HighsSparseMatrix::priceByColumn(const bool quad_precision,
                                       HVector& result, const HVector& column,
@@ -1677,7 +1681,8 @@ void HighsSparseMatrix::priceByRowWithSwitch(
     } else {
       this->priceByRowDenseResult(result.array, column, next_index);
       // Determine indices of nonzeros in result
-      result.count = scanFast(num_col_, result.array.data(), result.index.data());
+      result.count =
+          scanFast(num_col_, result.array.data(), result.index.data());
     }
   } else {
     if (quad_precision) {
@@ -1711,13 +1716,13 @@ void HighsSparseMatrix::priceByRowWithSwitch(
 namespace {
 #ifdef EARLYMIP_LOCATE_AVX2
 // No load past the end of the search interval, even in the final group.
-__attribute__((target("avx2,popcnt")))
-static HighsInt locateAvx2(const HighsInt* columns, HighsInt pos,
-                           const HighsInt end, const HighsInt wanted) {
+__attribute__((target("avx2,popcnt"))) static HighsInt locateAvx2(
+    const HighsInt* columns, HighsInt pos, const HighsInt end,
+    const HighsInt wanted) {
   const __m256i key = _mm256_set1_epi32(wanted);
   for (; end - pos >= 8; pos += 8) {
-    const __m256i block = _mm256_loadu_si256(
-        reinterpret_cast<const __m256i*>(columns + pos));
+    const __m256i block =
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(columns + pos));
     const __m256i match = _mm256_cmpeq_epi32(block, key);
     const unsigned mask = _mm256_movemask_ps(_mm256_castsi256_ps(match));
     if (mask) return pos + __builtin_ctz(mask);
@@ -1881,7 +1886,8 @@ void HighsSparseMatrix::priceByRowDenseResult(
       &result != &this->value_ && from_index < column.count) {
     const HighsInt* starts = this->start_.data();
     const HighsInt* ends = this->format_ == MatrixFormat::kRowwisePartitioned
-                               ? this->p_end_.data() : starts + 1;
+                               ? this->p_end_.data()
+                               : starts + 1;
     const HighsInt* cols = this->index_.data();
     const double* coeff = this->value_.data();
     double* out = result.data();

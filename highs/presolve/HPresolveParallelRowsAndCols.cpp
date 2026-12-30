@@ -11,12 +11,12 @@
 #include <limits>
 #include <memory>
 #include <new>
-#include "util/HighsHash.h"
 
 #include "../extern/pdqsort/pdqsort.h"
 #include "mip/HighsMipSolverData.h"
 #include "presolve/HPresolve.h"
 #include "presolve/HPresolveUtils.h"
+#include "util/HighsHash.h"
 
 namespace presolve {
 
@@ -149,10 +149,12 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
         if (colsize[Acol[i]] == 1) {
           colHashes[Acol[i]] = Arow[i];
         } else {
-          preweight::combine(rowHashes[Arow[i]], weights[Acol[i]],
-                             preweight::code(Avalue[i] / rowMax[Arow[i]].first));
-          preweight::combine(colHashes[Acol[i]], weights[Arow[i]],
-                             preweight::code(Avalue[i] / colMax[Acol[i]].first));
+          preweight::combine(
+              rowHashes[Arow[i]], weights[Acol[i]],
+              preweight::code(Avalue[i] / rowMax[Arow[i]].first));
+          preweight::combine(
+              colHashes[Acol[i]], weights[Arow[i]],
+              preweight::code(Avalue[i] / colMax[Acol[i]].first));
         }
       }
     } else {
@@ -162,12 +164,12 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
         if (colsize[Acol[i]] == 1) {
           colHashes[Acol[i]] = Arow[i];
         } else {
-          HighsHashHelpers::sparse_combine(rowHashes[Arow[i]], Acol[i],
-                                           preweight::code(
-                                               Avalue[i] / rowMax[Arow[i]].first));
-          HighsHashHelpers::sparse_combine(colHashes[Acol[i]], Arow[i],
-                                           preweight::code(
-                                               Avalue[i] / colMax[Acol[i]].first));
+          HighsHashHelpers::sparse_combine(
+              rowHashes[Arow[i]], Acol[i],
+              preweight::code(Avalue[i] / rowMax[Arow[i]].first));
+          HighsHashHelpers::sparse_combine(
+              colHashes[Acol[i]], Arow[i],
+              preweight::code(Avalue[i] / colMax[Acol[i]].first));
         }
       }
     }

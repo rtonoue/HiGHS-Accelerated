@@ -9,13 +9,12 @@
  * @brief Types of solution classes
  */
 #include "util/HFactor.h"
-#include <cstdint>
-#include <cstring>
 
 #include <algorithm>
-#include <cmath>
-
 #include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <iostream>
 
 #include "../extern/pdqsort/pdqsort.h"
@@ -68,7 +67,7 @@ static void solveMatrixT(const HighsInt X_Start, const HighsInt x_end,
 // coordinates for arithmetic. A negative row count in slot zero is
 // distinct from any basis row and also invalidates the view on extension.
 static inline const HighsInt* lowerChildren(const std::vector<HighsInt>& work,
-                                          HighsInt rows, size_t entries) {
+                                            HighsInt rows, size_t entries) {
   return rows > 0 && entries && work.size() > entries && work[0] == -rows
              ? work.data() + 1
              : nullptr;
@@ -532,9 +531,10 @@ void HFactor::btranImpl(HVector& vector, const double expected_density,
        1.0 * vector.count * inv_num_row > kHyperCancel)) {
     factor_timer.start(FactorBtranLower, factor_timer_clock_pointer);
     factor_timer.start(FactorBtranLowerSps, factor_timer_clock_pointer);
-    indexed = lowerIndexed(num_row, l_pivot_index.data(), lr_start.data(),
-                 lr_index.data(), lr_value.data(), vector.index.data(),
-                 vector.array.data(), vector.count);
+    indexed =
+        lowerIndexed(num_row, l_pivot_index.data(), lr_start.data(),
+                     lr_index.data(), lr_value.data(), vector.index.data(),
+                     vector.array.data(), vector.count);
     factor_timer.stop(FactorBtranLowerSps, factor_timer_clock_pointer);
     factor_timer.stop(FactorBtranLower, factor_timer_clock_pointer);
   } else {
@@ -1718,8 +1718,9 @@ namespace {
 using std::fabs;
 template <bool Backward>
 static inline void lowerOld(HighsInt num_row, const HighsInt* l_pivot_index,
-    const HighsInt* l_start, const HighsInt* l_index, const double* l_value,
-    HighsInt* rhs_index, double* rhs_array, HighsInt& rhs_count) {
+                            const HighsInt* l_start, const HighsInt* l_index,
+                            const double* l_value, HighsInt* rhs_index,
+                            double* rhs_array, HighsInt& rhs_count) {
   if (Backward) {
     for (HighsInt i = num_row - 1; i >= 0; i--) {
       HighsInt pivotRow = l_pivot_index[i];
@@ -1752,7 +1753,7 @@ static inline void lowerOld(HighsInt num_row, const HighsInt* l_pivot_index,
 }  // namespace
 // Included after lowerOld<Backward>, extracted from HFactor::[fb]tranL.
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
-    !defined(EARLYMIP_DISABLE_SIMD) && !defined(HIGHSINT64) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(HIGHSINT64) &&        \
     !defined(__FAST_MATH__) && !defined(__FMA__)
 #include <immintrin.h>
 #define EARLYMIP_LOWER_AVX2
@@ -1767,23 +1768,24 @@ static unsigned lowerSkipped[2] = {}, lowerChecked[2] = {};
 #endif
 
 template <bool Backward>
-__attribute__((target("avx2")))
-static HighsInt lowerAvx2(HighsInt n, const HighsInt* row,
-                          const HighsInt* start, const HighsInt* target,
-                          const double* value, HighsInt* index, double* rhs,
-                          HighsInt count) {
+__attribute__((target("avx2"))) static HighsInt lowerAvx2(
+    HighsInt n, const HighsInt* row, const HighsInt* start,
+    const HighsInt* target, const double* value, HighsInt* index, double* rhs,
+    HighsInt count) {
   HighsInt remaining = n;
   while (remaining >= 8) {
     const HighsInt i = Backward ? remaining - 8 : n - remaining;
-    const __m256i rows = _mm256_loadu_si256(
-        reinterpret_cast<const __m256i*>(row + i));
-    const __m256d lo = _mm256_i32gather_pd(rhs, _mm256_castsi256_si128(rows), 8);
-    const __m256d hi = _mm256_i32gather_pd(rhs, _mm256_extracti128_si256(rows,1), 8);
-    const __m256i bits = _mm256_castpd_si256(_mm256_or_pd(lo,hi));
+    const __m256i rows =
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + i));
+    const __m256d lo =
+        _mm256_i32gather_pd(rhs, _mm256_castsi256_si128(rows), 8);
+    const __m256d hi =
+        _mm256_i32gather_pd(rhs, _mm256_extracti128_si256(rows, 1), 8);
+    const __m256i bits = _mm256_castpd_si256(_mm256_or_pd(lo, hi));
 #ifdef EARLYMIP_LOWER_TEST
     ++lowerChecked[Backward];
 #endif
-    if (_mm256_testz_si256(bits,bits)) {
+    if (_mm256_testz_si256(bits, bits)) {
 #ifdef EARLYMIP_LOWER_TEST
       ++lowerSkipped[Backward];
 #endif
@@ -1816,12 +1818,14 @@ static HighsInt lowerAvx2(HighsInt n, const HighsInt* row,
     // original order before probing again. Re-read all dependent pivots.
     const HighsInt len = remaining < 16 ? remaining : 16;
     const HighsInt begin = Backward ? remaining - len : i;
-    lowerOld<Backward>(len, row+begin, start+begin, target, value, index, rhs, count);
+    lowerOld<Backward>(len, row + begin, start + begin, target, value, index,
+                       rhs, count);
     remaining -= len;
   }
   if (remaining) {
     const HighsInt i = Backward ? 0 : n - remaining;
-    lowerOld<Backward>(remaining, row+i, start+i, target, value, index, rhs, count);
+    lowerOld<Backward>(remaining, row + i, start + i, target, value, index, rhs,
+                       count);
   }
   return count;
 }
@@ -1835,7 +1839,7 @@ static void lowerFast(HighsInt num_row, const HighsInt* l_pivot_index,
 #ifdef EARLYMIP_LOWER_AVX2
   if (num_row >= 8 && __builtin_cpu_supports("avx2")) {
     rhs_count = lowerAvx2<Backward>(num_row, l_pivot_index, l_start, l_index,
-                                   l_value, rhs_index, rhs_array, rhs_count);
+                                    l_value, rhs_index, rhs_array, rhs_count);
     return;
   }
 #endif
@@ -1844,22 +1848,22 @@ static void lowerFast(HighsInt num_row, const HighsInt* l_pivot_index,
 }
 }  // namespace
 
-
 // Keep exactly the entries that the scalar lower solve keeps, including
 // its strict threshold. Unordered comparisons must produce +0.
 #ifdef EARLYMIP_LOWER_AVX2
 static bool canPackLower() {
-  return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl") &&
-         __builtin_cpu_supports("avx2") && __builtin_cpu_supports("popcnt");
+  return __builtin_cpu_supports("avx512f") &&
+         __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx2") &&
+         __builtin_cpu_supports("popcnt");
 }
 
-__attribute__((target("avx512f,avx512vl,avx2,popcnt")))
-static HighsInt packLower512(HighsInt n, double* a, HighsInt* out) {
+__attribute__((target("avx512f,avx512vl,avx2,popcnt"))) static HighsInt
+packLower512(HighsInt n, double* a, HighsInt* out) {
   HighsInt count = 0, i = 0;
   const __m512d tiny = _mm512_set1_pd(kHighsTiny);
   const __m512i magnitude = _mm512_set1_epi64(0x7fffffffffffffffLL);
-  const __m512i lanes = _mm512_setr_epi32(
-      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+  const __m512i lanes =
+      _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
   for (; i <= n - 16; i += 16) {
     const __m512d x0 = _mm512_loadu_pd(a + i);
     const __m512d abs0 = _mm512_castsi512_pd(
@@ -1912,8 +1916,8 @@ static bool lowerIndexed(HighsInt n, const HighsInt* row, const HighsInt* start,
   const HighsInt split = HighsInt(
       std::upper_bound(start + n / 4, start + n + 1, HighsInt(0)) - start - 1);
   count = 0;
-  lowerFast<true>(n - split, row + split, start + split, target, value,
-                  index, rhs, count);
+  lowerFast<true>(n - split, row + split, start + split, target, value, index,
+                  rhs, count);
   if (count <= n * 0.1) {
     // The final vector may need its original pivot ordering.
     lowerFast<true>(split, row, start, target, value, index, rhs, count);
@@ -1939,10 +1943,9 @@ static bool lowerIndexed(HighsInt n, const HighsInt* row, const HighsInt* start,
 #ifdef EARLYMIP_LOWER_AVX2
 // L has a fixed row permutation. In the initial run of empty columns,
 // no pivot can affect another, but FT still needs indices in pivot order.
-__attribute__((target("avx512f,avx512vl,avx2,popcnt")))
-static HighsInt forwardLower512(HighsInt n, const HighsInt* row,
-                                const HighsInt* start, HighsInt* index,
-                                double* rhs, HighsInt& count) {
+__attribute__((target("avx512f,avx512vl,avx2,popcnt"))) static HighsInt
+forwardLower512(HighsInt n, const HighsInt* row, const HighsInt* start,
+                HighsInt* index, double* rhs, HighsInt& count) {
   const __m512i magnitude = _mm512_set1_epi64(0x7fffffffffffffffLL);
   const __m512d tiny = _mm512_set1_pd(kHighsTiny);
   HighsInt i = 0;
@@ -1950,8 +1953,10 @@ static HighsInt forwardLower512(HighsInt n, const HighsInt* row,
   // proves that every column in it is empty, including the last one.
   for (; i <= n - 16 && start[i + 16] == 0; i += 16) {
     const __m512i rows = _mm512_loadu_si512(row + i);
-    const __m512d x0 = _mm512_i32gather_pd(_mm512_castsi512_si256(rows), rhs, 8);
-    const __m512d x1 = _mm512_i32gather_pd(_mm512_extracti64x4_epi64(rows, 1), rhs, 8);
+    const __m512d x0 =
+        _mm512_i32gather_pd(_mm512_castsi512_si256(rows), rhs, 8);
+    const __m512d x1 =
+        _mm512_i32gather_pd(_mm512_extracti64x4_epi64(rows, 1), rhs, 8);
     const __m512i b0 = _mm512_castpd_si512(x0);
     const __m512i b1 = _mm512_castpd_si512(x1);
     const unsigned nonzero = _mm512_test_epi64_mask(b0, b0) |
@@ -1959,8 +1964,9 @@ static HighsInt forwardLower512(HighsInt n, const HighsInt* row,
     if (!nonzero) continue;
     const __m512d a0 = _mm512_castsi512_pd(_mm512_and_si512(b0, magnitude));
     const __m512d a1 = _mm512_castsi512_pd(_mm512_and_si512(b1, magnitude));
-    const unsigned keep = _mm512_cmp_pd_mask(a0, tiny, _CMP_GT_OQ) |
-                          (unsigned(_mm512_cmp_pd_mask(a1, tiny, _CMP_GT_OQ)) << 8);
+    const unsigned keep =
+        _mm512_cmp_pd_mask(a0, tiny, _CMP_GT_OQ) |
+        (unsigned(_mm512_cmp_pd_mask(a1, tiny, _CMP_GT_OQ)) << 8);
     const __m512i packed = _mm512_maskz_compress_epi32(keep, rows);
     const unsigned used = __builtin_popcount(keep);
     _mm512_mask_storeu_epi32(index + count, (1u << used) - 1u, packed);
@@ -1976,10 +1982,11 @@ static HighsInt forwardLower512(HighsInt n, const HighsInt* row,
 }
 #endif
 
-static inline void finishLower(
-    HighsInt first, HighsInt num_row, const HighsInt* l_pivot_index,
-    const HighsInt* l_start, const HighsInt* l_index, const double* l_value,
-    HighsInt* rhs_index, double* rhs_array, HighsInt& rhs_count) {
+static inline void finishLower(HighsInt first, HighsInt num_row,
+                               const HighsInt* l_pivot_index,
+                               const HighsInt* l_start, const HighsInt* l_index,
+                               const double* l_value, HighsInt* rhs_index,
+                               double* rhs_array, HighsInt& rhs_count) {
   for (HighsInt i = first; i < num_row; i++) {
     HighsInt pivotRow = l_pivot_index[i];
     const double pivot_multiplier = rhs_array[pivotRow];
@@ -1997,10 +2004,12 @@ static inline void finishLower(
 // The input was gathered into a fully zeroed array. Until the first
 // listed pivot with a nonempty column, no row can reach any other row.
 // Only the listed entries can require a write, in pivot order.
-static inline void startLowerFromColumn(
-    HVector& rhs, HighsInt num_row, const HighsInt* lookup,
-    const HighsInt* pivot, const HighsInt* start, const HighsInt* index,
-    const double* value) {
+static inline void startLowerFromColumn(HVector& rhs, HighsInt num_row,
+                                        const HighsInt* lookup,
+                                        const HighsInt* pivot,
+                                        const HighsInt* start,
+                                        const HighsInt* index,
+                                        const double* value) {
   HighsInt first = num_row;
   HighsInt positions[8];
   HighsInt used = 0;
@@ -2066,11 +2075,11 @@ void HFactor::ftranL(HVector& rhs, const double expected_density,
     HighsInt first = 0;
 #ifdef EARLYMIP_LOWER_AVX2
     if (num_row >= 16 && l_start[16] == 0 && canPackLower())
-      first = forwardLower512(num_row, l_pivot_index.data(), l_start,
-                              rhs_index, rhs_array, rhs_count);
+      first = forwardLower512(num_row, l_pivot_index.data(), l_start, rhs_index,
+                              rhs_array, rhs_count);
 #endif
-    finishLower(first, num_row, l_pivot_index.data(), l_start, l_index,
-                l_value, rhs_index, rhs_array, rhs_count);
+    finishLower(first, num_row, l_pivot_index.data(), l_start, l_index, l_value,
+                rhs_index, rhs_array, rhs_count);
     // Save the count
     rhs.count = rhs_count;
     factor_timer.stop(FactorFtranLowerSps, factor_timer_clock_pointer);
@@ -2107,8 +2116,8 @@ void HFactor::btranL(HVector& rhs, const double expected_density,
     // Local accumulation of RHS count
     HighsInt rhs_count = 0;
     // Transform
-    lowerFast<true>(num_row, l_pivot_index.data(), lr_start,
-                     lr_index, lr_value, rhs_index, rhs_array, rhs_count);
+    lowerFast<true>(num_row, l_pivot_index.data(), lr_start, lr_index, lr_value,
+                    rhs_index, rhs_array, rhs_count);
     // Save the count
     rhs.count = rhs_count;
     factor_timer.stop(FactorBtranLowerSps, factor_timer_clock_pointer);
@@ -2139,14 +2148,13 @@ void HFactor::btranL(HVector& rhs, const double expected_density,
   factor_timer.stop(FactorBtranLower, factor_timer_clock_pointer);
 }
 
-#if !defined(EARLYMIP_DISABLE_SIMD) && !defined(_MSC_VER) && \
+#if !defined(EARLYMIP_DISABLE_SIMD) && !defined(_MSC_VER) &&            \
     defined(__x86_64__) && defined(__GNUC__) && !defined(HIGHSINT64) && \
     !defined(__FAST_MATH__)
 #include <immintrin.h>
 #define EARLYMIP_TIGHT_AVX2
 namespace {
-__attribute__((target("avx2,popcnt")))
-static void tightAvx2(HVector& rhs) {
+__attribute__((target("avx2,popcnt"))) static void tightAvx2(HVector& rhs) {
   const HighsInt n = rhs.count;
   HighsInt* index = rhs.index.data();
   double* array = rhs.array.data();
@@ -2155,12 +2163,16 @@ static void tightAvx2(HVector& rhs) {
   const __m256d sign = _mm256_set1_pd(-0.0);
   const __m256d tiny = _mm256_set1_pd(kHighsTiny);
   for (; n - i >= 8; i += 8) {
-    const __m256i rows = _mm256_loadu_si256(
-        reinterpret_cast<const __m256i*>(index + i));
-    const __m256d a = _mm256_i32gather_pd(array, _mm256_castsi256_si128(rows), 8);
-    const __m256d b = _mm256_i32gather_pd(array, _mm256_extracti128_si256(rows, 1), 8);
-    const __m256d keepA = _mm256_cmp_pd(_mm256_andnot_pd(sign, a), tiny, _CMP_GE_OQ);
-    const __m256d keepB = _mm256_cmp_pd(_mm256_andnot_pd(sign, b), tiny, _CMP_GE_OQ);
+    const __m256i rows =
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(index + i));
+    const __m256d a =
+        _mm256_i32gather_pd(array, _mm256_castsi256_si128(rows), 8);
+    const __m256d b =
+        _mm256_i32gather_pd(array, _mm256_extracti128_si256(rows, 1), 8);
+    const __m256d keepA =
+        _mm256_cmp_pd(_mm256_andnot_pd(sign, a), tiny, _CMP_GE_OQ);
+    const __m256d keepB =
+        _mm256_cmp_pd(_mm256_andnot_pd(sign, b), tiny, _CMP_GE_OQ);
     if (_mm256_movemask_pd(_mm256_and_pd(keepA, keepB)) == 15) {
       // Load all eight before the possibly overlapping store.
       if (used != i)
@@ -2227,15 +2239,14 @@ static inline void compactForUpdate(HVector& rhs) {
 }  // namespace
 
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
-    !defined(EARLYMIP_DISABLE_SIMD) && !defined(HIGHSINT64) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(HIGHSINT64) &&        \
     !defined(__FAST_MATH__) && !defined(__FMA__)
 #include <immintrin.h>
 #define EARLYMIP_UPPER_DIAGONAL_512
 
-__attribute__((target("avx512f,avx512vl,avx2,popcnt")))
-static HighsInt upperDiagonal512(HighsInt end, const HighsInt* row,
-                                 const double* pivot, HighsInt* index,
-                                 double* rhs, HighsInt& count) {
+__attribute__((target("avx512f,avx512vl,avx2,popcnt"))) static HighsInt
+upperDiagonal512(HighsInt end, const HighsInt* row, const double* pivot,
+                 HighsInt* index, double* rhs, HighsInt& count) {
   const __m256i reverse = _mm256_set_epi32(0, 1, 2, 3, 4, 5, 6, 7);
   const __m512i wide = _mm512_cvtepi32_epi64(reverse);
   const __m512i magnitude = _mm512_set1_epi64(0x7fffffffffffffffLL);
@@ -2245,10 +2256,11 @@ static HighsInt upperDiagonal512(HighsInt end, const HighsInt* row,
     end -= 8;
     // Lane zero is the last pivot. Deleted slots must never read rhs.
     const __m256i rows = _mm256_permutevar8x32_epi32(
-        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + end)), reverse);
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + end)),
+        reverse);
     const __mmask8 live = _mm256_cmpge_epi32_mask(rows, _mm256_setzero_si256());
-    const __m512d x = _mm512_mask_i32gather_pd(_mm512_setzero_pd(), live,
-                                               rows, rhs, 8);
+    const __m512d x =
+        _mm512_mask_i32gather_pd(_mm512_setzero_pd(), live, rows, rhs, 8);
     const __m512i bits = _mm512_castpd_si512(x);
     const __mmask8 nonzero = _mm512_test_epi64_mask(bits, bits);
     if (!nonzero) continue;
@@ -2264,8 +2276,8 @@ static HighsInt upperDiagonal512(HighsInt end, const HighsInt* row,
     // Retained entries with pivot +1 and rejected positive zeros are final.
     const __m512i d =
         _mm512_permutexvar_epi64(wide, _mm512_loadu_si512(pivot + end));
-    unsigned fix = (nonzero & ~keep) |
-                   _mm512_mask_cmpneq_epi64_mask(keep, d, one);
+    unsigned fix =
+        (nonzero & ~keep) | _mm512_mask_cmpneq_epi64_mask(keep, d, one);
     while (fix) {
       const unsigned lane = __builtin_ctz(fix);
       const HighsInt k = end + 7 - HighsInt(lane);
@@ -2282,8 +2294,8 @@ static HighsInt upperDiagonal512(HighsInt end, const HighsInt* row,
 #endif
 
 static HighsInt upperDiagonal(HighsInt end, const HighsInt* row,
-                              const double* pivot, HighsInt* index,
-                              double* rhs, HighsInt& count) {
+                              const double* pivot, HighsInt* index, double* rhs,
+                              HighsInt& count) {
 #ifdef EARLYMIP_UPPER_DIAGONAL_512
   if (end >= 8 && __builtin_cpu_supports("avx512f") &&
       __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx2") &&
@@ -2292,7 +2304,6 @@ static HighsInt upperDiagonal(HighsInt end, const HighsInt* row,
 #endif
   return end;
 }
-
 
 #if defined(__SSE__) || defined(_M_X64)
 #include <xmmintrin.h>
@@ -2303,9 +2314,12 @@ bool HFactor::canPairFtran(double density_a, double density_b) const {
   // The expected density alone suffices to select regular U in each
   // call. Never attempt a fallback after processing the FT updates.
   if (update_method != kUpdateMethodFt || !(density_a > kHyperFtranU) ||
-      !(density_b > kHyperFtranU)) return false;
-#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && !defined(__FAST_MATH__) && !defined(__FMA__)
-  return (_mm_getcsr() & 0xffc0u) == 0x1f80u && std::fegetround() == FE_TONEAREST;
+      !(density_b > kHyperFtranU))
+    return false;
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
+    !defined(__FAST_MATH__) && !defined(__FMA__)
+  return (_mm_getcsr() & 0xffc0u) == 0x1f80u &&
+         std::fegetround() == FE_TONEAREST;
 #else
   return false;
 #endif
@@ -2354,9 +2368,11 @@ void HFactor::ftranPair(HVector& rhs, double density_a, HVector& rhs2,
     const HighsInt n = std::min(num_row, u_pivot_count);
     // Only search for the split if the first half is diagonal and
     // the prefix is large enough to amortize a second loop.
-    const HighsInt diagonal = n >= 256 && u_end[n / 2 - 1] == 0
-        ? HighsInt(std::upper_bound(u_end + n / 2, u_end + n, HighsInt(0)) - u_end)
-        : 0;
+    const HighsInt diagonal =
+        n >= 256 && u_end[n / 2 - 1] == 0
+            ? HighsInt(std::upper_bound(u_end + n / 2, u_end + n, HighsInt(0)) -
+                       u_end)
+            : 0;
     double rhs2_synthetic_tick = 0;
     HighsInt* rhs2_index = rhs2.index.data();
     double* rhs2_array = rhs2.array.data();
@@ -2386,7 +2402,7 @@ void HFactor::ftranPair(HVector& rhs, double density_a, HVector& rhs2,
       }
       if (a && b) {
 #if defined(__x86_64__) && defined(__SSE2__) && defined(__GNUC__) && \
-    !defined(_MSC_VER) && !defined(EARLYMIP_DISABLE_SIMD) && \
+    !defined(_MSC_VER) && !defined(EARLYMIP_DISABLE_SIMD) &&         \
     !defined(HIGHSINT64) && !defined(__FAST_MATH__) && !defined(__FMA__)
         // Keep the scatter in column order, even for repeated row indices.
         // The two independent right hand sides occupy separate lanes.
@@ -2414,77 +2430,76 @@ void HFactor::ftranPair(HVector& rhs, double density_a, HVector& rhs2,
           out[u_index[k]] -= multiplier * u_value[k];
       }
     };
-    for (HighsInt i = u_pivot_count - 1; i >= n; --i) solveColumn(i,true);
-    for (HighsInt i = n - 1; i >= diagonal; --i) solveColumn(i,false);
+    for (HighsInt i = u_pivot_count - 1; i >= n; --i) solveColumn(i, true);
+    for (HighsInt i = n - 1; i >= diagonal; --i) solveColumn(i, false);
     {
-    // No off-diagonal updates remain. A positive zero already has
-    // the required bit pattern, and division by +1 leaves x unchanged.
-    const auto finishPivot = [&](HighsInt k) {
-      const HighsInt row = u_pivot_index[k];
-      if (row == -1) return;
-      const double x = rhs_array[row];
-      if (fabs(x) > kHighsTiny) {
-        rhs_index[rhs_count++] = row;
-        const double d = u_pivot_value[k];
-        if (d != 1.0) rhs_array[row] = x / d;
-      } else if (x != 0.0 || std::signbit(x)) {
-        rhs_array[row] = 0.0;
+      // No off-diagonal updates remain. A positive zero already has
+      // the required bit pattern, and division by +1 leaves x unchanged.
+      const auto finishPivot = [&](HighsInt k) {
+        const HighsInt row = u_pivot_index[k];
+        if (row == -1) return;
+        const double x = rhs_array[row];
+        if (fabs(x) > kHighsTiny) {
+          rhs_index[rhs_count++] = row;
+          const double d = u_pivot_value[k];
+          if (d != 1.0) rhs_array[row] = x / d;
+        } else if (x != 0.0 || std::signbit(x)) {
+          rhs_array[row] = 0.0;
+        }
+      };
+      HighsInt remaining =
+          upperDiagonal(diagonal, u_pivot_index.data(), u_pivot_value.data(),
+                        rhs_index, rhs_array, rhs_count);
+      while (remaining >= 2) {
+        finishPivot(remaining - 1);
+        finishPivot(remaining - 2);
+        remaining -= 2;
       }
-    };
-    HighsInt remaining = upperDiagonal(diagonal, u_pivot_index.data(),
-                                       u_pivot_value.data(), rhs_index,
-                                       rhs_array, rhs_count);
-    while (remaining >= 2) {
-      finishPivot(remaining - 1);
-      finishPivot(remaining - 2);
-      remaining -= 2;
-    }
-    if (remaining) finishPivot(0);
-    // Save the count
-    rhs.count = rhs_count;
-    rhs.synthetic_tick +=
-        rhs_synthetic_tick * 15 + (u_pivot_count - num_row) * 10;
+      if (remaining) finishPivot(0);
+      // Save the count
+      rhs.count = rhs_count;
+      rhs.synthetic_tick +=
+          rhs_synthetic_tick * 15 + (u_pivot_count - num_row) * 10;
     }
     {
-    // No off-diagonal updates remain. A positive zero already has
-    // the required bit pattern, and division by +1 leaves x unchanged.
-    const auto finishPivot = [&](HighsInt k) {
-      const HighsInt row = u_pivot_index[k];
-      if (row == -1) return;
-      const double x = rhs2_array[row];
-      if (fabs(x) > kHighsTiny) {
-        rhs2_index[rhs2_count++] = row;
-        const double d = u_pivot_value[k];
-        if (d != 1.0) rhs2_array[row] = x / d;
-      } else if (x != 0.0 || std::signbit(x)) {
-        rhs2_array[row] = 0.0;
+      // No off-diagonal updates remain. A positive zero already has
+      // the required bit pattern, and division by +1 leaves x unchanged.
+      const auto finishPivot = [&](HighsInt k) {
+        const HighsInt row = u_pivot_index[k];
+        if (row == -1) return;
+        const double x = rhs2_array[row];
+        if (fabs(x) > kHighsTiny) {
+          rhs2_index[rhs2_count++] = row;
+          const double d = u_pivot_value[k];
+          if (d != 1.0) rhs2_array[row] = x / d;
+        } else if (x != 0.0 || std::signbit(x)) {
+          rhs2_array[row] = 0.0;
+        }
+      };
+      HighsInt remaining =
+          upperDiagonal(diagonal, u_pivot_index.data(), u_pivot_value.data(),
+                        rhs2_index, rhs2_array, rhs2_count);
+      while (remaining >= 2) {
+        finishPivot(remaining - 1);
+        finishPivot(remaining - 2);
+        remaining -= 2;
       }
-    };
-    HighsInt remaining = upperDiagonal(diagonal, u_pivot_index.data(),
-                                       u_pivot_value.data(), rhs2_index,
-                                       rhs2_array, rhs2_count);
-    while (remaining >= 2) {
-      finishPivot(remaining - 1);
-      finishPivot(remaining - 2);
-      remaining -= 2;
-    }
-    if (remaining) finishPivot(0);
-    // Save the count
-    rhs2.count = rhs2_count;
-    rhs2.synthetic_tick +=
-        rhs2_synthetic_tick * 15 + (u_pivot_count - num_row) * 10;
+      if (remaining) finishPivot(0);
+      // Save the count
+      rhs2.count = rhs2_count;
+      rhs2.synthetic_tick +=
+          rhs2_synthetic_tick * 15 + (u_pivot_count - num_row) * 10;
     }
   }
   rhs.reIndex();
   rhs2.reIndex();
 }
 
-
 void HFactor::ftranTriple(HVector& rhs, double density_a, HVector& rhs2,
                           double density_b, bool fresh_column, HVector& rhs3,
                           double density_c) const {
-  if (&rhs == &rhs2 || &rhs == &rhs3 || &rhs2 == &rhs3 ||
-      rhs.count < 0 || rhs2.count < 0 || rhs3.count <= 0 ||
+  if (&rhs == &rhs2 || &rhs == &rhs3 || &rhs2 == &rhs3 || rhs.count < 0 ||
+      rhs2.count < 0 || rhs3.count <= 0 ||
       !canPairFtran(density_a, density_b) ||
       !canPairFtran(density_a, density_c)) {
     if (rhs3.count) ftranCall(rhs3, density_c);
@@ -2511,7 +2526,7 @@ void HFactor::ftranTriple(HVector& rhs, double density_a, HVector& rhs2,
   compactForUpdate(rhs2);
   {
 #if defined(__x86_64__) && defined(__SSE2__) && defined(__GNUC__) && \
-    !defined(_MSC_VER) && !defined(EARLYMIP_DISABLE_SIMD) && \
+    !defined(_MSC_VER) && !defined(EARLYMIP_DISABLE_SIMD) &&         \
     !defined(HIGHSINT64) && !defined(__FAST_MATH__) && !defined(__FMA__)
 #define EARLYMIP_TRIPLE_SSE
 #endif
@@ -2534,9 +2549,11 @@ void HFactor::ftranTriple(HVector& rhs, double density_a, HVector& rhs2,
     const HighsInt n = std::min(num_row, u_pivot_count);
     // Only search for the split if the first half is diagonal and
     // the prefix is large enough to amortize a second loop.
-    const HighsInt diagonal = n >= 256 && u_end[n / 2 - 1] == 0
-        ? HighsInt(std::upper_bound(u_end + n / 2, u_end + n, HighsInt(0)) - u_end)
-        : 0;
+    const HighsInt diagonal =
+        n >= 256 && u_end[n / 2 - 1] == 0
+            ? HighsInt(std::upper_bound(u_end + n / 2, u_end + n, HighsInt(0)) -
+                       u_end)
+            : 0;
     double rhs2_synthetic_tick = 0;
     HighsInt* rhs2_index = rhs2.index.data();
     double* rhs2_array = rhs2.array.data();
@@ -2627,94 +2644,94 @@ void HFactor::ftranTriple(HVector& rhs, double density_a, HVector& rhs2,
       }
     };
 
-    for (HighsInt i = u_pivot_count - 1; i >= n; --i) solveColumn(i,true);
-    for (HighsInt i = n - 1; i >= diagonal; --i) solveColumn(i,false);
+    for (HighsInt i = u_pivot_count - 1; i >= n; --i) solveColumn(i, true);
+    for (HighsInt i = n - 1; i >= diagonal; --i) solveColumn(i, false);
     {
-    // No off-diagonal updates remain. A positive zero already has
-    // the required bit pattern, and division by +1 leaves x unchanged.
-    const auto finishPivot = [&](HighsInt k) {
-      const HighsInt row = u_pivot_index[k];
-      if (row == -1) return;
-      const double x = rhs_array[row];
-      if (fabs(x) > kHighsTiny) {
-        rhs_index[rhs_count++] = row;
-        const double d = u_pivot_value[k];
-        if (d != 1.0) rhs_array[row] = x / d;
-      } else if (x != 0.0 || std::signbit(x)) {
-        rhs_array[row] = 0.0;
+      // No off-diagonal updates remain. A positive zero already has
+      // the required bit pattern, and division by +1 leaves x unchanged.
+      const auto finishPivot = [&](HighsInt k) {
+        const HighsInt row = u_pivot_index[k];
+        if (row == -1) return;
+        const double x = rhs_array[row];
+        if (fabs(x) > kHighsTiny) {
+          rhs_index[rhs_count++] = row;
+          const double d = u_pivot_value[k];
+          if (d != 1.0) rhs_array[row] = x / d;
+        } else if (x != 0.0 || std::signbit(x)) {
+          rhs_array[row] = 0.0;
+        }
+      };
+      HighsInt remaining =
+          upperDiagonal(diagonal, u_pivot_index.data(), u_pivot_value.data(),
+                        rhs_index, rhs_array, rhs_count);
+      while (remaining >= 2) {
+        finishPivot(remaining - 1);
+        finishPivot(remaining - 2);
+        remaining -= 2;
       }
-    };
-    HighsInt remaining = upperDiagonal(diagonal, u_pivot_index.data(),
-                                       u_pivot_value.data(), rhs_index,
-                                       rhs_array, rhs_count);
-    while (remaining >= 2) {
-      finishPivot(remaining - 1);
-      finishPivot(remaining - 2);
-      remaining -= 2;
-    }
-    if (remaining) finishPivot(0);
-    // Save the count
-    rhs.count = rhs_count;
-    rhs.synthetic_tick +=
-        rhs_synthetic_tick * 15 + (u_pivot_count - num_row) * 10;
-    }
-    {
-    // No off-diagonal updates remain. A positive zero already has
-    // the required bit pattern, and division by +1 leaves x unchanged.
-    const auto finishPivot = [&](HighsInt k) {
-      const HighsInt row = u_pivot_index[k];
-      if (row == -1) return;
-      const double x = rhs2_array[row];
-      if (fabs(x) > kHighsTiny) {
-        rhs2_index[rhs2_count++] = row;
-        const double d = u_pivot_value[k];
-        if (d != 1.0) rhs2_array[row] = x / d;
-      } else if (x != 0.0 || std::signbit(x)) {
-        rhs2_array[row] = 0.0;
-      }
-    };
-    HighsInt remaining = upperDiagonal(diagonal, u_pivot_index.data(),
-                                       u_pivot_value.data(), rhs2_index,
-                                       rhs2_array, rhs2_count);
-    while (remaining >= 2) {
-      finishPivot(remaining - 1);
-      finishPivot(remaining - 2);
-      remaining -= 2;
-    }
-    if (remaining) finishPivot(0);
-    // Save the count
-    rhs2.count = rhs2_count;
-    rhs2.synthetic_tick +=
-        rhs2_synthetic_tick * 15 + (u_pivot_count - num_row) * 10;
+      if (remaining) finishPivot(0);
+      // Save the count
+      rhs.count = rhs_count;
+      rhs.synthetic_tick +=
+          rhs_synthetic_tick * 15 + (u_pivot_count - num_row) * 10;
     }
     {
-    // No off-diagonal updates remain. A positive zero already has
-    // the required bit pattern, and division by +1 leaves x unchanged.
-    const auto finishPivot = [&](HighsInt k) {
-      const HighsInt row = u_pivot_index[k];
-      if (row == -1) return;
-      const double x = rhs3_array[row];
-      if (fabs(x) > kHighsTiny) {
-        rhs3_index[rhs3_count++] = row;
-        const double d = u_pivot_value[k];
-        if (d != 1.0) rhs3_array[row] = x / d;
-      } else if (x != 0.0 || std::signbit(x)) {
-        rhs3_array[row] = 0.0;
+      // No off-diagonal updates remain. A positive zero already has
+      // the required bit pattern, and division by +1 leaves x unchanged.
+      const auto finishPivot = [&](HighsInt k) {
+        const HighsInt row = u_pivot_index[k];
+        if (row == -1) return;
+        const double x = rhs2_array[row];
+        if (fabs(x) > kHighsTiny) {
+          rhs2_index[rhs2_count++] = row;
+          const double d = u_pivot_value[k];
+          if (d != 1.0) rhs2_array[row] = x / d;
+        } else if (x != 0.0 || std::signbit(x)) {
+          rhs2_array[row] = 0.0;
+        }
+      };
+      HighsInt remaining =
+          upperDiagonal(diagonal, u_pivot_index.data(), u_pivot_value.data(),
+                        rhs2_index, rhs2_array, rhs2_count);
+      while (remaining >= 2) {
+        finishPivot(remaining - 1);
+        finishPivot(remaining - 2);
+        remaining -= 2;
       }
-    };
-    HighsInt remaining = upperDiagonal(diagonal, u_pivot_index.data(),
-                                       u_pivot_value.data(), rhs3_index,
-                                       rhs3_array, rhs3_count);
-    while (remaining >= 2) {
-      finishPivot(remaining - 1);
-      finishPivot(remaining - 2);
-      remaining -= 2;
+      if (remaining) finishPivot(0);
+      // Save the count
+      rhs2.count = rhs2_count;
+      rhs2.synthetic_tick +=
+          rhs2_synthetic_tick * 15 + (u_pivot_count - num_row) * 10;
     }
-    if (remaining) finishPivot(0);
-    // Save the count
-    rhs3.count = rhs3_count;
-    rhs3.synthetic_tick +=
-        rhs3_synthetic_tick * 15 + (u_pivot_count - num_row) * 10;
+    {
+      // No off-diagonal updates remain. A positive zero already has
+      // the required bit pattern, and division by +1 leaves x unchanged.
+      const auto finishPivot = [&](HighsInt k) {
+        const HighsInt row = u_pivot_index[k];
+        if (row == -1) return;
+        const double x = rhs3_array[row];
+        if (fabs(x) > kHighsTiny) {
+          rhs3_index[rhs3_count++] = row;
+          const double d = u_pivot_value[k];
+          if (d != 1.0) rhs3_array[row] = x / d;
+        } else if (x != 0.0 || std::signbit(x)) {
+          rhs3_array[row] = 0.0;
+        }
+      };
+      HighsInt remaining =
+          upperDiagonal(diagonal, u_pivot_index.data(), u_pivot_value.data(),
+                        rhs3_index, rhs3_array, rhs3_count);
+      while (remaining >= 2) {
+        finishPivot(remaining - 1);
+        finishPivot(remaining - 2);
+        remaining -= 2;
+      }
+      if (remaining) finishPivot(0);
+      // Save the count
+      rhs3.count = rhs3_count;
+      rhs3.synthetic_tick +=
+          rhs3_synthetic_tick * 15 + (u_pivot_count - num_row) * 10;
     }
 
 #undef EARLYMIP_TRIPLE_SSE
@@ -2780,9 +2797,11 @@ void HFactor::ftranU(HVector& rhs, const double expected_density,
     const HighsInt n = std::min(num_row, u_pivot_count);
     // Only search for the split if the first half is diagonal and
     // the prefix is large enough to amortize a second loop.
-    const HighsInt diagonal = n >= 256 && u_end[n / 2 - 1] == 0
-        ? HighsInt(std::upper_bound(u_end + n / 2, u_end + n, HighsInt(0)) - u_end)
-        : 0;
+    const HighsInt diagonal =
+        n >= 256 && u_end[n / 2 - 1] == 0
+            ? HighsInt(std::upper_bound(u_end + n / 2, u_end + n, HighsInt(0)) -
+                       u_end)
+            : 0;
     // Only the appended columns contribute to the FT work counter.
     const auto solveColumn = [&](HighsInt i_logic, bool appended) {
       // Skip void
@@ -2820,9 +2839,9 @@ void HFactor::ftranU(HVector& rhs, const double expected_density,
         rhs_array[row] = 0.0;
       }
     };
-    HighsInt remaining = upperDiagonal(diagonal, u_pivot_index.data(),
-                                       u_pivot_value.data(), rhs_index,
-                                       rhs_array, rhs_count);
+    HighsInt remaining =
+        upperDiagonal(diagonal, u_pivot_index.data(), u_pivot_value.data(),
+                      rhs_index, rhs_array, rhs_count);
     while (remaining >= 2) {
       finishPivot(remaining - 1);
       finishPivot(remaining - 2);
@@ -2966,8 +2985,7 @@ void HFactor::btranU(HVector& rhs, const double expected_density,
     }
     // Save the count
     rhs.count = rhs_count;
-    rhs.synthetic_tick +=
-        rhs_synthetic_tick * 15 + (slots - num_row) * 10;
+    rhs.synthetic_tick += rhs_synthetic_tick * 15 + (slots - num_row) * 10;
     factor_timer.stop(FactorBtranUpperSps, factor_timer_clock_pointer);
   } else {
     factor_timer.start(FactorBtranUpperHyper, factor_timer_clock_pointer);
@@ -3055,11 +3073,10 @@ static inline unsigned firstBit96(unsigned mask) {
 }
 
 static inline HighsInt scatterFT96(HighsInt start, HighsInt end,
-                                    const HighsInt* pf_index,
-                                    const double* pf_value,
-                                    double pivot_multiplier,
-                                    HighsInt rhs_count, HighsInt* rhs_index,
-                                    double* rhs_array) {
+                                   const HighsInt* pf_index,
+                                   const double* pf_value,
+                                   double pivot_multiplier, HighsInt rhs_count,
+                                   HighsInt* rhs_index, double* rhs_array) {
   HighsInt k = start;
   for (; end - k >= 8; k += 8) {
     unsigned mask = 0;
@@ -3110,8 +3127,8 @@ void HFactor::btranFT(HVector& vector) const {
       const HighsInt start = pf_start[i];
       const HighsInt end = pf_start[i + 1];
       rhs_synthetic_tick += (end - start);
-      rhs_count = scatterFT96(start, end, pf_index, pf_value,
-                              pivot_multiplier, rhs_count, rhs_index, rhs_array);
+      rhs_count = scatterFT96(start, end, pf_index, pf_value, pivot_multiplier,
+                              rhs_count, rhs_index, rhs_array);
     }
   }
   vector.synthetic_tick += rhs_synthetic_tick * 15 + pf_pivot_count * 10;

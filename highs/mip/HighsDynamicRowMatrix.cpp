@@ -6,12 +6,12 @@
 /*    Available as open-source under the MIT License                     */
 /*                                                                       */
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
-#include "mip/HighsDynamicRowMatrix.h"
-
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <numeric>
+
+#include "mip/HighsDynamicRowMatrix.h"
 
 HighsDynamicRowMatrix::HighsDynamicRowMatrix(HighsInt ncols) {
   AheadPos_.resize(ncols, -1);
@@ -20,10 +20,11 @@ HighsDynamicRowMatrix::HighsDynamicRowMatrix(HighsInt ncols) {
 /// adds a row to the matrix with the given values and returns its index
 HighsInt HighsDynamicRowMatrix::addRow(HighsInt* Rindex, double* Rvalue,
                                        HighsInt Rlen, bool linkCols) {
-// Keep row storage contiguous. Column links are needed only as far as
+  // Keep row storage contiguous. Column links are needed only as far as
   // the last linked entry, even if a longer unlinked row was added first.
-  auto it = freespaces_.empty() ? freespaces_.end() :
-      freespaces_.lower_bound(std::make_pair(Rlen, HighsInt{-1}));
+  auto it = freespaces_.empty()
+                ? freespaces_.end()
+                : freespaces_.lower_bound(std::make_pair(Rlen, HighsInt{-1}));
   const bool append = it == freespaces_.end();
   const HighsInt start = append ? HighsInt(ARindex_.size()) : it->second;
   const HighsInt end = start + Rlen;
@@ -49,13 +50,14 @@ HighsInt HighsDynamicRowMatrix::addRow(HighsInt* Rindex, double* Rvalue,
     if (additional) {
       bool deny = false;
       if (highs_memory::active()->sample(true, additional, &deny) ==
-              highs_memory::stop || deny)
+              highs_memory::stop ||
+          deny)
         return -1;
     }
   }
 
-  const HighsInt rowindex = deletedrows_.empty() ? HighsInt(ARrange_.size())
-                                                 : deletedrows_.back();
+  const HighsInt rowindex =
+      deletedrows_.empty() ? HighsInt(ARrange_.size()) : deletedrows_.back();
   if (append) {
     if (Rlen) {
       ARindex_.insert(ARindex_.end(), Rindex, Rindex + Rlen);
@@ -93,7 +95,8 @@ HighsInt HighsDynamicRowMatrix::addRow(HighsInt* Rindex, double* Rvalue,
   // resize already initialized the new suffix. Reset just the reused part.
   if (start < oldLinkEnd) {
     const HighsInt stop = std::min(end, oldLinkEnd);
-    std::fill(ARrowindex_.begin() + start, ARrowindex_.begin() + stop, rowindex);
+    std::fill(ARrowindex_.begin() + start, ARrowindex_.begin() + stop,
+              rowindex);
     std::fill(AprevPos_.begin() + start, AprevPos_.begin() + stop, -1);
   }
   for (HighsInt i = start; i != end; ++i) {

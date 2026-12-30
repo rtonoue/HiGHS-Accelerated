@@ -150,9 +150,8 @@ struct NonzeroLanes {
   }
 };
 
-__attribute__((target("avx2,popcnt")))
-HighsInt collectNonzerosAvx2(const double* values, HighsInt* indices,
-                             HighsInt size) {
+__attribute__((target("avx2,popcnt"))) HighsInt
+collectNonzerosAvx2(const double* values, HighsInt* indices, HighsInt size) {
   static const NonzeroLanes lanes;
   const __m256d zero = _mm256_setzero_pd();
   HighsInt used = 0;
@@ -164,8 +163,8 @@ HighsInt collectNonzerosAvx2(const double* values, HighsInt* indices,
     const int hi = _mm256_movemask_pd(
         _mm256_cmp_pd(_mm256_loadu_pd(values + i + 4), zero, _CMP_NEQ_UQ));
     const int mask = lo | (hi << 4);
-    const __m128i offsets = _mm_loadl_epi64(
-        reinterpret_cast<const __m128i*>(lanes.offset[mask]));
+    const __m128i offsets =
+        _mm_loadl_epi64(reinterpret_cast<const __m128i*>(lanes.offset[mask]));
     const __m256i pos = _mm256_cvtepi8_epi32(offsets);
     const __m256i valid = _mm256_cmpgt_epi32(pos, _mm256_set1_epi32(-1));
     _mm256_maskstore_epi32(indices + used, valid,
@@ -179,18 +178,17 @@ HighsInt collectNonzerosAvx2(const double* values, HighsInt* indices,
 
 // Keep nonzero positions in increasing order. Unlike the triangular
 // solves this scan has no tolerance: NaNs count and both zeros do not.
-__attribute__((target("avx512f,avx512vl,avx2,popcnt")))
-HighsInt collectNonzeros512(const double* values, HighsInt* indices,
-                            HighsInt size) {
+__attribute__((target("avx512f,avx512vl,avx2,popcnt"))) HighsInt
+collectNonzeros512(const double* values, HighsInt* indices, HighsInt size) {
   const __m512d zero = _mm512_setzero_pd();
-  const __m512i lanes = _mm512_setr_epi32(
-      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+  const __m512i lanes =
+      _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
   HighsInt i = 0, used = 0;
   for (; i <= size - 16; i += 16) {
-    const unsigned lo = _mm512_cmp_pd_mask(_mm512_loadu_pd(values + i),
-                                           zero, _CMP_NEQ_UQ);
-    const unsigned hi = _mm512_cmp_pd_mask(_mm512_loadu_pd(values + i + 8),
-                                           zero, _CMP_NEQ_UQ);
+    const unsigned lo =
+        _mm512_cmp_pd_mask(_mm512_loadu_pd(values + i), zero, _CMP_NEQ_UQ);
+    const unsigned hi =
+        _mm512_cmp_pd_mask(_mm512_loadu_pd(values + i + 8), zero, _CMP_NEQ_UQ);
     const unsigned mask = lo | (hi << 8);
     const __m512i ids = _mm512_add_epi32(lanes, _mm512_set1_epi32(i));
     const __m512i packed = _mm512_maskz_compress_epi32(mask, ids);
@@ -199,10 +197,10 @@ HighsInt collectNonzeros512(const double* values, HighsInt* indices,
     used += n;
   }
   if (i <= size - 8) {
-    const unsigned mask = _mm512_cmp_pd_mask(_mm512_loadu_pd(values + i),
-                                             zero, _CMP_NEQ_UQ);
-    const __m256i ids = _mm256_add_epi32(_mm512_castsi512_si256(lanes),
-                                        _mm256_set1_epi32(i));
+    const unsigned mask =
+        _mm512_cmp_pd_mask(_mm512_loadu_pd(values + i), zero, _CMP_NEQ_UQ);
+    const __m256i ids =
+        _mm256_add_epi32(_mm512_castsi512_si256(lanes), _mm256_set1_epi32(i));
     const __m256i packed = _mm256_maskz_compress_epi32(mask, ids);
     const unsigned n = __builtin_popcount(mask);
     _mm256_mask_storeu_epi32(indices + used, (1u << n) - 1u, packed);
@@ -214,7 +212,8 @@ HighsInt collectNonzeros512(const double* values, HighsInt* indices,
   return used;
 }
 
-HighsInt collectNonzeros(const double* values, HighsInt* indices, HighsInt size) {
+HighsInt collectNonzeros(const double* values, HighsInt* indices,
+                         HighsInt size) {
   if (size >= 16 && __builtin_cpu_supports("avx512f") &&
       __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx2") &&
       __builtin_cpu_supports("popcnt"))

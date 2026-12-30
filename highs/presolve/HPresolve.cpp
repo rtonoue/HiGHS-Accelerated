@@ -4159,7 +4159,8 @@ HPresolve::Result HPresolve::presolve(HighsPostsolveStack& postsolve_stack) {
     const double infBound = std::min(
         options->infinite_bound,
         mipsolver->mipdata_->getLp().getLpSolver().getOptions().infinite_bound);
-    const double consecutive = std::ldexp(1., std::numeric_limits<double>::digits);
+    const double consecutive =
+        std::ldexp(1., std::numeric_limits<double>::digits);
     for (HighsInt j = 0; j < model->num_col_; ++j) {
       if (postsolve_stack.numReductions() >= reductionLimit) break;
       if (model->integrality_[j] != HighsVarType::kInteger) continue;
@@ -4190,9 +4191,9 @@ HPresolve::Result HPresolve::presolve(HighsPostsolveStack& postsolve_stack) {
         const double lo = model->row_lower_[i], hi = model->row_upper_[i];
         const double delta = a.value_[k] * l;
         if ((lo != -kHighsInf && (!exactUpdate(lo, -a.value_[k]) ||
-                                 std::abs(lo - delta) >= infBound)) ||
+                                  std::abs(lo - delta) >= infBound)) ||
             (hi != kHighsInf && (!exactUpdate(hi, -a.value_[k]) ||
-                                std::abs(hi - delta) >= infBound))) {
+                                 std::abs(hi - delta) >= infBound))) {
           exact = false;
           break;
         }

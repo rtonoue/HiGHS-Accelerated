@@ -6,8 +6,6 @@
 /*    Available as open-source under the MIT License                     */
 /*                                                                       */
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
-#include "mip/HighsPrimalHeuristics.h"
-
 #include <numeric>
 #include <unordered_set>
 
@@ -19,6 +17,7 @@
 #include "mip/HighsDomainChange.h"
 #include "mip/HighsLpRelaxation.h"
 #include "mip/HighsMipSolverData.h"
+#include "mip/HighsPrimalHeuristics.h"
 #include "mip/MipTimer.h"
 #include "util/HighsHash.h"
 #include "util/HighsIntegers.h"
@@ -118,7 +117,8 @@ ChildSource parentCall(const HighsMipSolver& solver) {
 }
 
 // Use the same minimum reduction as the RRC integer fixing requirement.
-// Round down 7/10 of the input size, avoiding overflow even with 64-bit indices.
+// Round down 7/10 of the input size, avoiding overflow even with 64-bit
+// indices.
 constexpr int kMinRrcTenths = 3;
 bool insufficientShrink(HighsInt input, HighsInt current) {
   constexpr int keep = 10 - kMinRrcTenths;
@@ -135,11 +135,13 @@ bool suppressRootChild(const HighsMipSolver& solver) {
 }  // namespace
 
 static bool solveSubMipImpl(HighsPrimalHeuristics& heuristics,
-    const HighsMipSolver& mipsolver, ChildSource source,
-    HighsMipWorker& worker, const HighsLp& lp, const HighsBasis& basis,
-    double fixingRate, const std::vector<double>& colLower,
-    const std::vector<double>& colUpper, HighsInt maxleaves, HighsInt maxnodes,
-    HighsInt stallnodes) {
+                            const HighsMipSolver& mipsolver, ChildSource source,
+                            HighsMipWorker& worker, const HighsLp& lp,
+                            const HighsBasis& basis, double fixingRate,
+                            const std::vector<double>& colLower,
+                            const std::vector<double>& colUpper,
+                            HighsInt maxleaves, HighsInt maxnodes,
+                            HighsInt stallnodes) {
   if (highs_memory::skipChild(mipsolver.submip)) return true;
   ChildOptions submipoptions(*mipsolver.options_mip_, source);
   HighsLp submip = lp;
@@ -297,7 +299,8 @@ static bool solveSubMipImpl(HighsPrimalHeuristics& heuristics,
   double oldUpperLimit = worker.upper_limit;
   if (submipsolver.modelstatus_ != HighsModelStatus::kInfeasible &&
       !submipsolver.solution_.empty()) {
-    heuristics.trySolution(submipsolver.solution_, kSolutionSourceSubMip, worker);
+    heuristics.trySolution(submipsolver.solution_, kSolutionSourceSubMip,
+                           worker);
   }
 
   if (worker.upper_limit < oldUpperLimit) {
@@ -442,13 +445,13 @@ void HighsPrimalHeuristics::rootReducedCost(HighsMipWorker& worker) {
   if (suppressRootChild(mipsolver)) {
     return;
   }
-  solveSubMipImpl(*this, mipsolver, ChildSource::RootReducedCost,
-                  worker, *mipsolver.model_, mipsolver.mipdata_->firstrootbasis,
-              fixingRate, localdom.col_lower_, localdom.col_upper_,
-              500,  // std::max(50, int(0.05 *
-                    // (mipsolver.mipdata_->num_leaves))),
-              200 + static_cast<HighsInt>(mipsolver.mipdata_->num_nodes / 20),
-              12);
+  solveSubMipImpl(
+      *this, mipsolver, ChildSource::RootReducedCost, worker, *mipsolver.model_,
+      mipsolver.mipdata_->firstrootbasis, fixingRate, localdom.col_lower_,
+      localdom.col_upper_,
+      500,  // std::max(50, int(0.05 *
+            // (mipsolver.mipdata_->num_leaves))),
+      200 + static_cast<HighsInt>(mipsolver.mipdata_->num_nodes / 20), 12);
 }
 
 static double calcFixVal(double rootchange, double fracval, double cost) {
@@ -705,9 +708,9 @@ retry:
                 static_cast<HighsInt>(mipsolver.mipdata_->workers.size()) / 4)
           : 1;
   const bool solve_sub_mip_return = solveSubMipImpl(
-      *this, mipsolver, ChildSource::Rens,
-      worker, heurlp.getLp(), heurlp.getLpSolver().getBasis(), fixingrate,
-      localdom.col_lower_, localdom.col_upper_,
+      *this, mipsolver, ChildSource::Rens, worker, heurlp.getLp(),
+      heurlp.getLpSolver().getBasis(), fixingrate, localdom.col_lower_,
+      localdom.col_upper_,
       500,  // std::max(50, int(0.05 *
       // (mipsolver.mipdata_->num_leaves))),
       200 + mipsolver.mipdata_->num_nodes / (node_reduction_factor * 20), 12);
@@ -1000,9 +1003,9 @@ retry:
                 static_cast<HighsInt>(mipsolver.mipdata_->workers.size()) / 4)
           : 1;
   const bool solve_sub_mip_return = solveSubMipImpl(
-      *this, mipsolver, ChildSource::Rins,
-      worker, heurlp.getLp(), heurlp.getLpSolver().getBasis(), fixingrate,
-      localdom.col_lower_, localdom.col_upper_,
+      *this, mipsolver, ChildSource::Rins, worker, heurlp.getLp(),
+      heurlp.getLpSolver().getBasis(), fixingrate, localdom.col_lower_,
+      localdom.col_upper_,
       500,  // std::max(50, int(0.05 *
       // (mipsolver.mipdata_->num_leaves))),
       200 + mipsolver.mipdata_->num_nodes / (node_reduction_factor * 20), 12);

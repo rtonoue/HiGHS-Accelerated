@@ -17,8 +17,8 @@
 #include "mip/HighsLpAggregator.h"
 #include "mip/HighsLpRelaxation.h"
 #include "mip/HighsMipSolverData.h"
-#include "stop572.h"
 #include "mip/HighsTransformedLp.h"
+#include "stop572.h"
 
 struct FractionalInteger {
   double fractionality;
@@ -88,14 +88,14 @@ void HighsTableauSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
                       mip.mipdata_->heuristic_lp_iterations) /
                          10;
   if (numTries >= maxTries) return;
-  auto* epoch572=tableau572::current();
-  if (epoch572 && (epoch572->lp!=&lpRelaxation || epoch572->pool!=&cutpool))
-    epoch572=nullptr;
-  HighsInt prefix572=0;
+  auto* epoch572 = tableau572::current();
+  if (epoch572 && (epoch572->lp != &lpRelaxation || epoch572->pool != &cutpool))
+    epoch572 = nullptr;
+  HighsInt prefix572 = 0;
   if (epoch572 && epoch572->seen) {
     for (const auto& v : fractionalBasisvars) {
-      const HighsInt col=basisinds[v.basisIndex];
-      prefix572+=col<numCol && mip.isColInteger(col);
+      const HighsInt col = basisinds[v.basisIndex];
+      prefix572 += col < numCol && mip.isColInteger(col);
     }
   }
 
@@ -199,7 +199,7 @@ void HighsTableauSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
 
   HighsInt numCuts = cutpool.getNumCuts();
   const double bestScoreFac[] = {0.0025, 0.01};
-  tableau572::Round round572(epoch572,prefix572,fractionalBasisvars.size());
+  tableau572::Round round572(epoch572, prefix572, fractionalBasisvars.size());
 
   for (const auto& fracvar : fractionalBasisvars) {
     if (cutpool.getNumCuts() - numCuts >= 1000) break;

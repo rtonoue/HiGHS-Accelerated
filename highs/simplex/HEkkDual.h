@@ -53,7 +53,6 @@ class HEkkDual {
                                    const HighsInt* initial_btran_count);
 
  public:
-
   const SimplexAlgorithm algorithm = SimplexAlgorithm::kDual;
 
  public:
@@ -114,7 +113,6 @@ class HEkkDual {
   void rebuildInitial(const HighsInt* first_btran);
 
  public:
-
   /**
    * @brief Remove perturbation and recompute the dual solution
    *

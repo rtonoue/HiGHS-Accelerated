@@ -11,10 +11,9 @@
 #include <cstdio>  // For fclose
 
 #include "Highs.h"
-#include "HighsRuntimeOptions.h"
-
-#include "HighsSoftMemory.h"
 #include "HighsProcessMemory.h"
+#include "HighsRuntimeOptions.h"
+#include "HighsSoftMemory.h"
 
 static bool written_cli_copyright_line = false;
 
@@ -144,7 +143,8 @@ int main(int argc, char** argv) {
   }
   if (memory_mib && (!highs.getLp().isMip() || options.solve_relaxation ||
                      options.solver != kHighsChooseString)) {
-    std::fprintf(stderr, "Soft memory limit requires a MIP solve with solver=choose.\n");
+    std::fprintf(
+        stderr, "Soft memory limit requires a MIP solve with solver=choose.\n");
     return runHighsReturn(highs, HighsStatus::kError);
   }
   // The standalone CLI owns exactly one solve. No environment or global
@@ -158,7 +158,8 @@ int main(int argc, char** argv) {
     return runHighsReturn(highs, run_status);
   }
   if (memory_mib) {
-    const bool interrupted = budget.stopped() &&
+    const bool interrupted =
+        budget.stopped() &&
         highs.getModelStatus() == HighsModelStatus::kHighsInterrupt;
     highsLogUser(log_options, HighsLogType::kInfo,
                  "MIP memory budget %d MiB, sampled peak %llu bytes, "

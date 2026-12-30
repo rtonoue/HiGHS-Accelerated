@@ -68,7 +68,8 @@ HighsStatus HEkkDual::solveWithInitialDual(
   // The first BTRAN started at density 1. Both passes take the ordinary
   // path. Replay the running average, including a zero output count.
   const bool reuse_initial_dual =
-      initial_btran_count && info.simplex_strategy == kSimplexStrategyDualPlain &&
+      initial_btran_count &&
+      info.simplex_strategy == kSimplexStrategyDualPlain &&
       info.dual_col_density > 0.9 &&
       options.highs_debug_level <= kHighsDebugLevelCheap &&
       !analysis->analyse_simplex_time && !analysis->analyse_simplex_data &&
@@ -1086,11 +1087,13 @@ void HEkkDual::rebuild() { rebuildInitial(nullptr); }
 
 void HEkkDual::rebuildInitial(const HighsInt* first_btran) {
   const auto& e = ekk_instance_;
-  cds_async::checkpoint(e.options_,
+  cds_async::checkpoint(
+      e.options_,
       !e.status_.is_dualized && e.lp_.sense_ == ObjSense::kMinimize &&
-      e.lp_.offset_ == 0 && e.cost_scale_ == 1 &&
-      !e.options_->cost_scale_factor && !e.options_->user_objective_scale &&
-      !e.options_->user_bound_scale, e.iteration_count_);
+          e.lp_.offset_ == 0 && e.cost_scale_ == 1 &&
+          !e.options_->cost_scale_factor && !e.options_->user_objective_scale &&
+          !e.options_->user_bound_scale,
+      e.iteration_count_);
   HighsSimplexInfo& info = ekk_instance_.info_;
   HighsSimplexStatus& status = ekk_instance_.status_;
   // Clear taboo flag from any bad basis changes
@@ -1150,11 +1153,11 @@ void HEkkDual::rebuildInitial(const HighsInt* first_btran) {
   }
   // Only the first phase 2 rebuild may still own the perturbed duals.
   // The fixed-variable check did not apply flips or modify the costs.
-  const bool reuse_perturbed =
-      first_btran && !refactor_basis_matrix && !info.backtracking_ &&
-      info.update_count == 0 && solve_phase == kSolvePhase2 &&
-      info.dual_col_density > kHyperBtranU &&
-      info.dual_col_density > kHyperBtranL;
+  const bool reuse_perturbed = first_btran && !refactor_basis_matrix &&
+                               !info.backtracking_ && info.update_count == 0 &&
+                               solve_phase == kSolvePhase2 &&
+                               info.dual_col_density > kHyperBtranU &&
+                               info.dual_col_density > kHyperBtranL;
   if (reuse_perturbed) {
     if (*first_btran >= 0)
       ekk_instance_.updateOperationResultDensity(
@@ -1310,7 +1313,8 @@ void HEkkDual::iterate() {
   // here. No scale conversion, callback or per-operation analysis.
   auto& pair_info = ekk_instance_.info_;
   const auto& pair_factor = simplex_nla->factor_;
-  const bool pair_ok = !rebuild_reason && edge_weight_mode == EdgeWeightMode::kSteepestEdge &&
+  const bool pair_ok =
+      !rebuild_reason && edge_weight_mode == EdgeWeightMode::kSteepestEdge &&
       pair_info.simplex_strategy == kSimplexStrategyDualPlain &&
       !simplex_nla->scale_ && row_ep.count >= 0 &&
       !analysis->analyse_simplex_time && !analysis->analyse_simplex_data &&
@@ -1323,8 +1327,8 @@ void HEkkDual::iterate() {
       pair_factor.canPairFtran(pair_info.col_aq_density,
                                pair_info.row_DSE_density);
   const bool defer_flip = pair_ok && dualRow.workCount > 0 &&
-      pair_factor.canPairFtran(pair_info.col_aq_density,
-                               pair_info.col_BFRT_density);
+                          pair_factor.canPairFtran(pair_info.col_aq_density,
+                                                   pair_info.col_BFRT_density);
   // updateFlip must precede collectAj; it updates bounds and the objective.
   // The deferred solve is used only with no analysis or callbacks.
   if (defer_flip)
@@ -1342,14 +1346,15 @@ void HEkkDual::iterate() {
     a_matrix->collectAj(col_aq, variable_in, 1);
     if (defer_flip && col_BFRT.count)
       pair_factor.ftranTriple(col_aq, pair_info.col_aq_density, row_ep,
-                              pair_info.row_DSE_density, fresh_column,
-                              col_BFRT, pair_info.col_BFRT_density);
+                              pair_info.row_DSE_density, fresh_column, col_BFRT,
+                              pair_info.col_BFRT_density);
     else
       pair_factor.ftranPair(col_aq, pair_info.col_aq_density, row_ep,
                             pair_info.row_DSE_density, fresh_column);
     if (defer_flip)
       ekk_instance_.updateOperationResultDensity(
-          double(col_BFRT.count) * inv_solver_num_row, pair_info.col_BFRT_density);
+          double(col_BFRT.count) * inv_solver_num_row,
+          pair_info.col_BFRT_density);
     ekk_instance_.updateOperationResultDensity(
         double(col_aq.count) * inv_solver_num_row, pair_info.col_aq_density);
     alpha_col = col_aq.array[row_out];
@@ -1682,16 +1687,18 @@ bool HEkkDual::newDevexFramework(const double updated_edge_weight) {
 
 #include "util/HighsUtils.h"
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
-    !defined(EARLYMIP_DISABLE_SIMD) && !defined(HIGHSINT64) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(HIGHSINT64) &&        \
     !defined(__FAST_MATH__) && !defined(__FMA__)
 #include <immintrin.h>
 #define EARLYMIP_PACK_SCALE_AVX2
 namespace {
 // Both source vectors are independent of the output buffers. The two
 // segments retain their order and offsets. Avoid a second read of values.
-__attribute__((target("avx2")))
-static double packScaleAvx2(const HVector& ap, const HVector& ep,
-                             HighsInt offset, HighsInt* out, double* values) {
+__attribute__((target("avx2"))) static double packScaleAvx2(const HVector& ap,
+                                                            const HVector& ep,
+                                                            HighsInt offset,
+                                                            HighsInt* out,
+                                                            double* values) {
   const __m256d sign = _mm256_set1_pd(-0.0);
   __m256d peak0 = _mm256_setzero_pd(), peak1 = peak0, invalid = peak0;
   double tail = 0.0;
@@ -1705,17 +1712,18 @@ static double packScaleAvx2(const HVector& ap, const HVector& ep,
     const __m256i shift = _mm256_set1_epi32(base);
     HighsInt i = 0;
     for (; i <= n - 8; i += 8) {
-      const __m256i rows = _mm256_loadu_si256(
-          reinterpret_cast<const __m256i*>(ids+i));
+      const __m256i rows =
+          _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ids + i));
       const __m256d a = _mm256_i32gather_pd(x, _mm256_castsi256_si128(rows), 8);
-      const __m256d b = _mm256_i32gather_pd(x, _mm256_extracti128_si256(rows,1), 8);
-      _mm256_storeu_si256(reinterpret_cast<__m256i*>(out+i),
-                          _mm256_add_epi32(rows,shift));
-      _mm256_storeu_pd(values+i,a);
-      _mm256_storeu_pd(values+i+4,b);
-      invalid = _mm256_or_pd(invalid, _mm256_cmp_pd(a,b,_CMP_UNORD_Q));
-      peak0 = _mm256_max_pd(peak0, _mm256_andnot_pd(sign,a));
-      peak1 = _mm256_max_pd(peak1, _mm256_andnot_pd(sign,b));
+      const __m256d b =
+          _mm256_i32gather_pd(x, _mm256_extracti128_si256(rows, 1), 8);
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i),
+                          _mm256_add_epi32(rows, shift));
+      _mm256_storeu_pd(values + i, a);
+      _mm256_storeu_pd(values + i + 4, b);
+      invalid = _mm256_or_pd(invalid, _mm256_cmp_pd(a, b, _CMP_UNORD_Q));
+      peak0 = _mm256_max_pd(peak0, _mm256_andnot_pd(sign, a));
+      peak1 = _mm256_max_pd(peak1, _mm256_andnot_pd(sign, b));
     }
     for (; i < n; ++i) {
       const HighsInt id = ids[i];
@@ -1723,7 +1731,7 @@ static double packScaleAvx2(const HVector& ap, const HVector& ep,
       out[i] = id + base;
       values[i] = x_i;
       finite &= std::isfinite(x_i);
-      tail = std::max(std::fabs(x_i),tail);
+      tail = std::max(std::fabs(x_i), tail);
     }
     out += n;
     values += n;
@@ -1732,8 +1740,8 @@ static double packScaleAvx2(const HVector& ap, const HVector& ep,
   // Signal that the original reduction is needed, even if max discarded it.
   if (!finite || _mm256_movemask_pd(invalid)) return -1.0;
   alignas(32) double maxima[4];
-  _mm256_store_pd(maxima, _mm256_max_pd(peak0,peak1));
-  for (double v : maxima) tail = std::max(tail,v);
+  _mm256_store_pd(maxima, _mm256_max_pd(peak0, peak1));
+  for (double v : maxima) tail = std::max(tail, v);
   return std::isfinite(tail) ? tail : -1.0;
 }
 }  // namespace
@@ -1791,8 +1799,9 @@ void HEkkDual::chooseColumn(HVector* row_ep) {
 #ifdef EARLYMIP_PACK_SCALE_AVX2
   if (dualRow.packCount == 0 && row_ap.count >= 0 && row_ep->count >= 0 &&
       row_ap.count + row_ep->count >= 32 && __builtin_cpu_supports("avx2")) {
-    const double peak = packScaleAvx2(row_ap, *row_ep, solver_num_col,
-                                      dualRow.packIndex.data(), dualRow.packValue.data());
+    const double peak =
+        packScaleAvx2(row_ap, *row_ep, solver_num_col, dualRow.packIndex.data(),
+                      dualRow.packValue.data());
     dualRow.packCount = row_ap.count + row_ep->count;
     row_ep_scale = peak >= 0 ? nearestPowerOfTwoScale(peak)
                              : ekk_instance_.getValueScale(dualRow.packCount,
@@ -1802,7 +1811,8 @@ void HEkkDual::chooseColumn(HVector* row_ep) {
   {
     dualRow.chooseMakepack(&row_ap, 0);
     dualRow.chooseMakepack(row_ep, solver_num_col);
-    row_ep_scale = ekk_instance_.getValueScale(dualRow.packCount, dualRow.packValue);
+    row_ep_scale =
+        ekk_instance_.getValueScale(dualRow.packCount, dualRow.packValue);
   }
 
   analysis->simplexTimerStop(Chuzc1Clock);
@@ -2337,11 +2347,12 @@ void HEkkDual::updateDual() {
 // The BFRT and pivot columns are FTRAN outputs. Each active pivot row
 // occurs only once. Stage the unmarked violations in the FTRAN work array,
 // and publish the list at the original point, after the primal error check.
-static inline bool updateSparsePrimal(
-    HighsInt n, const HighsInt* idx, const double* x,
-    double theta, double tol, const double* lower, const double* upper,
-    bool squared, double* values, double* infeas, const HighsBool* mark,
-    HighsInt* scratch, HighsInt& end) {
+static inline bool updateSparsePrimal(HighsInt n, const HighsInt* idx,
+                                      const double* x, double theta, double tol,
+                                      const double* lower, const double* upper,
+                                      bool squared, double* values,
+                                      double* infeas, const HighsBool* mark,
+                                      HighsInt* scratch, HighsInt& end) {
   end = 0;
   HighsInt excessive = 0;
   for (HighsInt i = 0; i < n; ++i) {
@@ -2359,15 +2370,15 @@ static inline bool updateSparsePrimal(
       scratch[end] = row;
       end += !mark[row] && infeas[row] != 0;
     }
-    if (v <= -kExcessivePrimalValue || v >= kExcessivePrimalValue)
-      ++excessive;
+    if (v <= -kExcessivePrimalValue || v >= kExcessivePrimalValue) ++excessive;
   }
   return excessive == 0;
 }
 
-static inline void appendSparseRows(
-    HighsInt n, const HighsInt* /*idx*/, const double* infeas, HighsBool* mark,
-    HighsInt* list, HighsInt& count, const HighsInt* scratch) {
+static inline void appendSparseRows(HighsInt n, const HighsInt* /*idx*/,
+                                    const double* infeas, HighsBool* mark,
+                                    HighsInt* list, HighsInt& count,
+                                    const HighsInt* scratch) {
   for (HighsInt i = 0; i < n; ++i) {
     const HighsInt row = scratch[i];
     if (!mark[row] && infeas[row]) {
@@ -2393,7 +2404,9 @@ void HEkkDual::updatePrimal(HVector* DSE_Vector) {
   //
   // Update - primal and weight
   auto canLimit = [&](const HVector& col) {
-    return col.count > 0 && col.iwork.size() >= static_cast<size_t>(col.count) && col.count <= 0.4 * ekk_instance_.lp_.num_row_ &&
+    return col.count > 0 &&
+           col.iwork.size() >= static_cast<size_t>(col.count) &&
+           col.count <= 0.4 * ekk_instance_.lp_.num_row_ &&
            dualRHS.workCount >= 0 && dualRHS.workCutoff <= 0;
   };
   auto updateSparse = [&](HVector& col, double step, HighsInt& end) {
@@ -2431,9 +2444,9 @@ void HEkkDual::updatePrimal(HVector* DSE_Vector) {
   double u_out = baseUpper[row_out];
   theta_primal = (x_out - (delta_primal < 0 ? l_out : u_out)) / alpha_col;
   HighsInt aqEnd = -1;
-  const bool ok_update_primal = canLimit(col_aq)
-      ? updateSparse(col_aq, theta_primal, aqEnd)
-      : dualRHS.updatePrimal(&col_aq, theta_primal);
+  const bool ok_update_primal =
+      canLimit(col_aq) ? updateSparse(col_aq, theta_primal, aqEnd)
+                       : dualRHS.updatePrimal(&col_aq, theta_primal);
   if (!ok_update_primal) {
     rebuild_reason = kRebuildReasonExcessivePrimalValue;
     return;

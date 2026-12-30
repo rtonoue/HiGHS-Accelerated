@@ -8,8 +8,11 @@
 
 #include "mip/HighsCutPool.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <memory>
+#include <new>
 #include <numeric>
 
 #include "../extern/pdqsort/pdqsort.h"
@@ -20,14 +23,9 @@
 #include "util/HighsCDouble.h"
 #include "util/HighsHash.h"
 
-#include <algorithm>
-#include <memory>
-#include <new>
-
 // Rank unique column indices without changing the original order on fallback.
-static bool scatterCut189(
-    const std::vector<std::pair<HighsInt, double>>& input, HighsInt numCol,
-    HighsInt* indices, double* values) {
+static bool scatterCut189(const std::vector<std::pair<HighsInt, double>>& input,
+                          HighsInt numCol, HighsInt* indices, double* values) {
   if (input.size() < 64 || numCol <= 0) return false;
 
   struct Word {
@@ -293,10 +291,10 @@ void HighsCutPool::performAging() {
 
 // Both pool selection and the tableau stopping rule use the same efficacy.
 // A zero return value means the row cannot be scored.
-static double cutScore(const std::vector<double>& sol, const HighsDomain& domain,
-                       double feastol, double viol, const HighsInt* index,
-                       const double* value, HighsInt start, HighsInt end,
-                       double fullRowInvNorm) {
+static double cutScore(const std::vector<double>& sol,
+                       const HighsDomain& domain, double feastol, double viol,
+                       const HighsInt* index, const double* value,
+                       HighsInt start, HighsInt end, double fullRowInvNorm) {
   // Ignore terms at minimum activity so that strengthening a clique with
   // extra zero-valued variables does not lower its score.
   HighsCDouble rownorm = 0.0;
@@ -739,25 +737,26 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
   cutHash_[rowindex] = h;
 
   // Check just the current row, without updating pool selection history.
-  if (auto* epoch572=tableau572::current()) {
-    if (epoch572->pool==this && epoch572->inserted(rowindex,propagate,isConflict)) {
-      epoch572->passed=[&]() {
-        const auto& solution=epoch572->lp->getLpSolver().getSolution();
+  if (auto* epoch572 = tableau572::current()) {
+    if (epoch572->pool == this &&
+        epoch572->inserted(rowindex, propagate, isConflict)) {
+      epoch572->passed = [&]() {
+        const auto& solution = epoch572->lp->getLpSolver().getSolution();
         if (!solution.value_valid) return false;
-        const auto& sol=solution.col_value;
-        const HighsDomain& domain=epoch572->domain();
-        const double feastol=mipsolver.mipdata_->feastol;
-        const HighsInt start=matrix_.getRowStart(rowindex);
-        const HighsInt end=matrix_.getRowEnd(rowindex);
-        const HighsInt* ARindex=matrix_.getARindex();
-        const double* ARvalue=matrix_.getARvalue();
-        double viol=-rhs_[rowindex];
-        for (HighsInt j=start; j!=end; ++j)
-          viol+=ARvalue[j]*sol[ARindex[j]];
+        const auto& sol = solution.col_value;
+        const HighsDomain& domain = epoch572->domain();
+        const double feastol = mipsolver.mipdata_->feastol;
+        const HighsInt start = matrix_.getRowStart(rowindex);
+        const HighsInt end = matrix_.getRowEnd(rowindex);
+        const HighsInt* ARindex = matrix_.getARindex();
+        const double* ARvalue = matrix_.getARvalue();
+        double viol = -rhs_[rowindex];
+        for (HighsInt j = start; j != end; ++j)
+          viol += ARvalue[j] * sol[ARindex[j]];
         if (!std::isfinite(viol) || viol <= feastol) return false;
-        const double score = cutScore(sol, domain, feastol, viol, ARindex,
-                                      ARvalue, start, end,
-                                      rownormalization_[rowindex]);
+        const double score =
+            cutScore(sol, domain, feastol, viol, ARindex, ARvalue, start, end,
+                     rownormalization_[rowindex]);
         if (score == 0.0) return false;
         return score >= minScoreFactor * std::max(score, bestObservedScore);
       }();

@@ -366,7 +366,8 @@ class HighsTimer {
    * @brief Return the current wall-clock time
    */
   double getWallTime() const {
-    // The clock state is encoded in its sign. Keep even the first tick positive.
+    // The clock state is encoded in its sign. Keep even the first tick
+    // positive.
     if (kNoClockCalls) return initial_clock_start;
     static const auto origin = wall_clock::now();
     return initial_clock_start +

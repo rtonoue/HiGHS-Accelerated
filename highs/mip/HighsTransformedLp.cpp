@@ -135,8 +135,9 @@ HighsTransformedLp::HighsTransformedLp(const HighsLpRelaxation& lprelaxation,
     const bool simple = bestVlb[col].first == -1 && bestVub[col].first == -1;
     SimpleRule rule;
     if (lprelaxation.isColIntegral(col)) {
-      const bool alwaysSimple = simple && (boundDist[col] != 0.0 ||
-          simpleLbDist[col] == 0.0 || simpleUbDist[col] == 0.0);
+      const bool alwaysSimple =
+          simple && (boundDist[col] != 0.0 || simpleLbDist[col] == 0.0 ||
+                     simpleUbDist[col] == 0.0);
       rule = alwaysSimple ? SimpleRule::kInteger : SimpleRule::kGeneralInteger;
     } else if (!simple) {
       rule = SimpleRule::kGeneral;
@@ -190,9 +191,9 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
   // The output flag may turn false while applying the shifts.
   const bool positiveAtEntry = integersPositive;
   auto chooseSimple = [&](HighsInt col, double value, double lb, double ub) {
-    const bool lower = positiveAtEntry
-                           ? ((lb != -kHighsInf && value > 0) || ub == kHighsInf)
-                           : lbDist[col] < ubDist[col];
+    const bool lower =
+        positiveAtEntry ? ((lb != -kHighsInf && value > 0) || ub == kHighsInf)
+                        : lbDist[col] < ubDist[col];
     boundTypes[col] = lower ? BoundType::kSimpleLb : BoundType::kSimpleUb;
   };
 
@@ -201,8 +202,7 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
   auto setProvisional = [&](HighsInt col, double value) {
     if (simpleLbDist[col] < simpleUbDist[col] - mip.mipdata_->feastol) {
       boundTypes[col] = BoundType::kSimpleLb;
-    } else if (simpleUbDist[col] <
-               simpleLbDist[col] - mip.mipdata_->feastol) {
+    } else if (simpleUbDist[col] < simpleLbDist[col] - mip.mipdata_->feastol) {
       boundTypes[col] = BoundType::kSimpleUb;
     } else if (value > 0) {
       boundTypes[col] = BoundType::kSimpleLb;
@@ -483,7 +483,8 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
       numNz = inds.size();
 
       vals.resize(numNz);
-      for (HighsInt j = 0; j != numNz; ++j) vals[j] = vectorsum.getValue(inds[j]);
+      for (HighsInt j = 0; j != numNz; ++j)
+        vals[j] = vectorsum.getValue(inds[j]);
 
       vectorsum.clear();
     }
@@ -544,8 +545,7 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
     }
 
     // check if all integer-constrained variables have positive coefficients
-    if (integral)
-      integersPositive = integersPositive && vals[j] > 0;
+    if (integral) integersPositive = integersPositive && vals[j] > 0;
   }
 
   rhs = double(tmpRhs);

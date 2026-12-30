@@ -72,8 +72,9 @@ class HSimplexNla {
   void ftran(HVector& rhs, const double expected_density,
              HighsTimerClock* factor_timer_clock_pointer = NULL) const;
   // Scaled unit RHS from the dedicated steepest-edge workspace.
-  void btranUnitInScaledSpace(HVector& rhs, double expected_density,
-                              HighsTimerClock* factor_timer_clock_pointer) const;
+  void btranUnitInScaledSpace(
+      HVector& rhs, double expected_density,
+      HighsTimerClock* factor_timer_clock_pointer) const;
   void btranInScaledSpace(
       HVector& rhs, const double expected_density,
       HighsTimerClock* factor_timer_clock_pointer = NULL) const;

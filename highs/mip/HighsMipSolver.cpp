@@ -6,10 +6,11 @@
 /*    Available as open-source under the MIT License                     */
 /*                                                                       */
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
-#include "mip/HighsMipSolver.h"
-
 #include <atomic>
 
+#include "cds_stage.h"
+#include "live507.h"
+#include "lower_bound_order.h"
 #include "lp_data/HighsLpUtils.h"
 #include "lp_data/HighsModelUtils.h"
 #include "mip/HighsCliqueTable.h"
@@ -17,6 +18,7 @@
 #include "mip/HighsDomain.h"
 #include "mip/HighsImplications.h"
 #include "mip/HighsLpRelaxation.h"
+#include "mip/HighsMipSolver.h"
 #include "mip/HighsMipSolverData.h"
 #include "mip/HighsMipWorker.h"
 #include "mip/HighsPseudocost.h"
@@ -26,18 +28,14 @@
 #include "presolve/HPresolve.h"
 #include "presolve/HighsPostsolveStack.h"
 #include "presolve/PresolveComponent.h"
+#include "stop572.h"
+#include "tree_rins.h"
 #include "util/HighsCDouble.h"
 #include "util/HighsIntegers.h"
-
-#include "cds_stage.h"
-#include "live507.h"
-#include "tree_rins.h"
-#include "lower_bound_order.h"
-#include "stop572.h"
 int64_t tableau572::Epoch::nodes() const {
-  auto& d=*lp->getMipSolver().mipdata_;
-  auto& w=d.workers[0];
-  return d.num_nodes+(w.search_ptr_?w.search_ptr_->nnodes:0);
+  auto& d = *lp->getMipSolver().mipdata_;
+  auto& w = d.workers[0];
+  return d.num_nodes + (w.search_ptr_ ? w.search_ptr_->nnodes : 0);
 }
 const HighsDomain& tableau572::Epoch::domain() const {
   return lp->getMipSolver().mipdata_->workers[0].search_ptr_->getLocalDomain();
@@ -153,8 +151,8 @@ void HighsMipSolver::run() {
         bound_violation_ <= options_mip_->mip_feasibility_tolerance &&
         integrality_violation_ <= options_mip_->mip_feasibility_tolerance &&
         row_violation_ <= options_mip_->mip_feasibility_tolerance)
-      mipdata_->upper_bound = solution_objective_ * int(orig_model_->sense_) -
-                              model_->offset_;
+      mipdata_->upper_bound =
+          solution_objective_ * int(orig_model_->sense_) - model_->offset_;
   } else {
     mipdata_->runMipPresolve(options_mip_->presolve_reduction_limit);
   }
@@ -250,8 +248,8 @@ void HighsMipSolver::run() {
 
   HighsMipWorker& master_worker = mipdata_->workers[0];
   // One decision per solve, shared read-only by all workers and restarts.
-  const bool skip_binary_tree_rins = earlymip::skipBinaryTreeRins(
-      *this, std::getenv("EARLYMIP_TREE_RINS"));
+  const bool skip_binary_tree_rins =
+      earlymip::skipBinaryTreeRins(*this, std::getenv("EARLYMIP_TREE_RINS"));
 
 restart:
   if (modelstatus_ == HighsModelStatus::kNotset) {
@@ -280,7 +278,8 @@ restart:
     // Apply the feasibility jump heuristic (if enabled)
     if (options_mip_->mip_heuristic_run_feasibility_jump) {
       profiling_->start(kMipClockFeasibilityJump);
-      HighsModelStatus returned_model_status = runWithConflictSearch(*this, cdsRan, cdsGuard);
+      HighsModelStatus returned_model_status =
+          runWithConflictSearch(*this, cdsRan, cdsGuard);
       profiling_->stop(kMipClockFeasibilityJump);
       if (modelstatus_ == HighsModelStatus::kNotset &&
           returned_model_status == HighsModelStatus::kInfeasible) {
@@ -1074,7 +1073,7 @@ restart:
   std::vector<HighsInt> stallNodesPerWorker(getMaxNumWorkers());
   bool root_node = true;  // Don't separate the root node again
   if (!submip && max_num_workers == 1 && options_mip_->threads == 1)
-    epoch572.start(master_worker.getLpRelaxation(),mipdata_->getCutPool());
+    epoch572.start(master_worker.getLpRelaxation(), mipdata_->getCutPool());
   HighsInt nodeLim = max_num_workers > 1 ? 1 : maxNodesPerWorkerLim;  // ramp-up
   while (!mipdata_->nodequeue.empty()) {
     // Possibly query existence of an external solution
@@ -1357,8 +1356,9 @@ void HighsMipSolver::cleanupSolve() {
   }
 
   // An infeasible MIP start is not an incumbent on a soft stop.
-  if (highs_memory::active() && modelstatus_ == HighsModelStatus::kHighsInterrupt &&
-      havesolution && !feasible) {
+  if (highs_memory::active() &&
+      modelstatus_ == HighsModelStatus::kHighsInterrupt && havesolution &&
+      !feasible) {
     solution_objective_ = kHighsInf;
     solution_.clear();
     havesolution = false;

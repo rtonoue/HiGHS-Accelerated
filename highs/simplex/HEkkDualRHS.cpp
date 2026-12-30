@@ -39,31 +39,35 @@ void HEkkDualRHS::setup() {
 // Never reduce four quotients to a maximum. Test against the current
 // incumbent and consume only through the first successful comparison.
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
-    !defined(EARLYMIP_DISABLE_SIMD) && !defined(__FMA__) && !defined(__FAST_MATH__)
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(__FMA__) &&           \
+    !defined(__FAST_MATH__)
 #include <immintrin.h>
 #define EARLYMIP_CHOOSE_AVX
 namespace {
-__attribute__((target("avx")))
-static inline unsigned rowImprovements(__m256d f, __m256d w, double best) {
-  const __m256d valid = _mm256_cmp_pd(f,_mm256_set1_pd(kHighsZero),_CMP_GT_OQ);
-  const __m256d safe_w = _mm256_blendv_pd(_mm256_set1_pd(1.),w,valid);
-  const __m256d threshold = _mm256_mul_pd(_mm256_set1_pd(best),safe_w);
-  return _mm256_movemask_pd(_mm256_and_pd(valid,_mm256_cmp_pd(threshold,f,_CMP_LT_OQ)));
+__attribute__((target("avx"))) static inline unsigned rowImprovements(
+    __m256d f, __m256d w, double best) {
+  const __m256d valid =
+      _mm256_cmp_pd(f, _mm256_set1_pd(kHighsZero), _CMP_GT_OQ);
+  const __m256d safe_w = _mm256_blendv_pd(_mm256_set1_pd(1.), w, valid);
+  const __m256d threshold = _mm256_mul_pd(_mm256_set1_pd(best), safe_w);
+  return _mm256_movemask_pd(
+      _mm256_and_pd(valid, _mm256_cmp_pd(threshold, f, _CMP_LT_OQ)));
 }
 
 #ifdef EARLYMIP_CHOOSE_DENSE
-__attribute__((target("avx")))
-static HighsInt chooseDenseAvx(HighsInt i, HighsInt end, const double* f,
-                                const double* w, double& best, HighsInt& winner) {
-  while (end-i >= 4) {
-    const unsigned mask = rowImprovements(_mm256_loadu_pd(f+i),_mm256_loadu_pd(w+i),best);
+__attribute__((target("avx"))) static HighsInt chooseDenseAvx(
+    HighsInt i, HighsInt end, const double* f, const double* w, double& best,
+    HighsInt& winner) {
+  while (end - i >= 4) {
+    const unsigned mask =
+        rowImprovements(_mm256_loadu_pd(f + i), _mm256_loadu_pd(w + i), best);
     if (!mask) {
       i += 4;
       continue;
     }
     i += __builtin_ctz(mask);
     winner = i;
-    best = f[i]/w[i];
+    best = f[i] / w[i];
     ++i;
   }
   return i;
@@ -71,28 +75,27 @@ static HighsInt chooseDenseAvx(HighsInt i, HighsInt end, const double* f,
 #endif
 
 #if defined(EARLYMIP_CHOOSE_SPARSE) && !defined(HIGHSINT64)
-__attribute__((target("avx2,popcnt")))
-static HighsInt chooseSparseAvx2(HighsInt i, HighsInt end, const HighsInt* ids,
-                                  const double* f, const double* w,
-                                  double& best, HighsInt& winner) {
-  while (end-i >= 4) {
-    const __m128i ix = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ids+i));
-    const unsigned mask = rowImprovements(_mm256_i32gather_pd(f,ix,8),
-                                          _mm256_i32gather_pd(w,ix,8),best);
+__attribute__((target("avx2,popcnt"))) static HighsInt chooseSparseAvx2(
+    HighsInt i, HighsInt end, const HighsInt* ids, const double* f,
+    const double* w, double& best, HighsInt& winner) {
+  while (end - i >= 4) {
+    const __m128i ix =
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(ids + i));
+    const unsigned mask = rowImprovements(_mm256_i32gather_pd(f, ix, 8),
+                                          _mm256_i32gather_pd(w, ix, 8), best);
     if (!mask) {
       i += 4;
       continue;
     }
     i += __builtin_ctz(mask);
     winner = ids[i++];
-    best = f[winner]/w[winner];
+    best = f[winner] / w[winner];
   }
   return i;
 }
 #endif
 }  // namespace
 #endif
-
 
 void HEkkDualRHS::chooseNormal(HighsInt* chIndex) {
   // Moved the following to the top to avoid starting the clock for a trivial
@@ -124,9 +127,9 @@ void HEkkDualRHS::chooseNormal(HighsInt* chIndex) {
       HighsInt start = (section == 0) ? randomStart : 0;
       const HighsInt end = (section == 0) ? numRow : randomStart;
 #if defined(EARLYMIP_CHOOSE_AVX)
-      if (end-start >= 4 && __builtin_cpu_supports("avx"))
-        start = chooseDenseAvx(start,end,work_infeasibility.data(),
-                                edge_weight.data(),bestMerit,bestIndex);
+      if (end - start >= 4 && __builtin_cpu_supports("avx"))
+        start = chooseDenseAvx(start, end, work_infeasibility.data(),
+                               edge_weight.data(), bestMerit, bestIndex);
 #endif
       for (HighsInt iRow = start; iRow < end; iRow++) {
         if (work_infeasibility[iRow] > kHighsZero) {
@@ -152,9 +155,11 @@ void HEkkDualRHS::chooseNormal(HighsInt* chIndex) {
       HighsInt start = (section == 0) ? randomStart : 0;
       const HighsInt end = (section == 0) ? workCount : randomStart;
 #if defined(EARLYMIP_CHOOSE_AVX) && !defined(HIGHSINT64)
-      if (end-start >= 4 && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("popcnt"))
-        start = chooseSparseAvx2(start,end,workIndex.data(),work_infeasibility.data(),
-                                edge_weight.data(),bestMerit,bestIndex);
+      if (end - start >= 4 && __builtin_cpu_supports("avx2") &&
+          __builtin_cpu_supports("popcnt"))
+        start = chooseSparseAvx2(start, end, workIndex.data(),
+                                 work_infeasibility.data(), edge_weight.data(),
+                                 bestMerit, bestIndex);
 #endif
       for (HighsInt i = start; i < end; i++) {
         HighsInt iRow = workIndex[i];
@@ -378,38 +383,42 @@ void HEkkDualRHS::chooseMultiHyperGraphPart(HighsInt* chIndex,
 // The x86-64 baseline remains usable without AVX. Do not fuse the multiply
 // and subtract or change the order of the two feasibility comparisons.
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
-    !defined(EARLYMIP_DISABLE_SIMD) && !defined(__FAST_MATH__) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(__FAST_MATH__) &&     \
     !defined(__FMA__)
 #include <immintrin.h>
 #define EARLYMIP_PRIMAL_AVX
 namespace {
 template <bool Square>
-__attribute__((target("avx")))
-static bool updatePrimalAvx(HighsInt end, double theta, double tol,
-                            const double* column, const double* lower,
-                            const double* upper, double* base, double* infeas) {
+__attribute__((target("avx"))) static bool updatePrimalAvx(
+    HighsInt end, double theta, double tol, const double* column,
+    const double* lower, const double* upper, double* base, double* infeas) {
   const __m256d step = _mm256_set1_pd(theta);
   const __m256d epsilon = _mm256_set1_pd(tol);
   const __m256d sign = _mm256_set1_pd(-0.0);
   const __m256d limit = _mm256_set1_pd(kExcessivePrimalValue);
   __m256d excessive = _mm256_setzero_pd();
   for (HighsInt i = 0; i < end; i += 4) {
-    const __m256d x = _mm256_sub_pd(
-        _mm256_loadu_pd(base+i), _mm256_mul_pd(step, _mm256_loadu_pd(column+i)));
-    _mm256_storeu_pd(base+i, x);
-    const __m256d lo = _mm256_loadu_pd(lower+i);
-    const __m256d hi = _mm256_loadu_pd(upper+i);
-    const __m256d below = _mm256_cmp_pd(x, _mm256_sub_pd(lo, epsilon), _CMP_LT_OQ);
+    const __m256d x =
+        _mm256_sub_pd(_mm256_loadu_pd(base + i),
+                      _mm256_mul_pd(step, _mm256_loadu_pd(column + i)));
+    _mm256_storeu_pd(base + i, x);
+    const __m256d lo = _mm256_loadu_pd(lower + i);
+    const __m256d hi = _mm256_loadu_pd(upper + i);
+    const __m256d below =
+        _mm256_cmp_pd(x, _mm256_sub_pd(lo, epsilon), _CMP_LT_OQ);
     const __m256d above = _mm256_andnot_pd(
         below, _mm256_cmp_pd(x, _mm256_add_pd(hi, epsilon), _CMP_GT_OQ));
     // Both operands of inactive lanes must be +0 before subtraction.
     // In particular, a feasible infinite bound must not yield inf-inf.
-    const __m256d a = _mm256_or_pd(_mm256_and_pd(below, lo), _mm256_and_pd(above, x));
-    const __m256d b = _mm256_or_pd(_mm256_and_pd(below, x), _mm256_and_pd(above, hi));
+    const __m256d a =
+        _mm256_or_pd(_mm256_and_pd(below, lo), _mm256_and_pd(above, x));
+    const __m256d b =
+        _mm256_or_pd(_mm256_and_pd(below, x), _mm256_and_pd(above, hi));
     const __m256d d = _mm256_sub_pd(a, b);
-    _mm256_storeu_pd(infeas+i, Square ? _mm256_mul_pd(d, d) : _mm256_andnot_pd(sign, d));
-    excessive = _mm256_or_pd(excessive, _mm256_cmp_pd(
-        _mm256_andnot_pd(sign, x), limit, _CMP_GE_OQ));
+    _mm256_storeu_pd(infeas + i,
+                     Square ? _mm256_mul_pd(d, d) : _mm256_andnot_pd(sign, d));
+    excessive = _mm256_or_pd(
+        excessive, _mm256_cmp_pd(_mm256_andnot_pd(sign, x), limit, _CMP_GE_OQ));
   }
   return _mm256_movemask_pd(excessive) != 0;
 }
@@ -440,8 +449,9 @@ bool HEkkDualRHS::updatePrimal(HVector* column, double theta) {
     auto kernel = ekk_instance_.info_.store_squared_primal_infeasibility
                       ? updatePrimalAvx<true>
                       : updatePrimalAvx<false>;
-    num_excessive_primal = kernel(first_entry, theta, Tp, columnArray, baseLower,
-                                  baseUpper, baseValue, work_infeasibility.data());
+    num_excessive_primal =
+        kernel(first_entry, theta, Tp, columnArray, baseLower, baseUpper,
+               baseValue, work_infeasibility.data());
   }
 #endif
   for (HighsInt iEntry = first_entry; iEntry < to_entry; iEntry++) {

@@ -18,9 +18,10 @@ HighsLpAggregator::HighsLpAggregator(const HighsLpRelaxation& lprelaxation)
 }
 
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__) && \
-    !defined(EARLYMIP_DISABLE_SIMD) && !defined(HIGHSINT64) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(HIGHSINT64) &&          \
     !defined(__FAST_MATH__) && !defined(__FMA__)
 #include <immintrin.h>
+
 #include <cstring>
 #include <type_traits>
 #define EARLYMIP_ADDROW_AVX2
@@ -28,19 +29,20 @@ HighsLpAggregator::HighsLpAggregator(const HighsLpRelaxation& lprelaxation)
 namespace {
 // Each table entry lists the active lanes from low to high, followed by
 // unused offsets. Writes to the unused slots stay within the resized vector.
-__attribute__((target("avx2,popcnt")))
-static HighsInt addRowAvx2(HighsSparseVectorSum& sum, const HighsInt* inds,
-                           const double* vals, HighsInt len, double weight) {
+__attribute__((target("avx2,popcnt"))) static HighsInt addRowAvx2(
+    HighsSparseVectorSum& sum, const HighsInt* inds, const double* vals,
+    HighsInt len, double weight) {
   static_assert(std::is_trivially_copyable<HighsCDouble>::value &&
                     std::is_standard_layout<HighsCDouble>::value &&
                     sizeof(HighsCDouble) == 2 * sizeof(double) &&
                     sizeof(HighsInt) == 4,
                 "HighsCDouble stores two consecutive doubles, hi then lo");
   static const unsigned char order[16][4] = {
-      {0},       {0},      {1},      {0,1},     {2},     {0,2},
-      {1,2},     {0,1,2},  {3},      {0,3},     {1,3},   {0,1,3},
-      {2,3},     {0,2,3},  {1,2,3},  {0,1,2,3}};
-  static const unsigned char count[] = {0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4};
+      {0},    {0},       {1},       {0, 1},      {2},    {0, 2},
+      {1, 2}, {0, 1, 2}, {3},       {0, 3},      {1, 3}, {0, 1, 3},
+      {2, 3}, {0, 2, 3}, {1, 2, 3}, {0, 1, 2, 3}};
+  static const unsigned char count[] = {0, 1, 1, 2, 1, 2, 2, 3,
+                                        1, 2, 2, 3, 2, 3, 3, 4};
   auto& nz = sum.nonzeroinds;
   size_t used = nz.size();
   const HighsInt n = len - len % 4;
@@ -58,18 +60,18 @@ static HighsInt addRowAvx2(HighsSparseVectorSum& sum, const HighsInt* inds,
     std::memcpy(&cols, inds + i, sizeof(cols));
     // Compare all adjacent (including wrap-around) and opposite pairs.
     // Resume sequentially at the first group that has a dependency.
-    const __m128i adj = _mm_shuffle_epi32(cols, _MM_SHUFFLE(0,3,2,1));
-    const __m128i opp = _mm_shuffle_epi32(cols, _MM_SHUFFLE(1,0,3,2));
-    const __m128i dup = _mm_or_si128(_mm_cmpeq_epi32(cols, adj),
-                                     _mm_cmpeq_epi32(cols, opp));
+    const __m128i adj = _mm_shuffle_epi32(cols, _MM_SHUFFLE(0, 3, 2, 1));
+    const __m128i opp = _mm_shuffle_epi32(cols, _MM_SHUFFLE(1, 0, 3, 2));
+    const __m128i dup =
+        _mm_or_si128(_mm_cmpeq_epi32(cols, adj), _mm_cmpeq_epi32(cols, opp));
     if (_mm_movemask_epi8(dup)) break;
 
     const double* v = vals + i;
     const __m256d x = _mm256_mul_pd(w, _mm256_loadu_pd(v));
     HighsCDouble* p0 = a + inds[i];
-    HighsCDouble* p1 = a + inds[i+1];
-    HighsCDouble* p2 = a + inds[i+2];
-    HighsCDouble* p3 = a + inds[i+3];
+    HighsCDouble* p1 = a + inds[i + 1];
+    HighsCDouble* p2 = a + inds[i + 2];
+    HighsCDouble* p3 = a + inds[i + 3];
     __m128d r0, r1, r2, r3;
     std::memcpy(&r0, p0, sizeof(r0));
     std::memcpy(&r1, p1, sizeof(r1));
@@ -79,7 +81,8 @@ static HighsInt addRowAvx2(HighsSparseVectorSum& sum, const HighsInt* inds,
     const __m256d odd = _mm256_set_m128d(r3, r1);
     const __m256d hi = _mm256_unpacklo_pd(even, odd);
     const __m256d lo = _mm256_unpackhi_pd(even, odd);
-    const __m256d fresh = _mm256_cmp_pd(_mm256_add_pd(hi, lo), zero, _CMP_EQ_OQ);
+    const __m256d fresh =
+        _mm256_cmp_pd(_mm256_add_pd(hi, lo), zero, _CMP_EQ_OQ);
 
     // Exact operand order of HighsCDouble::operator+=(double) and two_sum.
     // New columns use assignment, including positive zero in the low part.
@@ -89,7 +92,8 @@ static HighsInt addRowAvx2(HighsSparseVectorSum& sum, const HighsInt* inds,
                                       _mm256_sub_pd(hi, z));
     __m256d high = _mm256_blendv_pd(h, x, fresh);
     __m256d low = _mm256_andnot_pd(fresh, _mm256_add_pd(lo, err));
-    const __m256d cancel = _mm256_cmp_pd(_mm256_add_pd(high, low), zero, _CMP_EQ_OQ);
+    const __m256d cancel =
+        _mm256_cmp_pd(_mm256_add_pd(high, low), zero, _CMP_EQ_OQ);
     high = _mm256_blendv_pd(high, marker, cancel);
     low = _mm256_andnot_pd(cancel, low);
     const __m256d out02 = _mm256_unpacklo_pd(high, low);

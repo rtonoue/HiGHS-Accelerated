@@ -25,53 +25,54 @@
 // Four independent (side - (activity - contribution)) / coefficient
 // evaluations. The sequence of rounded operations matches HighsCDouble.
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && \
-    !defined(EARLYMIP_DISABLE_SIMD) && !defined(__FAST_MATH__) && \
+    !defined(EARLYMIP_DISABLE_SIMD) && !defined(__FAST_MATH__) &&     \
     !defined(__FMA__) && !defined(__AVX512F__)
 #include <immintrin.h>
 #define EARLYMIP_ROW_AVX
 namespace {
 static_assert(sizeof(HighsCDouble) == 2 * sizeof(double) &&
-              std::is_standard_layout<HighsCDouble>::value &&
-              std::is_trivially_copyable<HighsCDouble>::value,
+                  std::is_standard_layout<HighsCDouble>::value &&
+                  std::is_trivially_copyable<HighsCDouble>::value,
               "Expected the HighsCDouble hi,lo representation");
 
-struct RowPair4 { __m256d hi, lo; };
+struct RowPair4 {
+  __m256d hi, lo;
+};
 
-__attribute__((target("avx")))
-static inline RowPair4 rowSum4(__m256d a, __m256d b) {
-  const __m256d x = _mm256_add_pd(a,b);
-  const __m256d z = _mm256_sub_pd(x,a);
-  const __m256d e = _mm256_sub_pd(a,_mm256_sub_pd(x,z));
-  return {x,_mm256_add_pd(e,_mm256_sub_pd(b,z))};
+__attribute__((target("avx"))) static inline RowPair4 rowSum4(__m256d a,
+                                                              __m256d b) {
+  const __m256d x = _mm256_add_pd(a, b);
+  const __m256d z = _mm256_sub_pd(x, a);
+  const __m256d e = _mm256_sub_pd(a, _mm256_sub_pd(x, z));
+  return {x, _mm256_add_pd(e, _mm256_sub_pd(b, z))};
 }
 
-__attribute__((target("avx")))
-static inline RowPair4 rowSplit4(__m256d a) {
-  const __m256d c = _mm256_mul_pd(_mm256_set1_pd(134217729.),a);
-  const __m256d x = _mm256_sub_pd(c,_mm256_sub_pd(c,a));
-  return {x,_mm256_sub_pd(a,x)};
+__attribute__((target("avx"))) static inline RowPair4 rowSplit4(__m256d a) {
+  const __m256d c = _mm256_mul_pd(_mm256_set1_pd(134217729.), a);
+  const __m256d x = _mm256_sub_pd(c, _mm256_sub_pd(c, a));
+  return {x, _mm256_sub_pd(a, x)};
 }
 
-__attribute__((target("avx")))
-static inline RowPair4 rowDiff4(RowPair4 a, RowPair4 b) {
-  RowPair4 r = rowSum4(a.hi,_mm256_xor_pd(b.hi,_mm256_set1_pd(-0.)));
-  r.lo = _mm256_sub_pd(_mm256_add_pd(r.lo,a.lo),b.lo);
+__attribute__((target("avx"))) static inline RowPair4 rowDiff4(RowPair4 a,
+                                                               RowPair4 b) {
+  RowPair4 r = rowSum4(a.hi, _mm256_xor_pd(b.hi, _mm256_set1_pd(-0.)));
+  r.lo = _mm256_sub_pd(_mm256_add_pd(r.lo, a.lo), b.lo);
   return r;
 }
 
-__attribute__((target("avx")))
-static inline bool fourBoundsAvx(const HighsCDouble& activity, double side,
-                          const HighsCDouble* contribution, const double* coeff,
-                          HighsCDouble* out) {
+__attribute__((target("avx"))) static inline bool fourBoundsAvx(
+    const HighsCDouble& activity, double side, const HighsCDouble* contribution,
+    const double* coeff, HighsCDouble* out) {
   double parts[2];
-  std::memcpy(parts,&activity,sizeof(parts));
+  std::memcpy(parts, &activity, sizeof(parts));
   const __m256d sign = _mm256_set1_pd(-0.);
   const __m256d v = _mm256_loadu_pd(coeff);
-  const __m256d mag = _mm256_andnot_pd(sign,v);
-  const __m256d nonzero = _mm256_cmp_pd(mag,_mm256_setzero_pd(),_CMP_GT_OQ);
+  const __m256d mag = _mm256_andnot_pd(sign, v);
+  const __m256d nonzero = _mm256_cmp_pd(mag, _mm256_setzero_pd(), _CMP_GT_OQ);
   const double splitLimit = std::numeric_limits<double>::max() / 134217729.;
-  const __m256d valid = _mm256_cmp_pd(mag,_mm256_set1_pd(splitLimit),_CMP_LE_OQ);
-  if (_mm256_movemask_pd(_mm256_and_pd(nonzero,valid)) != 15) return false;
+  const __m256d valid =
+      _mm256_cmp_pd(mag, _mm256_set1_pd(splitLimit), _CMP_LE_OQ);
+  if (_mm256_movemask_pd(_mm256_and_pd(nonzero, valid)) != 15) return false;
 
   // 1.16 computes each coefficient times its bound in HighsCDouble.
   // Keep both components when forming the residual activity.
@@ -84,80 +85,85 @@ static inline bool fourBoundsAvx(const HighsCDouble& activity, double side,
                           _mm256_unpackhi_pd(evenTerms, oddTerms)};
   const RowPair4 act = {_mm256_set1_pd(parts[0]), _mm256_set1_pd(parts[1])};
   const RowPair4 rem = rowDiff4(act, terms);
-  RowPair4 num = rowSum4(_mm256_xor_pd(rem.hi,sign),_mm256_set1_pd(side));
-  num.lo = _mm256_add_pd(num.lo,_mm256_xor_pd(rem.lo,sign));
+  RowPair4 num = rowSum4(_mm256_xor_pd(rem.hi, sign), _mm256_set1_pd(side));
+  num.lo = _mm256_add_pd(num.lo, _mm256_xor_pd(rem.lo, sign));
   // Match HighsCDouble::operator/=(double) after the 1.16.1 accuracy fix.
   num = rowSum4(num.hi, num.lo);
 
-  const __m256d unit = _mm256_cmp_pd(mag,_mm256_set1_pd(1.),_CMP_EQ_OQ);
-  const __m256d safe = _mm256_cmp_pd(_mm256_andnot_pd(sign,num.hi),
-      _mm256_set1_pd(std::numeric_limits<double>::max()/268435456.),_CMP_LE_OQ);
+  const __m256d unit = _mm256_cmp_pd(mag, _mm256_set1_pd(1.), _CMP_EQ_OQ);
+  const __m256d safe = _mm256_cmp_pd(
+      _mm256_andnot_pd(sign, num.hi),
+      _mm256_set1_pd(std::numeric_limits<double>::max() / 268435456.),
+      _CMP_LE_OQ);
   const __m256d zero = _mm256_setzero_pd();
-  const __m256d lowZero = _mm256_cmp_pd(num.lo,zero,_CMP_EQ_OQ);
-  const __m256d signedZero = _mm256_and_pd(sign,v);
+  const __m256d lowZero = _mm256_cmp_pd(num.lo, zero, _CMP_EQ_OQ);
+  const __m256d signedZero = _mm256_and_pd(sign, v);
   RowPair4 answer;
-  if (_mm256_movemask_pd(_mm256_and_pd(unit,safe)) == 15) {
-    const __m256d q = _mm256_mul_pd(num.hi,v);
+  if (_mm256_movemask_pd(_mm256_and_pd(unit, safe)) == 15) {
+    const __m256d q = _mm256_mul_pd(num.hi, v);
     if (_mm256_movemask_pd(lowZero) == 15) {
       // Here the rounded product is num.hi and its error is +0.
       // Retain the old subtraction even when q itself is signed zero.
-      answer = {_mm256_sub_pd(q,signedZero),zero};
+      answer = {_mm256_sub_pd(q, signedZero), zero};
     } else {
-      const RowPair4 d = {q,_mm256_mul_pd(num.lo,v)};
-      RowPair4 prod = rowSum4(_mm256_mul_pd(d.lo,v),_mm256_mul_pd(d.hi,v));
-      prod.lo = _mm256_add_pd(zero,prod.lo);
-      RowPair4 err = rowDiff4(prod,num);
-      err.hi = _mm256_mul_pd(err.hi,v);
-      err.lo = _mm256_mul_pd(err.lo,v);
-      answer = rowDiff4(d,err);
+      const RowPair4 d = {q, _mm256_mul_pd(num.lo, v)};
+      RowPair4 prod = rowSum4(_mm256_mul_pd(d.lo, v), _mm256_mul_pd(d.hi, v));
+      prod.lo = _mm256_add_pd(zero, prod.lo);
+      RowPair4 err = rowDiff4(prod, num);
+      err.hi = _mm256_mul_pd(err.hi, v);
+      err.lo = _mm256_mul_pd(err.lo, v);
+      answer = rowDiff4(d, err);
     }
   } else {
-    const __m256d q = _mm256_div_pd(num.hi,v);
+    const __m256d q = _mm256_div_pd(num.hi, v);
     const RowPair4 a = rowSplit4(q);
     const RowPair4 b = rowSplit4(v);
-    const __m256d p = _mm256_mul_pd(q,v);
-    const __m256d e1 = _mm256_sub_pd(p,_mm256_mul_pd(a.hi,b.hi));
-    const __m256d e2 = _mm256_sub_pd(e1,_mm256_mul_pd(a.lo,b.hi));
-    const __m256d e3 = _mm256_sub_pd(e2,_mm256_mul_pd(a.hi,b.lo));
-    const __m256d e = _mm256_sub_pd(_mm256_mul_pd(a.lo,b.lo),e3);
-    const __m256d matches = _mm256_cmp_pd(p,num.hi,_CMP_EQ_OQ);
-    if (_mm256_movemask_pd(_mm256_and_pd(_mm256_and_pd(lowZero,safe),matches)) == 15) {
+    const __m256d p = _mm256_mul_pd(q, v);
+    const __m256d e1 = _mm256_sub_pd(p, _mm256_mul_pd(a.hi, b.hi));
+    const __m256d e2 = _mm256_sub_pd(e1, _mm256_mul_pd(a.lo, b.hi));
+    const __m256d e3 = _mm256_sub_pd(e2, _mm256_mul_pd(a.hi, b.lo));
+    const __m256d e = _mm256_sub_pd(_mm256_mul_pd(a.lo, b.lo), e3);
+    const __m256d matches = _mm256_cmp_pd(p, num.hi, _CMP_EQ_OQ);
+    if (_mm256_movemask_pd(
+            _mm256_and_pd(_mm256_and_pd(lowZero, safe), matches)) == 15) {
       // The product minus the numerator has components (+0,e + 0).
       // Equality of the rounded product does not imply e == 0.
-      answer = {_mm256_sub_pd(q,signedZero),_mm256_sub_pd(zero,_mm256_div_pd(e,v))};
+      answer = {_mm256_sub_pd(q, signedZero),
+                _mm256_sub_pd(zero, _mm256_div_pd(e, v))};
     } else {
-      const RowPair4 d = {q,_mm256_div_pd(num.lo,v)};
-      RowPair4 prod = rowSum4(_mm256_mul_pd(d.lo,v),p);
-      prod.lo = _mm256_add_pd(e,prod.lo);
-      RowPair4 err = rowDiff4(prod,num);
-      err.hi = _mm256_div_pd(err.hi,v);
-      err.lo = _mm256_div_pd(err.lo,v);
-      answer = rowDiff4(d,err);
+      const RowPair4 d = {q, _mm256_div_pd(num.lo, v)};
+      RowPair4 prod = rowSum4(_mm256_mul_pd(d.lo, v), p);
+      prod.lo = _mm256_add_pd(e, prod.lo);
+      RowPair4 err = rowDiff4(prod, num);
+      err.hi = _mm256_div_pd(err.hi, v);
+      err.lo = _mm256_div_pd(err.lo, v);
+      answer = rowDiff4(d, err);
     }
   }
 
   const __m256d finite = _mm256_set1_pd(std::numeric_limits<double>::max());
-  const __m256d ok1 = _mm256_cmp_pd(_mm256_andnot_pd(sign,answer.hi),finite,_CMP_LE_OQ);
-  const __m256d ok2 = _mm256_cmp_pd(_mm256_andnot_pd(sign,answer.lo),finite,_CMP_LE_OQ);
-  if (_mm256_movemask_pd(_mm256_and_pd(ok1,ok2)) != 15) return false;
+  const __m256d ok1 =
+      _mm256_cmp_pd(_mm256_andnot_pd(sign, answer.hi), finite, _CMP_LE_OQ);
+  const __m256d ok2 =
+      _mm256_cmp_pd(_mm256_andnot_pd(sign, answer.lo), finite, _CMP_LE_OQ);
+  if (_mm256_movemask_pd(_mm256_and_pd(ok1, ok2)) != 15) return false;
   // Interleave the two components without pointer aliasing.
-  const __m256d even = _mm256_unpacklo_pd(answer.hi,answer.lo);
-  const __m256d odd = _mm256_unpackhi_pd(answer.hi,answer.lo);
-  const __m256d x = _mm256_permute2f128_pd(even,odd,0x20);
-  const __m256d y = _mm256_permute2f128_pd(even,odd,0x31);
-  std::memcpy(static_cast<void*>(out),&x,sizeof(x));
-  std::memcpy(static_cast<void*>(out+2),&y,sizeof(y));
+  const __m256d even = _mm256_unpacklo_pd(answer.hi, answer.lo);
+  const __m256d odd = _mm256_unpackhi_pd(answer.hi, answer.lo);
+  const __m256d x = _mm256_permute2f128_pd(even, odd, 0x20);
+  const __m256d y = _mm256_permute2f128_pd(even, odd, 0x31);
+  std::memcpy(static_cast<void*>(out), &x, sizeof(x));
+  std::memcpy(static_cast<void*>(out + 2), &y, sizeof(y));
   return true;
 }
 // Amortize the AVX call and let independent batches overlap. A failed
 // group and its suffix are left to the original per-column evaluator.
-__attribute__((target("avx")))
-static HighsInt rowBoundsAvx(const HighsCDouble& activity, double side,
-                             const HighsCDouble* terms, const double* coeff,
-                             HighsInt n, HighsCDouble* out) {
+__attribute__((target("avx"))) static HighsInt rowBoundsAvx(
+    const HighsCDouble& activity, double side, const HighsCDouble* terms,
+    const double* coeff, HighsInt n, HighsCDouble* out) {
   HighsInt k = 0;
   for (; k < n; k += 4)
-    if (!fourBoundsAvx(activity,side,terms+k,coeff+k,out+k)) break;
+    if (!fourBoundsAvx(activity, side, terms + k, coeff + k, out + k)) break;
   return k;
 }
 }  // namespace
@@ -176,8 +182,8 @@ static inline double rowRound115(const HighsCDouble& x) {
       return Down ? (value < 0 ? -1.0 : 0.0) : (value > 0 ? 1.0 : 0.0);
     if (std::fabs(value) < 1073741824.0) {
       const double trunc = static_cast<std::int32_t>(value);
-      const double whole = Down ? trunc - (value < trunc)
-                                : trunc + (value > trunc);
+      const double whole =
+          Down ? trunc - (value < trunc) : trunc + (value > trunc);
       const double remainder = double(x - whole);
       // The sum of these two bounded integers is exactly representable.
       if (std::fabs(remainder) < 1.0)
@@ -241,7 +247,7 @@ static HighsCDouble activityContributionMax(double coef, const double& lb,
 }
 
 static HighsCDouble baseDelta(double val, double oldbound, double newbound,
-                                 double inf, HighsInt& numinfs) {
+                              double inf, HighsInt& numinfs) {
   if (oldbound == inf) {
     --numinfs;
     return static_cast<HighsCDouble>(newbound) * val;
@@ -1897,7 +1903,8 @@ HighsInt HighsDomain::propagateRowUpper(const HighsInt* Rindex,
   if (ninfmin > 1) return 0;
   HighsInt numchgs = 0;
 #ifdef EARLYMIP_ROW_AVX
-  const bool usePacked = ninfmin == 0 && Rlen >= 4 && __builtin_cpu_supports("avx");
+  const bool usePacked =
+      ninfmin == 0 && Rlen >= 4 && __builtin_cpu_supports("avx");
   HighsInt packedStart = 0, packedEnd = 0;
   HighsCDouble packed[16];
 #endif
@@ -1907,24 +1914,26 @@ HighsInt HighsDomain::propagateRowUpper(const HighsInt* Rindex,
 #ifdef EARLYMIP_ROW_AVX
     // If the first two columns can share a result, prefer the reuse loop.
     // Otherwise precompute independent groups and consume in original order.
-    if (usePacked && i >= packedEnd && Rlen-i >= 4) {
-      const HighsInt p = Rindex[i], q = Rindex[i+1];
-      if (Rvalue[i] != Rvalue[i+1] || col_lower_[p] != col_lower_[q] ||
+    if (usePacked && i >= packedEnd && Rlen - i >= 4) {
+      const HighsInt p = Rindex[i], q = Rindex[i + 1];
+      if (Rvalue[i] != Rvalue[i + 1] || col_lower_[p] != col_lower_[q] ||
           col_upper_[p] != col_upper_[q]) {
         HighsCDouble terms[16];
-        HighsInt len = std::min<HighsInt>(16,Rlen-i);
-        len -= len%4;
+        HighsInt len = std::min<HighsInt>(16, Rlen - i);
+        len -= len % 4;
         for (HighsInt k = 0; k < len; ++k) {
-          const HighsInt col = Rindex[i+k];
-          terms[k] = activityContributionMin(Rvalue[i+k], col_lower_[col], col_upper_[col]);
+          const HighsInt col = Rindex[i + k];
+          terms[k] = activityContributionMin(Rvalue[i + k], col_lower_[col],
+                                             col_upper_[col]);
         }
-        const HighsInt done = rowBoundsAvx(minactivity, Rupper, terms, Rvalue+i, len, packed);
+        const HighsInt done =
+            rowBoundsAvx(minactivity, Rupper, terms, Rvalue + i, len, packed);
         packedStart = i;
-        packedEnd = i+done;
+        packedEnd = i + done;
       }
     }
     if (i < packedEnd) {
-      boundVal = packed[i-packedStart];
+      boundVal = packed[i - packedStart];
     } else
 #endif
     {
@@ -1945,8 +1954,7 @@ HighsInt HighsDomain::propagateRowUpper(const HighsInt* Rindex,
 
     if (Rvalue[i] > 0) {
       if (!(mipsolver->isColIntegral(Rindex[i]) &&
-            rowScreen117<true>(boundVal, col_upper_[Rindex[i]],
-                               feastol()))) {
+            rowScreen117<true>(boundVal, col_upper_[Rindex[i]], feastol()))) {
         bool accept;
 
         double bound = adjustedUb(Rindex[i], boundVal, accept);
@@ -1956,8 +1964,7 @@ HighsInt HighsDomain::propagateRowUpper(const HighsInt* Rindex,
 
     } else {
       if (!(mipsolver->isColIntegral(Rindex[i]) &&
-            rowScreen117<false>(boundVal, col_lower_[Rindex[i]],
-                               feastol()))) {
+            rowScreen117<false>(boundVal, col_lower_[Rindex[i]], feastol()))) {
         bool accept;
 
         double bound = adjustedLb(Rindex[i], boundVal, accept);
@@ -2000,7 +2007,8 @@ HighsInt HighsDomain::propagateRowLower(const HighsInt* Rindex,
   if (ninfmax > 1) return 0;
   HighsInt numchgs = 0;
 #ifdef EARLYMIP_ROW_AVX
-  const bool usePacked = ninfmax == 0 && Rlen >= 4 && __builtin_cpu_supports("avx");
+  const bool usePacked =
+      ninfmax == 0 && Rlen >= 4 && __builtin_cpu_supports("avx");
   HighsInt packedStart = 0, packedEnd = 0;
   HighsCDouble packed[16];
 #endif
@@ -2010,24 +2018,26 @@ HighsInt HighsDomain::propagateRowLower(const HighsInt* Rindex,
 #ifdef EARLYMIP_ROW_AVX
     // If the first two columns can share a result, prefer the reuse loop.
     // Otherwise precompute independent groups and consume in original order.
-    if (usePacked && i >= packedEnd && Rlen-i >= 4) {
-      const HighsInt p = Rindex[i], q = Rindex[i+1];
-      if (Rvalue[i] != Rvalue[i+1] || col_lower_[p] != col_lower_[q] ||
+    if (usePacked && i >= packedEnd && Rlen - i >= 4) {
+      const HighsInt p = Rindex[i], q = Rindex[i + 1];
+      if (Rvalue[i] != Rvalue[i + 1] || col_lower_[p] != col_lower_[q] ||
           col_upper_[p] != col_upper_[q]) {
         HighsCDouble terms[16];
-        HighsInt len = std::min<HighsInt>(16,Rlen-i);
-        len -= len%4;
+        HighsInt len = std::min<HighsInt>(16, Rlen - i);
+        len -= len % 4;
         for (HighsInt k = 0; k < len; ++k) {
-          const HighsInt col = Rindex[i+k];
-          terms[k] = activityContributionMax(Rvalue[i+k], col_lower_[col], col_upper_[col]);
+          const HighsInt col = Rindex[i + k];
+          terms[k] = activityContributionMax(Rvalue[i + k], col_lower_[col],
+                                             col_upper_[col]);
         }
-        const HighsInt done = rowBoundsAvx(maxactivity, Rlower, terms, Rvalue+i, len, packed);
+        const HighsInt done =
+            rowBoundsAvx(maxactivity, Rlower, terms, Rvalue + i, len, packed);
         packedStart = i;
-        packedEnd = i+done;
+        packedEnd = i + done;
       }
     }
     if (i < packedEnd) {
-      boundVal = packed[i-packedStart];
+      boundVal = packed[i - packedStart];
     } else
 #endif
     {
@@ -2048,8 +2058,7 @@ HighsInt HighsDomain::propagateRowLower(const HighsInt* Rindex,
 
     if (Rvalue[i] < 0) {
       if (!(mipsolver->isColIntegral(Rindex[i]) &&
-            rowScreen117<true>(boundVal, col_upper_[Rindex[i]],
-                               feastol()))) {
+            rowScreen117<true>(boundVal, col_upper_[Rindex[i]], feastol()))) {
         bool accept;
 
         double bound = adjustedUb(Rindex[i], boundVal, accept);
@@ -2058,8 +2067,7 @@ HighsInt HighsDomain::propagateRowLower(const HighsInt* Rindex,
       }
     } else {
       if (!(mipsolver->isColIntegral(Rindex[i]) &&
-            rowScreen117<false>(boundVal, col_lower_[Rindex[i]],
-                               feastol()))) {
+            rowScreen117<false>(boundVal, col_lower_[Rindex[i]], feastol()))) {
         bool accept;
 
         double bound = adjustedLb(Rindex[i], boundVal, accept);
@@ -2127,11 +2135,14 @@ struct ModelBoundChange {
   const HighsCDouble difference;
 
   ModelBoundChange(double oldbound, double newbound, double inf)
-      : infChange(oldbound == inf ? -1 : newbound == inf ? 1 : 0),
+      : infChange(oldbound == inf   ? -1
+                  : newbound == inf ? 1
+                                    : 0),
         unit(isUnitMove(1.0, oldbound, newbound) ? newbound - oldbound : 0),
         difference(infChange < 0 ? HighsCDouble(newbound)
-                   : infChange > 0 ? HighsCDouble(-oldbound)
-                                   : HighsCDouble(newbound) - HighsCDouble(oldbound)) {}
+                   : infChange > 0
+                       ? HighsCDouble(-oldbound)
+                       : HighsCDouble(newbound) - HighsCDouble(oldbound)) {}
 
   static bool safeCoefficient(double val) {
     return std::abs(val) >= 1e-140 && std::abs(val) <= 1e140;
@@ -2144,7 +2155,6 @@ struct ModelBoundChange {
   }
 };
 }  // namespace
-
 
 void HighsDomain::updateActivityLbChange(HighsInt col, double oldbound,
                                          double newbound) {
@@ -2236,21 +2246,19 @@ void HighsDomain::updateActivityLbChange(HighsInt col, double oldbound,
     const HighsInt row = mip->a_matrix_.index_[i];
     const double val = mip->a_matrix_.value_[i];
     if (val > 0) {
-      HighsCDouble deltamin =
-          change.apply(val, activitymininf_[row]);
+      HighsCDouble deltamin = change.apply(val, activitymininf_[row]);
       activitymin_[row] += deltamin;
 
 #ifndef NDEBUG
       {
         HighsInt tmpinf;
         HighsCDouble tmpminact;
-        computeMinActivity(
-            mipsolver->mipdata_->ARstart_[row],
-            mipsolver->mipdata_->ARstart_[row + 1],
-            mipsolver->mipdata_->ARindex_.data(),
-            mipsolver->mipdata_->ARvalue_.data(), tmpinf, tmpminact);
-        assert(abs(activitymin_[row] - tmpminact) <=
-               feastol());
+        computeMinActivity(mipsolver->mipdata_->ARstart_[row],
+                           mipsolver->mipdata_->ARstart_[row + 1],
+                           mipsolver->mipdata_->ARindex_.data(),
+                           mipsolver->mipdata_->ARvalue_.data(), tmpinf,
+                           tmpminact);
+        assert(abs(activitymin_[row] - tmpminact) <= feastol());
         assert(tmpinf == activitymininf_[row]);
       }
 #endif
@@ -2260,8 +2268,7 @@ void HighsDomain::updateActivityLbChange(HighsInt col, double oldbound,
           mip->row_upper_[row] == kHighsInf)
         updateRedundantRows(row);
 
-      if (trackRedundancy)
-        dualFixProbingPropagation.updateLhsRedundant(row);
+      if (trackRedundancy) dualFixProbingPropagation.updateLhsRedundant(row);
 
       if (deltamin <= 0) {
         updateCapacity(val, capacityThreshold_[row]);
@@ -2277,26 +2284,23 @@ void HighsDomain::updateActivityLbChange(HighsInt col, double oldbound,
         break;
       }
 
-      if (activitymininf_[row] <= 1 &&
-          !propagateflags_[row] &&
+      if (activitymininf_[row] <= 1 && !propagateflags_[row] &&
           mip->row_upper_[row] != kHighsInf)
         markPropagate(row);
     } else {
-      HighsCDouble deltamax =
-          change.apply(val, activitymaxinf_[row]);
+      HighsCDouble deltamax = change.apply(val, activitymaxinf_[row]);
       activitymax_[row] += deltamax;
 
 #ifndef NDEBUG
       {
         HighsInt tmpinf;
         HighsCDouble tmpmaxact;
-        computeMaxActivity(
-            mipsolver->mipdata_->ARstart_[row],
-            mipsolver->mipdata_->ARstart_[row + 1],
-            mipsolver->mipdata_->ARindex_.data(),
-            mipsolver->mipdata_->ARvalue_.data(), tmpinf, tmpmaxact);
-        assert(abs(activitymax_[row] - tmpmaxact) <=
-               feastol());
+        computeMaxActivity(mipsolver->mipdata_->ARstart_[row],
+                           mipsolver->mipdata_->ARstart_[row + 1],
+                           mipsolver->mipdata_->ARindex_.data(),
+                           mipsolver->mipdata_->ARvalue_.data(), tmpinf,
+                           tmpmaxact);
+        assert(abs(activitymax_[row] - tmpmaxact) <= feastol());
         assert(tmpinf == activitymaxinf_[row]);
       }
 #endif
@@ -2306,8 +2310,7 @@ void HighsDomain::updateActivityLbChange(HighsInt col, double oldbound,
           mip->row_upper_[row] != kHighsInf)
         updateRedundantRows(row);
 
-      if (trackRedundancy)
-        dualFixProbingPropagation.updateRhsRedundant(row);
+      if (trackRedundancy) dualFixProbingPropagation.updateRhsRedundant(row);
 
       if (deltamax >= 0) {
         updateCapacity(val, capacityThreshold_[row]);
@@ -2323,8 +2326,7 @@ void HighsDomain::updateActivityLbChange(HighsInt col, double oldbound,
         break;
       }
 
-      if (activitymaxinf_[row] <= 1 &&
-          !propagateflags_[row] &&
+      if (activitymaxinf_[row] <= 1 && !propagateflags_[row] &&
           mip->row_lower_[row] != -kHighsInf)
         markPropagate(row);
     }
@@ -2472,21 +2474,19 @@ void HighsDomain::updateActivityUbChange(HighsInt col, double oldbound,
     const HighsInt row = mip->a_matrix_.index_[i];
     const double val = mip->a_matrix_.value_[i];
     if (val > 0) {
-      HighsCDouble deltamax =
-          change.apply(val, activitymaxinf_[row]);
+      HighsCDouble deltamax = change.apply(val, activitymaxinf_[row]);
       activitymax_[row] += deltamax;
 
 #ifndef NDEBUG
       {
         HighsInt tmpinf;
         HighsCDouble tmpmaxact;
-        computeMaxActivity(
-            mipsolver->mipdata_->ARstart_[row],
-            mipsolver->mipdata_->ARstart_[row + 1],
-            mipsolver->mipdata_->ARindex_.data(),
-            mipsolver->mipdata_->ARvalue_.data(), tmpinf, tmpmaxact);
-        assert(abs(activitymax_[row] - tmpmaxact) <=
-               feastol());
+        computeMaxActivity(mipsolver->mipdata_->ARstart_[row],
+                           mipsolver->mipdata_->ARstart_[row + 1],
+                           mipsolver->mipdata_->ARindex_.data(),
+                           mipsolver->mipdata_->ARvalue_.data(), tmpinf,
+                           tmpmaxact);
+        assert(abs(activitymax_[row] - tmpmaxact) <= feastol());
         assert(tmpinf == activitymaxinf_[row]);
       }
 #endif
@@ -2496,8 +2496,7 @@ void HighsDomain::updateActivityUbChange(HighsInt col, double oldbound,
           mip->row_upper_[row] != kHighsInf)
         updateRedundantRows(row);
 
-      if (trackRedundancy)
-        dualFixProbingPropagation.updateRhsRedundant(row);
+      if (trackRedundancy) dualFixProbingPropagation.updateRhsRedundant(row);
 
       if (deltamax >= 0) {
         updateCapacity(val, capacityThreshold_[row]);
@@ -2513,29 +2512,26 @@ void HighsDomain::updateActivityUbChange(HighsInt col, double oldbound,
         break;
       }
 
-      if (activitymaxinf_[row] <= 1 &&
-          !propagateflags_[row] &&
+      if (activitymaxinf_[row] <= 1 && !propagateflags_[row] &&
           mip->row_lower_[row] != -kHighsInf) {
         markPropagate(row);
         // propagateflags_[row] = 1;
         // propagateinds_.push_back(row);
       }
     } else {
-      HighsCDouble deltamin =
-          change.apply(val, activitymininf_[row]);
+      HighsCDouble deltamin = change.apply(val, activitymininf_[row]);
       activitymin_[row] += deltamin;
 
 #ifndef NDEBUG
       {
         HighsInt tmpinf;
         HighsCDouble tmpminact;
-        computeMinActivity(
-            mipsolver->mipdata_->ARstart_[row],
-            mipsolver->mipdata_->ARstart_[row + 1],
-            mipsolver->mipdata_->ARindex_.data(),
-            mipsolver->mipdata_->ARvalue_.data(), tmpinf, tmpminact);
-        assert(abs(activitymin_[row] - tmpminact) <=
-               feastol());
+        computeMinActivity(mipsolver->mipdata_->ARstart_[row],
+                           mipsolver->mipdata_->ARstart_[row + 1],
+                           mipsolver->mipdata_->ARindex_.data(),
+                           mipsolver->mipdata_->ARvalue_.data(), tmpinf,
+                           tmpminact);
+        assert(abs(activitymin_[row] - tmpminact) <= feastol());
         assert(tmpinf == activitymininf_[row]);
       }
 #endif
@@ -2545,8 +2541,7 @@ void HighsDomain::updateActivityUbChange(HighsInt col, double oldbound,
           mip->row_upper_[row] == kHighsInf)
         updateRedundantRows(row);
 
-      if (trackRedundancy)
-        dualFixProbingPropagation.updateLhsRedundant(row);
+      if (trackRedundancy) dualFixProbingPropagation.updateLhsRedundant(row);
 
       if (deltamin <= 0) {
         updateCapacity(val, capacityThreshold_[row]);
@@ -2562,8 +2557,7 @@ void HighsDomain::updateActivityUbChange(HighsInt col, double oldbound,
         break;
       }
 
-      if (activitymininf_[row] <= 1 &&
-          !propagateflags_[row] &&
+      if (activitymininf_[row] <= 1 && !propagateflags_[row] &&
           mip->row_upper_[row] != kHighsInf) {
         markPropagate(row);
         // propagateflags_[row] = 1;
@@ -3115,10 +3109,11 @@ HighsDomainChange HighsDomain::backtrack() {
   return backtrackboundchg;
 }
 
-#include "mip/HighsDomainChange.h"
 #include <algorithm>
 #include <cstddef>
 #include <memory>
+
+#include "mip/HighsDomainChange.h"
 
 namespace {
 // One scratch array per propagate() call. Only a completed prefix of the
@@ -3134,8 +3129,9 @@ class ChangeBuffer136 {
     // Dense rows can fill the original matrix-sized workspace. Avoid copying
     // a long prefix through a succession of intermediate allocations.
     const bool dense = used >= 128 && used >= attempted_ / 2;
-    const size_t next = std::max(need, dense ? limit_ :
-                         std::min(limit_, std::max(size_t(1024), 2 * capacity_)));
+    const size_t next = std::max(
+        need, dense ? limit_
+                    : std::min(limit_, std::max(size_t(1024), 2 * capacity_)));
     std::unique_ptr<HighsDomainChange[]> copy(new HighsDomainChange[next]);
     if (used) std::copy_n(data_, used, copy.get());
     heap_.swap(copy);
@@ -3248,8 +3244,7 @@ bool HighsDomain::propagate() {
             activitymax_[i].renormalize();
             propRowNumChangedBounds_[k].second = propagateRowLower(
                 Rindex, Rvalue, Rlen, mipsolver->rowLower(i), activitymax_[i],
-                activitymaxinf_[i],
-                changedbounds.reserve(written, Rlen));
+                activitymaxinf_[i], changedbounds.reserve(written, Rlen));
             written += propRowNumChangedBounds_[k].second;
 
             recomputeCapThreshold = true;
@@ -3268,14 +3263,16 @@ bool HighsDomain::propagate() {
           if (propRowNumChangedBounds_[k].first != 0) {
             const size_t end = readPos + propRowNumChangedBounds_[k].first;
             while (readPos != end && !infeasible_)
-              changeBound(changedbounds.data()[readPos++], Reason::modelRowUpper(i));
+              changeBound(changedbounds.data()[readPos++],
+                          Reason::modelRowUpper(i));
 
             if (infeasible_) break;
           }
           if (propRowNumChangedBounds_[k].second != 0) {
             const size_t end = readPos + propRowNumChangedBounds_[k].second;
             while (readPos != end && !infeasible_)
-              changeBound(changedbounds.data()[readPos++], Reason::modelRowLower(i));
+              changeBound(changedbounds.data()[readPos++],
+                          Reason::modelRowLower(i));
 
             if (infeasible_) break;
           }
@@ -3333,7 +3330,8 @@ bool HighsDomain::propagate() {
                   i, mipsolver->mipdata_->parallelLockActive());
               const size_t end = readPos + propRowNumChangedBounds_[k].first;
               while (readPos != end && !infeasible_)
-                changeBound(changedbounds.data()[readPos++], Reason::cut(cutpool, i));
+                changeBound(changedbounds.data()[readPos++],
+                            Reason::cut(cutpool, i));
             }
 
             if (infeasible_) break;

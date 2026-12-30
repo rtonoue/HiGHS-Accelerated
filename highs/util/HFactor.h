@@ -216,8 +216,8 @@ class HFactor {
   bool canPairFtran(double density_a, double density_b) const;
   // Set fresh_column only if the first RHS was built on a fully
   // zeroed array, with every touched row listed in its index.
-  void ftranPair(HVector& a, double density_a, HVector& b,
-                 double density_b, bool fresh_column = false) const;
+  void ftranPair(HVector& a, double density_a, HVector& b, double density_b,
+                 bool fresh_column = false) const;
 
   // Nonempty BFRT and two independent vectors, serial FT only.
   void ftranTriple(HVector& rhs, double density_a, HVector& rhs2,
@@ -500,7 +500,8 @@ class HFactor {
   void ftranU(HVector& vector, const double expected_density,
               HighsTimerClock* factor_timer_clock_pointer = NULL) const;
   void btranImpl(HVector& vector, double expected_density,
-                 HighsTimerClock* factor_timer_clock_pointer, bool unit_rhs) const;
+                 HighsTimerClock* factor_timer_clock_pointer,
+                 bool unit_rhs) const;
   void btranU(HVector& vector, double expected_density,
               HighsTimerClock* factor_timer_clock_pointer = NULL,
               bool unit_rhs = false) const;
