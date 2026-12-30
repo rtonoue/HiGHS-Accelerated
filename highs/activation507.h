@@ -1,6 +1,8 @@
 // R507. Split HiGHS addIncumbent's standard bound changes from its domain
 // and queue changes. The latter cannot run inside a simplex iteration.
 #pragma once
+#include "mip/HighsMipSolverData.h"
+
 namespace cds_async {
 inline bool tighten(HighsMipSolverData& d, double new_limit) {
   if (!(new_limit < d.upper_limit)) return false;

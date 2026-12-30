@@ -1,3 +1,4 @@
+// Modified for HiGHS-Accelerated: guard chronological trail exhaustion.
 #pragma once
 // Bound trail of a node for conflict analysis of propagation failures: every
 // bound change made at the node (branching decisions first, then propagated
@@ -7,6 +8,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -52,6 +54,9 @@ struct BoundTrail {
   // the entries of one bound (so the reasons of an entry have lower keys).
   void push(Index col, bool up, double val, Kind kind, Index row = -1, const Conflict* c = nullptr, int lvl = -1) {
     if (e.size() >= cap) {
+      // CDS needs every decision for backtracking. Its adapter catches
+      // length_error and abandons the auxiliary search without a result.
+      if (chrono) throw std::length_error("CDS trail capacity exceeded");
       overflow = true;  // incomplete trail: no analysis for this node
       return;
     }

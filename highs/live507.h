@@ -6,6 +6,15 @@
 #include "cds_checkpoint.h"
 
 namespace cds_async {
+#ifdef HIGHSINT64
+// There is no auxiliary job to publish an incumbent during the LP solve.
+void checkpoint(const HighsOptions*, bool, HighsInt) {}
+
+HighsLpRelaxation::Status resolve(HighsMipSolver& mip) {
+  auto& d = *mip.mipdata_;
+  return d.getLp().resolveLp(&d.getDomain());
+}
+#else
 struct RootSolve;
 static thread_local RootSolve* current = nullptr;
 
@@ -91,4 +100,5 @@ HighsLpRelaxation::Status resolve(HighsMipSolver& mip) {
       int(d.getDomain().infeasible()));
   return apply && d.getDomain().infeasible() ? Status::kInfeasible : status;
 }
+#endif  // HIGHSINT64
 }  // namespace cds_async

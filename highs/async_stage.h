@@ -2,6 +2,7 @@
 #pragma once
 #include "cds/cds.h"
 #include "cds_async.h"
+#include "mip/HighsMipSolverData.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -11,6 +12,14 @@
 #include <vector>
 
 namespace cds_async {
+#ifdef HIGHSINT64
+// runWithConflictSearch falls back to Feasibility Jump for wide indices.
+// Do not instantiate the CDS snapshot or narrow the matrix indices to int.
+struct Guard {};
+void poll(HighsMipSolver&, const char*) {}
+void beforeLp(HighsMipSolver&) {}
+void finish(HighsMipSolver&, const char*) {}
+#else
 using Clock = std::chrono::steady_clock;
 struct Job;
 static thread_local Job* active = nullptr;
@@ -231,4 +240,5 @@ struct Guard {
     return status;
   }
 };
+#endif  // HIGHSINT64
 }  // namespace cds_async

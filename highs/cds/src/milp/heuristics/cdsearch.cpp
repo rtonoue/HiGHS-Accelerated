@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <random>
 
@@ -38,7 +39,8 @@ class Cds {
   bool run(std::vector<double>& sol) {
     const Index n = p_.num_cols();
     lb_ = p_.col_lb, ub_ = p_.col_ub;
-    tr_.init(n, static_cast<size_t>(1) << 40);
+    // BoundTrail stores entry positions in int, even on 64-bit platforms.
+    tr_.init(n, std::numeric_limits<int>::max());
     tr_.chrono = true;
     pool_.work_limit = -1;  // only clauses are stored
     pool_.clause_work_limit = 20000000;
