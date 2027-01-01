@@ -10,8 +10,10 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
+#include "milp/core/heap_count.hpp"
 #include "milp/core/types.hpp"
 #include "milp/core/sparse.hpp"
 #include "milp/search/trail.hpp"
@@ -41,6 +43,24 @@ bool propagate_conflict(const Conflict& c, const std::vector<char>& is_int, std:
                         BoundTrail* trail = nullptr,
                         double idle_room = kInf);
 
+// Reuse the buffers across conflicts of a single search. They must be
+// destroyed before the worker exits: on MinGW the runtime can release
+// emulated thread-local storage before C++ thread-local destructors run.
+struct PropagationWorkspace {
+  struct Cand {
+    int src;
+    Index k;
+    bool up;
+    double b, g;
+  };
+  heap::scratch_vector<double> need;
+  heap::scratch_vector<char> state;
+  heap::scratch_vector<int> touched, lvl_cnt, order;
+  heap::scratch_vector<std::pair<int, double>> lits;
+  heap::scratch_vector<std::pair<Index, double>> terms;
+  heap::scratch_vector<Cand> cands;
+};
+
 // Conflict analysis of a node proved infeasible by domain propagation (the
 // failure recorded in `trail`): walks the implication graph (reasons: rows of
 // `rows` with sides [row_lb, row_ub], and conflicts) backwards and appends to
@@ -55,7 +75,8 @@ bool propagate_conflict(const Conflict& c, const std::vector<char>& is_int, std:
 int analyze_propagation_conflict(const BoundTrail& trail, const SparseMatrix& rows, const std::vector<double>& row_lb,
                                  const std::vector<double>& row_ub, const std::vector<char>& is_int,
                                  const std::vector<double>& glb, const std::vector<double>& gub, Index max_lits,
-                                 int max_clauses, std::vector<Conflict>& out, bool first_only = false,
+                                 int max_clauses, std::vector<Conflict>& out, PropagationWorkspace& workspace,
+                                 bool first_only = false,
                                  long long* stats = nullptr, bool minimize = false);
 
 // Per-worker pool of conflicts with column occurrence lists for propagation.

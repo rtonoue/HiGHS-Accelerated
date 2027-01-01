@@ -1,6 +1,5 @@
 // Modified for R500: POPSO 0.19.0 CDS only, frozen defaults, cancellation and linear rows.
 #include "milp/search/conflict.hpp"
-#include "milp/core/heap_count.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -619,21 +618,13 @@ class PropAnalyzer {
  public:
   PropAnalyzer(const BoundTrail& tr, const SparseMatrix& rows, const std::vector<double>& row_lb,
                const std::vector<double>& row_ub, const std::vector<char>& is_int, const std::vector<double>& glb,
-               const std::vector<double>& gub)
-      : tr_(tr), rows_(rows), row_lb_(row_lb), row_ub_(row_ub), is_int_(is_int), glb_(glb), gub_(gub) {
-    // The work arrays live in a per-thread store between calls (an analysis runs at every node closed by
-    // propagation: their allocation was a few percent of the thread time on models with very cheap nodes).
-    Scratch& sc = scratch();
-    need_.swap(sc.need), state_.swap(sc.state), touched_.swap(sc.touched), lits_.swap(sc.lits);
-    lvl_cnt_.swap(sc.lvl_cnt), terms_.swap(sc.terms), cands_.swap(sc.cands), order_.swap(sc.order);
+               const std::vector<double>& gub, PropagationWorkspace& sc)
+      : tr_(tr), rows_(rows), row_lb_(row_lb), row_ub_(row_ub), is_int_(is_int), glb_(glb), gub_(gub),
+        need_(sc.need), state_(sc.state), touched_(sc.touched), lits_(sc.lits), lvl_cnt_(sc.lvl_cnt),
+        order_(sc.order), terms_(sc.terms), cands_(sc.cands) {
     touched_.clear(), lits_.clear(), terms_.clear(), cands_.clear(), order_.clear();
     need_.assign(tr.e.size(), 0.0);
     state_.assign(tr.e.size(), kFree);
-  }
-  ~PropAnalyzer() {
-    Scratch& sc = scratch();
-    need_.swap(sc.need), state_.swap(sc.state), touched_.swap(sc.touched), lits_.swap(sc.lits);
-    lvl_cnt_.swap(sc.lvl_cnt), terms_.swap(sc.terms), cands_.swap(sc.cands), order_.swap(sc.order);
   }
   PropAnalyzer(const PropAnalyzer&) = delete;
   PropAnalyzer& operator=(const PropAnalyzer&) = delete;
@@ -819,7 +810,6 @@ class PropAnalyzer {
     if (robust_) tol += activity_rounding(static_cast<double>(rows_.end(e.row) - rows_.begin(e.row)), mag);
     return margin >= tol;
   }
-  heap::scratch_vector<int> order_;  // swapped with the thread_local Scratch (past the counted heap)
   // Pops the latest literal: a decision is kept, an implied bound is replaced by its reason.
   bool pop_resolve() {
     const int src = top();
@@ -1001,39 +991,22 @@ class PropAnalyzer {
     return explain_linear(c.rhs + conflict_tol(c.rhs), skip, up, v, t);
   }
 
-  struct Cand {
-    int src;
-    Index k;
-    bool up;
-    double b, g;
-  };
-  struct Scratch {  // thread_local: past the counted heap (core/heap_count.hpp)
-    heap::scratch_vector<double> need;
-    heap::scratch_vector<char> state;
-    heap::scratch_vector<int> touched, lvl_cnt, order;
-    heap::scratch_vector<std::pair<int, double>> lits;
-    heap::scratch_vector<std::pair<Index, double>> terms;
-    heap::scratch_vector<Cand> cands;
-  };
-  static Scratch& scratch() {
-    thread_local Scratch s;
-    return s;
-  }
+  using Cand = PropagationWorkspace::Cand;
   const BoundTrail& tr_;
   const SparseMatrix& rows_;
   const std::vector<double>&row_lb_, &row_ub_;
   const std::vector<char>& is_int_;
   const std::vector<double>&glb_, &gub_;
-  // Swapped with the thread_local Scratch: past the counted heap (core/heap_count.hpp).
-  heap::scratch_vector<double> need_;  // per trail entry: the value needed of the literal it is the source of
-  heap::scratch_vector<char> state_;   // per trail entry: State
-  heap::scratch_vector<int> touched_;
-  heap::scratch_vector<std::pair<int, double>> lits_;
-  heap::scratch_vector<int> lvl_cnt_;  // active or kept literals per level
+  heap::scratch_vector<double>& need_;  // per trail entry: the value needed of the literal it is the source of
+  heap::scratch_vector<char>& state_;   // per trail entry: State
+  heap::scratch_vector<int>& touched_;
+  heap::scratch_vector<std::pair<int, double>>& lits_;
+  heap::scratch_vector<int>& lvl_cnt_;  // active or kept literals per level
+  heap::scratch_vector<int>& order_;
   long long work_ = 0;
   std::priority_queue<std::pair<int, int>> heap_;  // active literals (level, source entry), latest first
-  heap::scratch_vector<std::pair<Index, double>> terms_;
-  heap::scratch_vector<Cand> cands_;
+  heap::scratch_vector<std::pair<Index, double>>& terms_;
+  heap::scratch_vector<Cand>& cands_;
   double cutoff_ = kInf;
   const bool robust_ = true;
 };
@@ -1043,10 +1016,11 @@ class PropAnalyzer {
 int analyze_propagation_conflict(const BoundTrail& trail, const SparseMatrix& rows, const std::vector<double>& row_lb,
                                  const std::vector<double>& row_ub, const std::vector<char>& is_int,
                                  const std::vector<double>& glb, const std::vector<double>& gub, Index max_lits,
-                                 int max_clauses, std::vector<Conflict>& out, bool first_only, long long* stats,
+                                 int max_clauses, std::vector<Conflict>& out, PropagationWorkspace& workspace,
+                                 bool first_only, long long* stats,
                                  bool minimize) {
   if (!trail.usable()) return 0;
-  PropAnalyzer a(trail, rows, row_lb, row_ub, is_int, glb, gub);
+  PropAnalyzer a(trail, rows, row_lb, row_ub, is_int, glb, gub, workspace);
   static const bool resolve_cont = [] {
     const char* v = static_cast<const char*>(nullptr);
     return v ? std::atoi(v) != 0 : false;

@@ -356,7 +356,7 @@ class Cds {
     if (tr_.fail != BoundTrail::kNone) {
       n = analyze_propagation_conflict(
           tr_, rows_, p_.row_lb, p_.row_ub, p_.is_int, rlb_, rub_,
-          std::max(lim_.max_lits, lim_.long_lits), 1, out_, true, ms,
+          std::max(lim_.max_lits, lim_.long_lits), 1, out_, analysis_, true, ms,
           lim_.minimize);
       st_.effort += 4 * static_cast<long long>(tr_.e.size()) + 64 + 6 * ms[0];  // set up per trail entry
       st_.dropped += ms[1];
@@ -535,6 +535,7 @@ class Cds {
   long long now_ = 0;
   std::vector<Index> seeds_, ctight_;
   std::vector<Conflict> out_;
+  PropagationWorkspace analysis_;
 };
 
 }  // namespace

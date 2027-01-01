@@ -1,5 +1,14 @@
 include(CTest)
 
+if(TARGET earlycds AND NOT BUILD_EXTRA_UNIT_ONLY)
+  find_package(Threads REQUIRED)
+  add_executable(cds_worker_test TestCdsWorker.cpp $<TARGET_OBJECTS:earlycds>)
+  target_include_directories(cds_worker_test PRIVATE ${PROJECT_SOURCE_DIR}/highs)
+  target_link_libraries(cds_worker_test PRIVATE Threads::Threads)
+  add_test(NAME cds-worker-lifetime COMMAND cds_worker_test)
+  set_tests_properties(cds-worker-lifetime PROPERTIES TIMEOUT 30)
+endif()
+
 if (FORTRAN AND NOT BUILD_EXTRA_UNIT_ONLY)
     set(CMAKE_Fortran_MODULE_DIRECTORY ${HIGHS_BINARY_DIR}/modules)
     add_executable(fortrantest TestFortranAPI.f90)
