@@ -229,6 +229,7 @@ void HighsMipSolver::run() {
 #ifdef HIGHS_DEBUGSOL
   mipdata_->debugSolution.debugSolActive = debugSolActive;
 #endif
+  if (!submip) mipdata_->startPrimalHelper();
   mipdata_->runSetup();
   profiling_->stop(kMipClockRunSetup);
   if (profiling_->mip_ && !submip)
@@ -1086,6 +1087,9 @@ restart:
 
     // Get new candidate worker search indices
     getSearchIndicesWithNoNodes(search_indices, workerRestartVotes);
+    if (mipdata_->primal_helper &&
+        search_indices.size() == size_t(max_num_workers))
+      mipdata_->stopPrimalHelper(false);
 
     // Only update worker's pseudo-costs that have been assigned a node
     resetWorkerPseudoCosts(search_indices);
@@ -1301,6 +1305,7 @@ restart:
 }
 
 void HighsMipSolver::cleanupSolve() {
+  if (mipdata_->primal_helper) mipdata_->stopPrimalHelper(true);
   for (HighsMipWorker& worker : mipdata_->workers) {
     assert(worker.solutions_.empty());
   }

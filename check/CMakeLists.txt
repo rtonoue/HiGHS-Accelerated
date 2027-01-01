@@ -1,5 +1,14 @@
 include(CTest)
 
+if(FAST_BUILD AND TARGET highs AND NOT BUILD_SHARED_LIBS AND NOT BUILD_EXTRA_UNIT_ONLY)
+  find_package(Threads REQUIRED)
+  add_executable(primal_helper_test TestPrimalHelper.cpp)
+  target_include_directories(primal_helper_test PRIVATE ${PROJECT_SOURCE_DIR}/highs ${HIGHS_BINARY_DIR})
+  target_link_libraries(primal_helper_test PRIVATE highs Threads::Threads)
+  add_test(NAME temporary-primal-search COMMAND primal_helper_test)
+  set_tests_properties(temporary-primal-search PROPERTIES TIMEOUT 30)
+endif()
+
 if(TARGET earlycds AND NOT BUILD_EXTRA_UNIT_ONLY)
   find_package(Threads REQUIRED)
   add_executable(cds_worker_test TestCdsWorker.cpp $<TARGET_OBJECTS:earlycds>)

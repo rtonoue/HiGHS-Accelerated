@@ -16,12 +16,33 @@
 #include "lp_data/HighsLpUtils.h"
 #include "lp_data/HighsModelUtils.h"
 #include "mip/HighsMipSolverData.h"
+#include "mip/HighsPrimalHelper.h"
 #include "mip/HighsPseudocost.h"
 #include "mip/HighsRedcostFixing.h"
 #include "mip/MipTimer.h"
 #include "parallel/HighsParallel.h"
 #include "presolve/HPresolve.h"
 #include "util/HighsIntegers.h"
+
+HighsMipSolverData::~HighsMipSolverData() = default;
+
+void HighsMipSolverData::startPrimalHelper() {
+  if (!HighsPrimalHelper::eligible(mipsolver) || terminatorActive()) return;
+  try {
+    primal_helper.reset(new HighsPrimalHelper(mipsolver));
+  } catch (const std::exception&) {
+    highsLogUser(mipsolver.options_mip_->log_options, HighsLogType::kWarning,
+                 "Cannot start temporary primal search\n");
+  }
+}
+
+void HighsMipSolverData::stopPrimalHelper(bool final) {
+  // A last candidate may still be consumed at a regular query after handoff.
+  primal_helper->finish();
+  if (!final && primal_helper->pending()) return;
+  primal_helper->report(mipsolver.options_mip_->log_options);
+  primal_helper.reset();
+}
 
 HighsMipSolverData::HighsMipSolverData(HighsMipSolver& mipsolver)
     : mipsolver(mipsolver),
@@ -2909,6 +2930,8 @@ void HighsMipSolverData::saveReportMipSolution(const double new_upper_limit) {
   if (mipsolver.submip) return;
   if (non_improving) return;
 
+  if (primal_helper) primal_helper->submit(mipsolver.solution_);
+
   if (mipsolver.callback_->user_callback) {
     if (mipsolver.callback_->active[kCallbackMipImprovingSolution]) {
       mipsolver.callback_->clearHighsCallbackOutput();
@@ -3001,6 +3024,12 @@ void HighsMipSolverData::queryExternalSolution(
   HighsCallback* callback = mipsolver.callback_;
   const bool use_callback =
       callback->user_callback && callback->active[kCallbackMipUserSolution];
+  std::vector<double> proposal;
+  if (!use_callback && primal_helper) {
+    const bool dive = external_solution_query_origin ==
+                      kExternalMipSolutionQueryOriginBeforeDive;
+    proposal = primal_helper->take(dive);
+  }
   if (use_callback) {
     setCallbackDataOut(original_space_objective_value);
     callback->data_out.external_solution_query_origin =
@@ -3010,54 +3039,58 @@ void HighsMipSolverData::queryExternalSolution(
     const bool interrupt =
         callback->callbackAction(kCallbackMipUserSolution, "MIP User solution");
     assert(!interrupt);
-    if (callback->data_in.user_has_solution) {
-      // Objective is assumed to be original_offset +
-      // (original_c)^T(original_x), but MIP solver bounds are based on the
-      // reduced objective (reduced_c)^T(reduced_x)
-      //
-      // Now, original_sense*[reduced_offset + (reduced_c)^T(reduced_x)] is an
-      // objective in the original space, so
-      //
-      // f0 + c0^Tx0 = s*(f1 + c1^Tx1)
-      //
-      // where 0 => original; 1 => reduced
-      //
-      // This allows the reduced objective value to be deduced as
-      //
-      // c1^Tx1 = s*(f0 + c0^Tx0) - f1
-      //
-      // (reduced_c)^T(reduced_x) = original_sense*[original_offset +
-      // (original_c)^T(original_x) - reduced_offset]
-      const auto& user_solution = callback->data_in.user_solution;
-      MipViolation original_space_violation;
-      HighsCDouble user_solution_quad_objective_value = 0;
-      const bool feasible = mipsolver.solutionFeasible(
-          mipsolver.orig_model_, user_solution, nullptr,
-          original_space_violation, user_solution_quad_objective_value);
-      double bound_violation_ = 0;
-      double row_violation_ = 0;
-      double integrality_violation_ = 0;
-      original_space_violation.copy(bound_violation_, row_violation_,
-                                    integrality_violation_);
-      if (!feasible) {
-        original_space_violation.log(mipsolver.options_mip_->log_options,
-                                     double(user_solution_quad_objective_value),
-                                     "User-supplied solution");
-        return;
-      }
-      std::vector<double> reduced_user_solution;
-      reduced_user_solution =
-          postSolveStack.getReducedPrimalSolution(user_solution);
-      const double reduced_user_solution_objective_value =
-          double(HighsInt(mipsolver.orig_model_->sense_) *
-                     user_solution_quad_objective_value -
-                 mipsolver.model_->offset_);
-      const bool print_display_line = true;
-      const bool is_user_solution = true;
-      addIncumbent(reduced_user_solution, reduced_user_solution_objective_value,
-                   kSolutionSourceUserSolution, print_display_line,
-                   is_user_solution);
+  }
+  if (use_callback ? callback->data_in.user_has_solution : !proposal.empty()) {
+    // Objective is assumed to be original_offset +
+    // (original_c)^T(original_x), but MIP solver bounds are based on the
+    // reduced objective (reduced_c)^T(reduced_x)
+    //
+    // Now, original_sense*[reduced_offset + (reduced_c)^T(reduced_x)] is an
+    // objective in the original space, so
+    //
+    // f0 + c0^Tx0 = s*(f1 + c1^Tx1)
+    //
+    // where 0 => original; 1 => reduced
+    //
+    // This allows the reduced objective value to be deduced as
+    //
+    // c1^Tx1 = s*(f0 + c0^Tx0) - f1
+    //
+    // (reduced_c)^T(reduced_x) = original_sense*[original_offset +
+    // (original_c)^T(original_x) - reduced_offset]
+    const auto& user_solution =
+        use_callback ? callback->data_in.user_solution : proposal;
+    MipViolation original_space_violation;
+    HighsCDouble user_solution_quad_objective_value = 0;
+    const bool feasible = mipsolver.solutionFeasible(
+        mipsolver.orig_model_, user_solution, nullptr, original_space_violation,
+        user_solution_quad_objective_value);
+    double bound_violation_ = 0;
+    double row_violation_ = 0;
+    double integrality_violation_ = 0;
+    original_space_violation.copy(bound_violation_, row_violation_,
+                                  integrality_violation_);
+    if (!feasible) {
+      original_space_violation.log(
+          mipsolver.options_mip_->log_options,
+          double(user_solution_quad_objective_value),
+          use_callback ? "User-supplied solution" : "Primal helper solution");
+      return;
     }
+    std::vector<double> reduced_user_solution;
+    reduced_user_solution =
+        postSolveStack.getReducedPrimalSolution(user_solution);
+    const double reduced_user_solution_objective_value =
+        double(HighsInt(mipsolver.orig_model_->sense_) *
+                   user_solution_quad_objective_value -
+               mipsolver.model_->offset_);
+    const bool print_display_line = true;
+    const auto source =
+        use_callback ? kSolutionSourceUserSolution : kSolutionSourceHeuristic;
+    const double before = upper_bound;
+    addIncumbent(reduced_user_solution, reduced_user_solution_objective_value,
+                 source, print_display_line, use_callback);
+    if (!use_callback && upper_bound < before) ++primal_helper->accepted;
   }
 }
 

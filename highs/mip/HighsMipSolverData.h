@@ -10,6 +10,7 @@
 #define HIGHS_MIP_SOLVER_DATA_H_
 
 #include <atomic>
+#include <memory>
 #include <vector>
 
 #include "mip/HighsCliqueTable.h"
@@ -67,6 +68,8 @@ enum MipSolutionSource : int {
   kSolutionSourceCleanup,
   kSolutionSourceCount
 };
+
+class HighsPrimalHelper;
 
 struct HighsMipSolverData {
   HighsMipSolver& mipsolver;
@@ -162,6 +165,12 @@ struct HighsMipSolverData {
   HighsDebugSol debugSolution;
 
   HighsMipSolverData(HighsMipSolver& mipsolver);
+  ~HighsMipSolverData();
+
+  // Owned by this solve, including restarts. Only the coordinator calls it.
+  std::unique_ptr<HighsPrimalHelper> primal_helper;
+  void startPrimalHelper();
+  void stopPrimalHelper(bool final);
 
   bool solutionRowFeasible(const std::vector<double>& solution) const;
   HighsModelStatus feasibilityJump();

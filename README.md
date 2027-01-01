@@ -28,7 +28,19 @@ The R numbers identify development rounds on HiGHS 1.15.1. The [1.16.1 port](htt
 | Sparse linear algebra | Start a lower triangular solve at the first relevant entry in a sparse column (R302) | [HFactor.cpp](highs/util/HFactor.cpp) |
 | Cut generation | Avoid assembling the same path cut twice (R253) | [HighsPathSeparator.cpp](highs/mip/HighsPathSeparator.cpp) |
 | Primal heuristics | Share feasible solutions from a concurrent conflict search during root LP solves (R510) | [async_stage.h](highs/async_stage.h), [live507.h](highs/live507.h) |
+| Temporary primal search | Improve incumbents while the tree has spare capacity, then return the CPU to the tree workers | [HighsPrimalHelper.h](highs/mip/HighsPrimalHelper.h), [HighsPrimalWalk.h](highs/mip/HighsPrimalWalk.h) |
 | Parallel search | Let workers claim work in lower-bound order within a batch (R538) and sleep when idle after processing a node (R604) | [lower_bound_order.h](highs/lower_bound_order.h), [HighsTaskExecutor.h](highs/parallel/HighsTaskExecutor.h) |
+
+## Temporary primal search
+
+This branch starts a separate helper for eligible minimization MIPs with **eight search workers**. It keeps the usual RINS and other main-search heuristics. The helper works on a private model and can cross infeasible points during local search. It can also repair continuous variables with a fixed-integer LP. On pure-integer models where improving moves consume row slack, it tries exchanges and uses reduced costs to choose groups of moves.
+
+Only the coordinator can accept a candidate. It checks feasibility on the original model and passes the solution through the usual incumbent update. The helper supplies no dual bound. It stops at the first full batch of tree work or when the solve ends. A candidate already waiting at handoff can still be checked at the next query.
+
+- Set `EARLYMIP_PRIMAL=0` to disable the helper or `EARLYMIP_PRIMAL=1` to try it with other parallel worker counts. It stays off for a single worker, sub-MIPs, simulated concurrency, an explicit objective cutoff, zero heuristic effort, a soft memory budget, and active user-solution or lazy-constraint callbacks.
+- The helper uses one extra thread and a model copy. It can overlap the conflict-search thread. Timing can change the sequence of incumbents, even with a fixed seed.
+
+In the **development harness**, we compared the same solver with and without the helper on 154 previously used models (98 mixed and 56 pure integer), three seeds each, eight physical cores and a 30-second limit. The 10-second shifted geometric mean, counting timeouts at the limit, fell from 11.276 to 10.849 seconds (3.79%). The number solved to tolerance rose from 301 to 304 out of 462. Among the 297 pairs solved by both, the geometric mean time fell 6.19%, with 144 faster, 7 tied and 146 slower. Individual models can regress. These results predate CLI integration and are separate from the Azure MIPLIB comparison.
 
 ## Single-thread benchmark
 
@@ -79,7 +91,7 @@ Run the build commands in `../highs-stock`, replacing `-DEARLYMIP_SIMD=ON` with 
 
 - We tested the 1.16.1 x86-64 CLI on Windows and Linux. The Linux comparison uses GCC 13.3. Other toolchains, language bindings and intermediate commits remain unverified.
 - R604 and `main` can change the search order. On eligible pure-integer models, parallel solves can launch an additional conflict-search thread. Set `EARLYMIP_CDS=0` to disable it. Set `EARLYMIP_TREE_RINS=1` to restore the usual post-branching RINS policy on binary models. Parallel timing can affect which incumbent arrives first.
-- The CLI option `--mip_soft_memory_limit_mib` sets a sampled process memory budget for MIP solves. Memory use can exceed it between checks. Enabling a budget disables the conflict-search helper.
+- The CLI option `--mip_soft_memory_limit_mib` sets a sampled process memory budget for MIP solves. Memory use can exceed it between checks. Enabling a budget disables both auxiliary searches.
 
 ## Licenses and redistribution
 
